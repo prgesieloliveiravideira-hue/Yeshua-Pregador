@@ -1,0 +1,3306 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import type { User } from 'firebase/auth';
+import { Header, ActiveTab, FolderHeaderConfig } from './components/Header';
+import { HomeDashboard } from './components/HomeDashboard';
+import { PreacherTimer } from './components/PreacherTimer';
+import { PulpitView } from './components/PulpitView';
+import { MessageEditor, MessagesScreenView } from './components/MessageEditor';
+import { SlideProjectionModal } from './components/SlideProjectionModal';
+import { SlideCanvas } from './components/SlideCanvas';
+import { SlideStyleModal } from './components/SlideStyleModal';
+import { FlourishModal } from './components/FlourishModal';
+import {
+  AiPresentationWizardModal,
+  WizardStartMode,
+} from './components/AiPresentationWizardModal';
+import { ImportOutlineModal } from './components/ImportOutlineModal';
+import { BibleDrawer } from './components/BibleDrawer';
+import { BibleView, HighlightEntry } from './components/BibleView';
+import { ScheduleView } from './components/ScheduleView';
+import { NotesView } from './components/NotesView';
+import { AccountView } from './components/AccountView';
+import { DriveConfirmModal, type DriveConfirmAction } from './components/DriveConfirmModal';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { ProjectorReceiverView } from './components/ProjectorReceiverView';
+import { DEFAULT_SERMONS } from './data/defaultSermons';
+import { parseScriptureReference } from './data/bibleData';
+import { fetchBibleChapter } from './utils/bibleClient';
+import { useProjectionHost } from './utils/projectionClient';
+import { useBluetoothProjectionHost } from './utils/bluetoothClient';
+import {
+  buildSermonBackupBundle,
+  mergeCloudAndLocalSermons,
+  parseSermonBackupBundle,
+  parseStoredSermons,
+  sanitizeId,
+} from './utils/sermonSync';
+import {
+  loadStoredBackgrounds,
+  MAX_STORED_BACKGROUNDS,
+  mergeCloudAndLocalBackgrounds,
+  saveStoredBackgrounds,
+} from './utils/backgroundLibrary';
+import {
+  loadAudioBlobLocally,
+  loadSnapshotFromIndexedDb,
+  pickHydratedLocalSnapshot,
+  readLocalStorageSnapshotFallback,
+  requestPersistentBrowserStorage,
+  safeLocalStorageSetItem,
+  saveAudioBlobLocally,
+  saveSnapshotToIndexedDb,
+  type LocalAppSnapshot,
+  type LocalStorageHealth,
+} from './utils/localPersistence';
+import {
+  initGoogleAuth,
+  invalidateCachedDriveAccessToken,
+  logoutGoogleAccount,
+  signInWithGoogleDrive,
+} from './utils/googleAuth';
+import {
+  DriveAuthExpiredError,
+  buildDriveBundleFromState,
+  deleteDriveFile,
+  downloadDriveAudioBlob,
+  downloadDriveBackupBundle,
+  inspectYeshuaDriveState,
+  mergeDriveBundleWithLocalState,
+  saveBackupBundleToDrive,
+  uploadMp3ToDrive,
+  type DriveFileMeta,
+  type DriveWorkspaceInspection,
+} from './utils/googleDriveSync';
+import {
+  clearKnownCloudSyncCache,
+  deleteSermonFromFirestore,
+  ensureUserAccountDocs,
+  fetchUserCloudStateFromFirestore,
+  pushBackgroundToFirestore,
+  pushEventToFirestore,
+  pushPreferencesToFirestore,
+  pushSermonToFirestore,
+} from './utils/firestoreUserSync';
+import { isFirestoreQuotaPaused } from './firebase';
+import { clampSlideFontScale, clampVersesPerScreen } from './utils/versePagination';
+import {
+  adjustAudioVolume,
+  buildAudioStateFromTrack,
+  clampAudioVolume,
+  formatAudioVolumePercent,
+} from './utils/audioSync';
+import { IDE_BT_SERVICE_UUID } from './utils/bluetoothProtocol';
+import {
+  AppUiTheme,
+  Sermon,
+  SermonTopic,
+  BibleVerse,
+  ScheduleEvent,
+  BibleVersion,
+  SlideBackgroundAsset,
+  SlideTheme,
+  CustomVerseSlide,
+  ProjectionAudioState,
+  QuickNote,
+  VersesPerTelaoScreen,
+} from './types';
+import {
+  Presentation,
+  BookOpen,
+  Sparkles,
+  Clock,
+  Tv,
+  ChevronRight,
+  Copy,
+  Check,
+  RefreshCw,
+  Wifi,
+  Link as LinkIcon,
+  MonitorPlay,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  X,
+  Bluetooth,
+  BluetoothConnected,
+  Send,
+  FileUp,
+  AlertCircle,
+  Download,
+  ArrowLeft,
+  HardDrive,
+  Palette,
+  Minus,
+  Plus,
+  Music,
+  Play,
+  Pause,
+  Volume2,
+  Repeat,
+} from 'lucide-react';
+
+function readUrlReceiverParams(): { isReceiver: boolean; code: string } {
+  if (typeof window === 'undefined') return { isReceiver: false, code: '' };
+  const params = new URLSearchParams(window.location.search);
+  const telaoFlag = params.get('telao') || params.get('mode');
+  const codeParam =
+    params.get('codigo') || params.get('code') || params.get('sala') || params.get('room') || '';
+  const cleanCode = codeParam.replace(/\D/g, '').slice(0, 6);
+  const isReceiver =
+    telaoFlag === '1' ||
+    telaoFlag === 'true' ||
+    telaoFlag === 'telao' ||
+    cleanCode.length === 6;
+  return { isReceiver, code: cleanCode };
+}
+
+export default function App() {
+  const initialParams = useMemo(() => readUrlReceiverParams(), []);
+  const [isReceiverMode, setIsReceiverMode] = useState<boolean>(initialParams.isReceiver);
+  const [initialReceiverCode, setInitialReceiverCode] = useState<string>(initialParams.code);
+
+  const handleExitReceiverMode = () => {
+    setIsReceiverMode(false);
+    setInitialReceiverCode('');
+    if (typeof window !== 'undefined' && window.location.search) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  };
+
+  if (isReceiverMode) {
+    return (
+      <ProjectorReceiverView
+        initialCode={initialReceiverCode}
+        onExitReceiverMode={handleExitReceiverMode}
+      />
+    );
+  }
+
+  return (
+    <PreacherConsoleApp
+      onEnterReceiverMode={(prefillCode = '') => {
+        setInitialReceiverCode(prefillCode);
+        setIsReceiverMode(true);
+      }}
+    />
+  );
+}
+
+function PreacherConsoleApp({
+  onEnterReceiverMode,
+}: {
+  onEnterReceiverMode: (prefillCode?: string) => void;
+}) {
+  const [activeTab, setActiveTab] = useState<ActiveTab>('home');
+  const [uiTheme, setUiTheme] = useState<AppUiTheme>(() => {
+    try {
+      return localStorage.getItem('ide_app_theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+  const [sermons, setSermons] = useState<Sermon[]>(() => {
+    try {
+      return parseStoredSermons(localStorage.getItem('ide_app_sermons'), DEFAULT_SERMONS);
+    } catch {
+      return DEFAULT_SERMONS;
+    }
+  });
+  const [folders, setFolders] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem('ide_app_folders');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed.filter((f): f is string => typeof f === 'string' && f.trim().length > 0);
+        }
+      }
+    } catch {}
+    return ['Pregação', 'Estudos Bíblicos', 'Discipulado'];
+  });
+  const [preachingThemes, setPreachingThemes] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem('ide_app_preaching_themes');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return parsed.filter((t): t is string => typeof t === 'string' && t.trim().length > 0);
+        }
+      }
+    } catch {}
+    return ['Oferta', 'Culto', 'Encontro', 'Imersão'];
+  });
+  const [quickNotes, setQuickNotes] = useState<QuickNote[]>(() => {
+    try {
+      const saved = localStorage.getItem('ide_app_quick_notes');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [];
+  });
+  const [messagesView, setMessagesView] = useState<MessagesScreenView>('folders');
+  const [selectedFolder, setSelectedFolder] = useState<string>('Pregação');
+  const [selectedPreachingTheme, setSelectedPreachingTheme] = useState<string | null>(null);
+  const [folderHeader, setFolderHeader] = useState<FolderHeaderConfig | null>(null);
+  const [requestedBiblePassage, setRequestedBiblePassage] = useState<{
+    book: string;
+    chapter: number;
+    verse?: number;
+    nonce: number;
+  } | null>(null);
+
+  const [activeSermonId, setActiveSermonId] = useState<string>(() => {
+    try {
+      const savedId = localStorage.getItem('ide_app_active_sermon_id');
+      if (savedId && sermons.some((s) => s.id === savedId)) {
+        return savedId;
+      }
+    } catch {}
+    return sermons[0]?.id || DEFAULT_SERMONS[0].id;
+  });
+  const [preacherName, setPreacherName] = useState<string>(() => {
+    try {
+      return localStorage.getItem('ide_app_preacher_name') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [isPulpitActive, setIsPulpitActive] = useState<boolean>(false);
+  const [currentTopicIndex, setCurrentTopicIndex] = useState<number>(0);
+
+  // Timer Core State
+  const activeSermon = sermons.find((s) => s.id === activeSermonId) || sermons[0] || DEFAULT_SERMONS[0];
+  const [totalSeconds, setTotalSeconds] = useState<number>((activeSermon?.targetTotalMinutes || 35) * 60);
+  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
+  const [isRunning, setIsRunning] = useState<boolean>(false);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+
+  // Bible Version & Highlights State (persisted)
+  const [bibleVersion, setBibleVersion] = useState<BibleVersion>(() => {
+    try {
+      const saved = localStorage.getItem('ide_app_bible_version');
+      if (saved === 'NVI' || saved === 'ARA' || saved === 'NVT') return saved;
+    } catch {}
+    return 'NVI';
+  });
+
+  const [savedHighlights, setSavedHighlights] = useState<HighlightEntry[]>(() => {
+    try {
+      const saved = localStorage.getItem('ide_app_bible_highlights');
+      return saved ? JSON.parse(saved) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const highlightedVerses = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const h of savedHighlights) {
+      map[h.key] = '#E5A93C';
+    }
+    return map;
+  }, [savedHighlights]);
+
+  // Live Telão Sync State (Public Shared Room via Firestore / WebSocket / Bluetooth)
+  const [isBlackout, setIsBlackout] = useState<boolean>(false);
+  const [slideTheme, setSlideTheme] = useState<SlideTheme>(() => {
+    try {
+      const saved = localStorage.getItem('ide_app_slide_theme');
+      if (saved === 'noir' || saved === 'gold' || saved === 'minimal' || saved === 'warm') {
+        return saved;
+      }
+    } catch {}
+    return 'noir';
+  });
+  const [customVerseSlide, setCustomVerseSlide] = useState<CustomVerseSlide | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [transmissionMode, setTransmissionMode] = useState<'online' | 'bluetooth'>('online');
+  const [backgroundAssets, setBackgroundAssets] = useState<SlideBackgroundAsset[]>(() =>
+    loadStoredBackgrounds()
+  );
+  const [versesPerScreen, setVersesPerScreen] = useState<VersesPerTelaoScreen>(() => {
+    try {
+      return clampVersesPerScreen(localStorage.getItem('ide_app_verses_per_screen'));
+    } catch {
+      return 2;
+    }
+  });
+  const [verseFontScale, setVerseFontScale] = useState<number>(() => {
+    try {
+      return clampSlideFontScale(localStorage.getItem('ide_app_verse_font_scale'));
+    } catch {
+      return 1.0;
+    }
+  });
+  const [slideStyleModalIndex, setSlideStyleModalIndex] = useState<number | null>(null);
+  const [projectionAudioState, setProjectionAudioState] = useState<ProjectionAudioState | null>(() =>
+    buildAudioStateFromTrack(activeSermon?.audioTrack)
+  );
+  const trackDefaultsSigRef = useRef<string>('');
+
+  // Modals & Drawers
+  const [isProjectionOpen, setIsProjectionOpen] = useState(false);
+  const [isFlourishOpen, setIsFlourishOpen] = useState(false);
+  const [isAiWizardOpen, setIsAiWizardOpen] = useState(false);
+  const [aiWizardSource, setAiWizardSource] = useState<WizardStartMode>('active-sermon');
+  const [aiWizardInitialStep, setAiWizardInitialStep] = useState<1 | 2>(1);
+  const [isImportOpen, setIsImportOpen] = useState(false);
+  const [isBibleDrawerOpen, setIsBibleDrawerOpen] = useState(false);
+  const [bibleDrawerTarget, setBibleDrawerTarget] = useState<{
+    book: string;
+    chapter: number;
+    verse?: number;
+  }>({
+    book: 'Romanos',
+    chapter: 8,
+    verse: 28,
+  });
+
+  // Schedule Events (persisted locally)
+  const [events, setEvents] = useState<ScheduleEvent[]>(() => {
+    try {
+      const saved = localStorage.getItem('ide_app_schedule_events');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [
+      {
+        id: 'ev-1',
+        title: 'Culto de Celebração de Domingo',
+        churchOrLocation: 'Igreja Central • Nave Principal',
+        date: '2026-11-15',
+        time: '19:30',
+        durationMinutes: 35,
+        sermonId: 'sermon-1',
+        status: 'scheduled',
+      },
+      {
+        id: 'ev-2',
+        title: 'Quarta de Ensino & Avivamento',
+        churchOrLocation: 'Comunidade da Graça',
+        date: '2026-11-18',
+        time: '20:00',
+        durationMinutes: 30,
+        sermonId: 'sermon-2',
+        status: 'scheduled',
+      },
+    ];
+  });
+
+  const [backupFeedback, setBackupFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  // Local IndexedDB Persistence & Health State
+  const hasHydratedLocalDbRef = useRef<boolean>(false);
+  const [hasHydratedLocalDb, setHasHydratedLocalDb] = useState<boolean>(false);
+  const lastPersistedSermonsRef = useRef<Sermon[] | null>(null);
+  const lastPersistedEventsRef = useRef<ScheduleEvent[] | null>(null);
+  const lastPersistedBackgroundsRef = useRef<SlideBackgroundAsset[] | null>(null);
+  const [localStorageHealth, setLocalStorageHealth] = useState<LocalStorageHealth>({
+    indexedDbSupported: typeof window !== 'undefined' && typeof window.indexedDB !== 'undefined',
+    persisted: false,
+    usageBytes: null,
+    quotaBytes: null,
+    localStorageQuotaHit: false,
+  });
+
+  // Google Auth & Google Drive Sync State
+  const [googleUser, setGoogleUser] = useState<User | null>(null);
+  const [driveAccessToken, setDriveAccessToken] = useState<string | null>(null);
+  const [isCheckingAuth, setIsCheckingAuth] = useState<boolean>(true);
+  const [isSigningInGoogle, setIsSigningInGoogle] = useState<boolean>(false);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [driveInspection, setDriveInspection] = useState<DriveWorkspaceInspection | null>(null);
+  const [isInspectingDrive, setIsInspectingDrive] = useState<boolean>(false);
+  const [isSyncingDrive, setIsSyncingDrive] = useState<boolean>(false);
+  const [driveError, setDriveError] = useState<string | null>(null);
+  const [driveFeedback, setDriveFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [lastDriveSyncAt, setLastDriveSyncAt] = useState<string | null>(null);
+  const [lastDriveFileId, setLastDriveFileId] = useState<string | null>(null);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<
+    'idle' | 'syncing' | 'synced' | 'quota-paused'
+  >('idle');
+  const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
+  const [pendingDriveConfirmAction, setPendingDriveConfirmAction] =
+    useState<DriveConfirmAction | null>(null);
+
+  const firestorePulledUidRef = useRef<string | null>(null);
+  const isApplyingRemoteSyncRef = useRef<boolean>(false);
+  const syncedSermonRefsRef = useRef<Map<string, Sermon>>(new Map());
+  const syncedEventRefsRef = useRef<Map<string, ScheduleEvent>>(new Map());
+  const syncedBgRefsRef = useRef<Map<string, SlideBackgroundAsset>>(new Map());
+  const syncedPrefsSigRef = useRef<string>('');
+  const defaultSermonIds = useMemo(() => new Set(DEFAULT_SERMONS.map((s) => s.id)), []);
+
+  const {
+    pairingCode,
+    isSocketConnected,
+    isHttpFallbackActive,
+    connectedDisplays,
+    cloudRelayActive,
+    cloudRelayError,
+    isDevHost,
+    publicUrlReachable,
+    checkingPublicUrl,
+    recheckPublicUrl,
+    retryCloudSync,
+    downloadStandaloneTelaoFile,
+    regenerateCode,
+    receiverBaseUrl,
+    receiverDirectUrl,
+    publicReceiverDirectUrl,
+    localPreviewBaseUrl,
+  } = useProjectionHost({
+    sermon: activeSermon,
+    currentTopicIndex,
+    isBlackout,
+    slideTheme,
+    customVerseSlide,
+    audioState: projectionAudioState,
+  });
+
+  const bluetooth = useBluetoothProjectionHost({
+    code: pairingCode,
+    sermon: activeSermon,
+    currentTopicIndex,
+    slideTheme,
+    isBlackout,
+    customVerseSlide,
+  });
+
+  // Hydrate full persistent snapshot from IndexedDB on mount (fixes 5 MB localStorage overflow & PWA reset)
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const [idbSnap, persistInfo] = await Promise.all([
+        loadSnapshotFromIndexedDb(),
+        requestPersistentBrowserStorage(),
+      ]);
+      if (cancelled) return;
+
+      const lsFallback = readLocalStorageSnapshotFallback(
+        typeof window !== 'undefined' ? window.localStorage : null,
+        DEFAULT_SERMONS
+      );
+      const hydrated = pickHydratedLocalSnapshot({
+        indexedDbSnapshot: idbSnap,
+        localStorageSnapshot: lsFallback,
+        defaultSermonIds,
+      });
+
+      if (hydrated) {
+        isApplyingRemoteSyncRef.current = true;
+        if (hydrated.sermons.length > 0) {
+          setSermons(hydrated.sermons);
+        }
+        if (Array.isArray(hydrated.folders) && hydrated.folders.length > 0) {
+          setFolders(hydrated.folders);
+        }
+        if (Array.isArray(hydrated.preachingThemes) && hydrated.preachingThemes.length > 0) {
+          setPreachingThemes(hydrated.preachingThemes);
+        }
+        if (Array.isArray(hydrated.quickNotes)) {
+          setQuickNotes(hydrated.quickNotes);
+        }
+        if (Array.isArray(hydrated.events)) {
+          setEvents(hydrated.events);
+        }
+        if (Array.isArray(hydrated.backgroundAssets)) {
+          setBackgroundAssets(hydrated.backgroundAssets);
+        }
+        if (Array.isArray(hydrated.savedHighlights)) {
+          setSavedHighlights(hydrated.savedHighlights);
+        }
+        if (typeof hydrated.preacherName === 'string') {
+          setPreacherName(hydrated.preacherName);
+        }
+        if (hydrated.activeSermonId) {
+          setActiveSermonId(hydrated.activeSermonId);
+        }
+        if (hydrated.bibleVersion) {
+          setBibleVersion(hydrated.bibleVersion);
+        }
+        if (hydrated.slideTheme) {
+          setSlideTheme(hydrated.slideTheme);
+        }
+        if (hydrated.uiTheme) {
+          setUiTheme(hydrated.uiTheme);
+        }
+        if (hydrated.versesPerScreen) {
+          setVersesPerScreen(clampVersesPerScreen(hydrated.versesPerScreen));
+        }
+        if (hydrated.verseFontScale) {
+          setVerseFontScale(clampSlideFontScale(hydrated.verseFontScale));
+        }
+        if (hydrated.lastDriveSyncAt) {
+          setLastDriveSyncAt(hydrated.lastDriveSyncAt);
+        }
+        if (hydrated.lastDriveFileId) {
+          setLastDriveFileId(hydrated.lastDriveFileId);
+        }
+        setTimeout(() => {
+          isApplyingRemoteSyncRef.current = false;
+        }, 50);
+      }
+
+      hasHydratedLocalDbRef.current = true;
+      setHasHydratedLocalDb(true);
+      setLocalStorageHealth((prev) => ({
+        ...prev,
+        persisted: persistInfo.persisted,
+        usageBytes: persistInfo.usageBytes,
+        quotaBytes: persistInfo.quotaBytes,
+      }));
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [defaultSermonIds]);
+
+  const buildCurrentLocalSnapshot = useCallback(
+    (): LocalAppSnapshot => ({
+      version: 1,
+      updatedAt: Date.now(),
+      sermons,
+      folders,
+      preachingThemes,
+      quickNotes,
+      events,
+      backgroundAssets,
+      savedHighlights,
+      preacherName,
+      activeSermonId,
+      bibleVersion,
+      slideTheme,
+      uiTheme,
+      versesPerScreen,
+      verseFontScale,
+      ...(lastDriveSyncAt ? { lastDriveSyncAt } : {}),
+      ...(lastDriveFileId ? { lastDriveFileId } : {}),
+    }),
+    [
+      sermons,
+      folders,
+      preachingThemes,
+      quickNotes,
+      events,
+      backgroundAssets,
+      savedHighlights,
+      preacherName,
+      activeSermonId,
+      bibleVersion,
+      slideTheme,
+      uiTheme,
+      versesPerScreen,
+      verseFontScale,
+      lastDriveSyncAt,
+      lastDriveFileId,
+    ]
+  );
+
+  // Persist complete state to IndexedDB + quota-safe localStorage
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', uiTheme === 'dark');
+
+    if (typeof window !== 'undefined') {
+      const storage = window.localStorage;
+      safeLocalStorageSetItem(storage, 'ide_app_theme', uiTheme);
+      safeLocalStorageSetItem(storage, 'ide_app_folders', JSON.stringify(folders));
+      safeLocalStorageSetItem(storage, 'ide_app_preaching_themes', JSON.stringify(preachingThemes));
+      safeLocalStorageSetItem(storage, 'ide_app_quick_notes', JSON.stringify(quickNotes));
+      safeLocalStorageSetItem(storage, 'ide_app_bible_version', bibleVersion);
+      safeLocalStorageSetItem(storage, 'ide_app_bible_highlights', JSON.stringify(savedHighlights));
+      safeLocalStorageSetItem(storage, 'ide_app_active_sermon_id', activeSermonId);
+      safeLocalStorageSetItem(storage, 'ide_app_slide_theme', slideTheme);
+      safeLocalStorageSetItem(storage, 'ide_app_preacher_name', preacherName);
+      safeLocalStorageSetItem(storage, 'ide_app_verses_per_screen', String(versesPerScreen));
+      safeLocalStorageSetItem(storage, 'ide_app_verse_font_scale', String(verseFontScale));
+
+      if (lastPersistedEventsRef.current !== events) {
+        lastPersistedEventsRef.current = events;
+        safeLocalStorageSetItem(storage, 'ide_app_schedule_events', JSON.stringify(events));
+      }
+
+      if (lastPersistedSermonsRef.current !== sermons) {
+        lastPersistedSermonsRef.current = sermons;
+        const sermonsRes = safeLocalStorageSetItem(
+          storage,
+          'ide_app_sermons',
+          JSON.stringify(sermons)
+        );
+        if (sermonsRes.quotaExceeded) {
+          setLocalStorageHealth((prev) =>
+            prev.localStorageQuotaHit ? prev : { ...prev, localStorageQuotaHit: true }
+          );
+        }
+      }
+
+      if (lastPersistedBackgroundsRef.current !== backgroundAssets) {
+        lastPersistedBackgroundsRef.current = backgroundAssets;
+        const bgOk = saveStoredBackgrounds(backgroundAssets);
+        if (!bgOk) {
+          setLocalStorageHealth((prev) =>
+            prev.localStorageQuotaHit ? prev : { ...prev, localStorageQuotaHit: true }
+          );
+        }
+      }
+    }
+
+    if (!hasHydratedLocalDbRef.current) return;
+
+    const snapshot = buildCurrentLocalSnapshot();
+    const timer = setTimeout(() => {
+      void saveSnapshotToIndexedDb(snapshot);
+    }, 180);
+
+    const flushOnHide = () => {
+      if (document.visibilityState === 'hidden') {
+        void saveSnapshotToIndexedDb(snapshot);
+      }
+    };
+    const flushOnPageHide = () => {
+      void saveSnapshotToIndexedDb(snapshot);
+    };
+
+    document.addEventListener('visibilitychange', flushOnHide);
+    window.addEventListener('pagehide', flushOnPageHide);
+
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', flushOnHide);
+      window.removeEventListener('pagehide', flushOnPageHide);
+    };
+  }, [
+    uiTheme,
+    sermons,
+    folders,
+    preachingThemes,
+    quickNotes,
+    bibleVersion,
+    savedHighlights,
+    activeSermonId,
+    slideTheme,
+    preacherName,
+    events,
+    backgroundAssets,
+    versesPerScreen,
+    verseFontScale,
+    buildCurrentLocalSnapshot,
+  ]);
+
+  const refreshDriveInspection = useCallback(async (tokenToUse: string) => {
+    setIsInspectingDrive(true);
+    setDriveError(null);
+    try {
+      const inspection = await inspectYeshuaDriveState(tokenToUse);
+      setDriveInspection(inspection);
+      return inspection;
+    } catch (err: unknown) {
+      if (err instanceof DriveAuthExpiredError) {
+        invalidateCachedDriveAccessToken();
+        setDriveAccessToken(null);
+        setDriveError(err.message);
+      } else {
+        setDriveError(
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível verificar sua pasta no Google Drive.'
+        );
+      }
+      return null;
+    } finally {
+      setIsInspectingDrive(false);
+    }
+  }, []);
+
+  // Google Auth State Listener + Firestore Account Cloud Sync
+  useEffect(() => {
+    const unsubscribe = initGoogleAuth(({ user, accessToken, isCheckingAuth: checking }) => {
+      setGoogleUser(user);
+      setDriveAccessToken(accessToken);
+      setIsCheckingAuth(checking);
+      if (!user) {
+        firestorePulledUidRef.current = null;
+        setDriveInspection(null);
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    if (!driveAccessToken) return;
+    void refreshDriveInspection(driveAccessToken);
+  }, [driveAccessToken, refreshDriveInspection]);
+
+  useEffect(() => {
+    if (!googleUser || !hasHydratedLocalDb) return;
+    const uid = sanitizeId(googleUser.uid, 'user');
+    if (firestorePulledUidRef.current === uid) return;
+    firestorePulledUidRef.current = uid;
+
+    let cancelled = false;
+    (async () => {
+      setCloudSyncStatus(isFirestoreQuotaPaused() ? 'quota-paused' : 'syncing');
+      await ensureUserAccountDocs(googleUser);
+      const cloud = await fetchUserCloudStateFromFirestore(uid);
+      if (cancelled) return;
+      if (!cloud) {
+        setCloudSyncStatus(isFirestoreQuotaPaused() ? 'quota-paused' : 'idle');
+        return;
+      }
+
+      isApplyingRemoteSyncRef.current = true;
+      const cloudSermonById = new Map(
+        cloud.sermons.map((cs) => [sanitizeId(cs.id, 'sermon'), cs])
+      );
+      setSermons((prevLocal) => {
+        const merged = mergeCloudAndLocalSermons({
+          cloudSermons: cloud.sermons,
+          localSermons: prevLocal,
+          defaultSermonIds,
+          allowKeepUnsyncedLocal: true,
+        });
+        for (const item of merged) {
+          const cleanId = sanitizeId(item.id, 'sermon');
+          if (cloudSermonById.get(cleanId) === item) {
+            syncedSermonRefsRef.current.set(cleanId, item);
+          }
+        }
+        return merged.length > 0 ? merged : prevLocal;
+      });
+
+      if (cloud.events.length > 0) {
+        setEvents((prev) => {
+          const map = new Map(prev.map((ev) => [ev.id, ev]));
+          for (const ce of cloud.events) {
+            map.set(ce.id, ce);
+            syncedEventRefsRef.current.set(sanitizeId(ce.id, 'event'), ce);
+          }
+          return Array.from(map.values());
+        });
+      }
+
+      if (cloud.backgroundAssets.length > 0) {
+        const cloudBgById = new Map(
+          cloud.backgroundAssets.map((bg) => [sanitizeId(bg.id, 'bg'), bg])
+        );
+        setBackgroundAssets((prev) => {
+          const mergedBg = mergeCloudAndLocalBackgrounds({
+            cloudAssets: cloud.backgroundAssets,
+            localAssets: prev,
+          });
+          for (const bg of mergedBg) {
+            const cleanId = sanitizeId(bg.id, 'bg');
+            if (cloudBgById.get(cleanId) === bg) {
+              syncedBgRefsRef.current.set(cleanId, bg);
+            }
+          }
+          return mergedBg;
+        });
+      }
+
+      if (cloud.preferences) {
+        const p = cloud.preferences;
+        if (Array.isArray(p.folders) && p.folders.length > 0) {
+          setFolders((prev) => Array.from(new Set([...prev, ...p.folders!])));
+        }
+        if (Array.isArray(p.preachingThemes) && p.preachingThemes.length > 0) {
+          setPreachingThemes((prev) => Array.from(new Set([...prev, ...p.preachingThemes!])));
+        }
+        if (Array.isArray(p.quickNotes) && p.quickNotes.length > 0) {
+          setQuickNotes((prev) => {
+            const map = new Map(prev.map((n) => [n.id, n]));
+            for (const qn of p.quickNotes!) {
+              const cur = map.get(qn.id);
+              if (!cur || String(qn.updatedAt || '') > String(cur.updatedAt || '')) {
+                map.set(qn.id, qn);
+              }
+            }
+            return Array.from(map.values());
+          });
+        }
+        if (Array.isArray(p.savedHighlights) && p.savedHighlights.length > 0) {
+          setSavedHighlights((prev) => {
+            const map = new Map(prev.map((h) => [h.key, h]));
+            for (const h of p.savedHighlights!) {
+              if (!map.has(h.key)) map.set(h.key, h);
+            }
+            return Array.from(map.values());
+          });
+        }
+      }
+
+      setCloudSyncStatus(isFirestoreQuotaPaused() ? 'quota-paused' : 'synced');
+      setLastCloudSyncAt(new Date().toISOString());
+
+      setTimeout(() => {
+        isApplyingRemoteSyncRef.current = false;
+      }, 150);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [googleUser, hasHydratedLocalDb, defaultSermonIds]);
+
+  // Background Firestore sync for sermons, events, and backgrounds (reference-tracked: 0ms on unchanged items)
+  useEffect(() => {
+    if (!googleUser || !hasHydratedLocalDb || isApplyingRemoteSyncRef.current) return;
+    if (isFirestoreQuotaPaused()) {
+      setCloudSyncStatus('quota-paused');
+      return;
+    }
+    const uid = sanitizeId(googleUser.uid, 'user');
+
+    const timer = setTimeout(() => {
+      const pendingTasks: Array<Promise<{ quotaPaused?: boolean }>> = [];
+
+      for (const s of sermons) {
+        const cleanId = sanitizeId(s.id, 'sermon');
+        if (syncedSermonRefsRef.current.get(cleanId) !== s) {
+          syncedSermonRefsRef.current.set(cleanId, s);
+          pendingTasks.push(pushSermonToFirestore(uid, s));
+        }
+      }
+
+      for (const ev of events) {
+        const cleanId = sanitizeId(ev.id, 'event');
+        if (syncedEventRefsRef.current.get(cleanId) !== ev) {
+          syncedEventRefsRef.current.set(cleanId, ev);
+          pendingTasks.push(pushEventToFirestore(uid, ev));
+        }
+      }
+
+      for (const bg of backgroundAssets) {
+        const cleanId = sanitizeId(bg.id, 'bg');
+        if (syncedBgRefsRef.current.get(cleanId) !== bg) {
+          syncedBgRefsRef.current.set(cleanId, bg);
+          pendingTasks.push(pushBackgroundToFirestore(uid, bg));
+        }
+      }
+
+      if (pendingTasks.length === 0) return;
+
+      setCloudSyncStatus('syncing');
+      void Promise.all(pendingTasks).then((results) => {
+        const hitQuota = results.some((r) => r?.quotaPaused) || isFirestoreQuotaPaused();
+        setCloudSyncStatus(hitQuota ? 'quota-paused' : 'synced');
+        if (!hitQuota) {
+          setLastCloudSyncAt(new Date().toISOString());
+        }
+      });
+    }, 1800);
+
+    return () => clearTimeout(timer);
+  }, [googleUser, hasHydratedLocalDb, sermons, events, backgroundAssets]);
+
+  // Lightweight Preferences Firestore sync (isolated from multi-MB sermons)
+  useEffect(() => {
+    if (!googleUser || !hasHydratedLocalDb || isApplyingRemoteSyncRef.current) return;
+    if (isFirestoreQuotaPaused()) return;
+    const uid = sanitizeId(googleUser.uid, 'user');
+
+    const timer = setTimeout(() => {
+      const prefsPayload = {
+        bibleVersion,
+        slideTheme,
+        activeSermonId,
+        savedHighlights,
+        folders,
+        preachingThemes,
+        quickNotes,
+        uiTheme,
+      };
+      const prefsSig = JSON.stringify(prefsPayload);
+      if (syncedPrefsSigRef.current !== prefsSig) {
+        syncedPrefsSigRef.current = prefsSig;
+        void pushPreferencesToFirestore(uid, prefsPayload).then((res) => {
+          if (res?.quotaPaused || isFirestoreQuotaPaused()) {
+            setCloudSyncStatus('quota-paused');
+          } else {
+            setCloudSyncStatus('synced');
+            setLastCloudSyncAt(new Date().toISOString());
+          }
+        });
+      }
+    }, 1500);
+
+    return () => clearTimeout(timer);
+  }, [
+    googleUser,
+    hasHydratedLocalDb,
+    bibleVersion,
+    slideTheme,
+    activeSermonId,
+    savedHighlights,
+    folders,
+    preachingThemes,
+    quickNotes,
+    uiTheme,
+  ]);
+
+  // Sync total seconds when active sermon changes (if timer not running)
+  useEffect(() => {
+    if (!isRunning && elapsedSeconds === 0 && activeSermon) {
+      setTotalSeconds((activeSermon.targetTotalMinutes || 35) * 60);
+    }
+  }, [activeSermonId, isRunning, elapsedSeconds, activeSermon]);
+
+  // Keep Telão MP3 state synchronized with active sermon audioTrack
+  useEffect(() => {
+    const track = activeSermon?.audioTrack;
+    if (!track) {
+      trackDefaultsSigRef.current = '';
+      setProjectionAudioState(null);
+      return;
+    }
+
+    const nextDefaultsSig = `${activeSermon.id}|${track.url}|${track.fileName}|${track.defaultVolume}|${track.loop}`;
+    setProjectionAudioState((prev) => {
+      if (!prev || prev.url !== track.url || trackDefaultsSigRef.current.split('|')[0] !== activeSermon.id) {
+        trackDefaultsSigRef.current = nextDefaultsSig;
+        return buildAudioStateFromTrack(track);
+      }
+      if (trackDefaultsSigRef.current !== nextDefaultsSig) {
+        trackDefaultsSigRef.current = nextDefaultsSig;
+        return {
+          ...prev,
+          fileName: track.fileName,
+          volume: clampAudioVolume(track.defaultVolume),
+          loop: Boolean(track.loop),
+        };
+      }
+      return prev;
+    });
+  }, [
+    activeSermon?.id,
+    activeSermon?.audioTrack?.url,
+    activeSermon?.audioTrack?.fileName,
+    activeSermon?.audioTrack?.defaultVolume,
+    activeSermon?.audioTrack?.loop,
+  ]);
+
+  // Timer ticker loop
+  useEffect(() => {
+    if (!isRunning) return;
+    const timer = setInterval(() => {
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isRunning]);
+
+  // Actions
+  const handleTogglePlay = () => {
+    setIsRunning((prev) => !prev);
+  };
+
+  const handleResetTimer = () => {
+    setIsRunning(false);
+    setElapsedSeconds(0);
+  };
+
+  const handleAddMinutes = (mins: number) => {
+    setTotalSeconds((prev) => prev + mins * 60);
+  };
+
+  const handleSetTotalMinutes = (mins: number) => {
+    setTotalSeconds(mins * 60);
+  };
+
+  const handleEnterPulpitWithSermon = (sermon: Sermon) => {
+    setActiveSermonId(sermon.id);
+    setTotalSeconds((sermon.targetTotalMinutes || 35) * 60);
+    setCurrentTopicIndex(0);
+    setIsPulpitActive(true);
+  };
+
+  const handleChangeUiTheme = (nextTheme: AppUiTheme) => {
+    setUiTheme(nextTheme);
+  };
+
+  const handleCreateSermon = (folderName?: string, subFolderName?: string): string => {
+    const targetFolder = (folderName || selectedFolder || folders[0] || 'Pregação').trim();
+    const targetSubFolder =
+      targetFolder === 'Pregação'
+        ? (subFolderName || selectedPreachingTheme || preachingThemes[0] || 'Culto').trim()
+        : undefined;
+    const newS: Sermon = {
+      id: `sermon-${Date.now()}`,
+      title: 'Nova Mensagem Inspiradora',
+      theme: 'Tema central a ser desenvolvido na presença de Deus',
+      mainPassage: 'Salmos 23:1',
+      targetTotalMinutes: 30,
+      createdAt: new Date().toISOString().split('T')[0],
+      updatedAt: new Date().toISOString().split('T')[0],
+      speakerNotes: '',
+      tags: ['Palavra', 'Púlpito'],
+      folder: targetFolder,
+      ...(targetSubFolder ? { subFolder: targetSubFolder } : {}),
+      isFavorite: false,
+      topics: [
+        {
+          id: `top-${Date.now()}-1`,
+          order: 1,
+          title: '1. INTRODUÇÃO: DESPERTANDO A ATENÇÃO',
+          scriptureReference: 'Salmos 23:1',
+          scriptureText: 'O Senhor é o meu pastor; de nada terei falta.',
+          targetMinutes: 5,
+          notes: [
+            'Ao iniciarmos esta mensagem, conduza a congregação a descansar na verdade central: ==O Senhor é o nosso pastor presente em cada estação==.',
+            '__Quando o cuidado de Deus governa o coração, a falta dá lugar à confiança.__',
+          ],
+          slideHeadline: 'O Senhor é o Meu Pastor',
+          slideSubtitle: 'Descanso e provisão na direção do Bom Pastor',
+          slideKeyPoints: [
+            'Relacionamento pessoal com o Pastor',
+            'Suficiência em Deus acima das circunstâncias',
+          ],
+          slideVerse: 'Salmos 23:1',
+          slideLayout: 'hero',
+          slideTheme: 'noir',
+          completed: false,
+        },
+        {
+          id: `top-${Date.now()}-2`,
+          order: 2,
+          title: '2. A SUFICIÊNCIA DO CUIDADO DIVINO',
+          scriptureReference: 'Salmos 23:2-3',
+          scriptureText: 'Em verdes pastagens me faz repousar e me conduz a águas tranquilas.',
+          targetMinutes: 12,
+          notes: [
+            'Explicar como Deus guia nossos passos com mansidão mesmo em dias turbulentos. ==Ele refrigera a nossa alma==.',
+            '__O pastoreio divino se revela nas decisões práticas da semana.__',
+          ],
+          slideHeadline: 'Águas Tranquilas e Restauração',
+          slideSubtitle: 'Direção segura para a mente e o coração',
+          slideKeyPoints: [
+            'Repouso verdadeiro na presença do Pai',
+            'Renovação interior pela Palavra',
+          ],
+          slideVerse: 'Salmos 23:2-3',
+          slideLayout: 'points',
+          slideTheme: 'gold',
+          completed: false,
+        },
+        {
+          id: `top-${Date.now()}-3`,
+          order: 3,
+          title: '3. CONCLUSÃO E ORAÇÃO: SEGURANÇA ETERNA',
+          scriptureReference: 'Salmos 23:6',
+          scriptureText: 'A bondade e a fidelidade me acompanharão todos os dias da minha vida.',
+          targetMinutes: 8,
+          notes: [
+            'Encerre ministrando paz sobre as famílias e declarando ==a bondade e a fidelidade do Senhor todos os dias==.',
+            '__Orar entregando cada preocupação nas mãos do Bom Pastor.__',
+          ],
+          slideHeadline: 'Bondade e Misericórdia Para Sempre',
+          slideSubtitle: 'Oração de consagração e paz',
+          slideKeyPoints: [
+            'Certeza da companhia de Deus todos os dias',
+            'Oração final pelas famílias presentes',
+          ],
+          slideVerse: 'Salmos 23:6',
+          slideLayout: 'appeal',
+          slideTheme: 'gold',
+          completed: false,
+        },
+      ],
+    };
+    setSermons((prev) => [newS, ...prev]);
+    setActiveSermonId(newS.id);
+    if (!folders.includes(targetFolder)) {
+      const nextFolders = [...folders, targetFolder];
+      setFolders(nextFolders);
+    }
+    return newS.id;
+  };
+
+  const handleUpdateSermon = (updated: Sermon) => {
+    const withUpdatedDate: Sermon = {
+      ...updated,
+      updatedAt: new Date().toISOString().split('T')[0],
+    };
+    setSermons((prev) => prev.map((s) => (s.id === withUpdatedDate.id ? withUpdatedDate : s)));
+  };
+
+  const handleDeleteSermon = (id: string) => {
+    const remaining = sermons.filter((s) => s.id !== id);
+    if (remaining.length === 0) return;
+    setSermons(remaining);
+    const nextActiveId = activeSermonId === id ? remaining[0].id : activeSermonId;
+    if (activeSermonId === id) {
+      setActiveSermonId(nextActiveId);
+    }
+    if (googleUser) {
+      void deleteSermonFromFirestore(googleUser.uid, id);
+    }
+  };
+
+  const handleCreateFolder = (folderName: string) => {
+    const clean = folderName.trim().slice(0, 60);
+    if (!clean || folders.includes(clean)) return;
+    const nextFolders = [...folders, clean];
+    setFolders(nextFolders);
+  };
+
+  const handleDeleteFolder = (folderName: string) => {
+    if (folders.length <= 1) return;
+    const nextFolders = folders.filter((f) => f !== folderName);
+    const fallbackFolder = nextFolders[0] || 'Pregação';
+    setFolders(nextFolders);
+    setSelectedFolder(fallbackFolder);
+    const nextSermons = sermons.map((s) => {
+      if ((s.folder || 'Pregação') === folderName) {
+        return { ...s, folder: fallbackFolder };
+      }
+      return s;
+    });
+    setSermons(nextSermons);
+  };
+
+  const handleToggleFavoriteSermon = (id: string) => {
+    setSermons((prev) =>
+      prev.map((s) => {
+        if (s.id !== id) return s;
+        return { ...s, isFavorite: !s.isFavorite };
+      })
+    );
+  };
+
+  const handleMoveSermonToFolder = (id: string, folderName: string) => {
+    const targetFolder = folderName.trim() || 'Pregação';
+    setSermons((prev) =>
+      prev.map((s) => {
+        if (s.id !== id) return s;
+        return {
+          ...s,
+          folder: targetFolder,
+          subFolder:
+            targetFolder === 'Pregação'
+              ? s.subFolder || preachingThemes[0] || 'Culto'
+              : s.subFolder,
+        };
+      })
+    );
+  };
+
+  const handleCreatePreachingTheme = (themeName: string) => {
+    const clean = themeName.trim().slice(0, 60);
+    if (!clean || preachingThemes.includes(clean)) return;
+    const nextThemes = [...preachingThemes, clean];
+    setPreachingThemes(nextThemes);
+  };
+
+  const handleDeletePreachingTheme = (themeName: string) => {
+    if (preachingThemes.length <= 1) return;
+    const nextThemes = preachingThemes.filter((t) => t !== themeName);
+    const fallbackTheme = nextThemes[0] || 'Culto';
+    setPreachingThemes(nextThemes);
+    if (selectedPreachingTheme === themeName) {
+      setSelectedPreachingTheme(null);
+    }
+    const nextSermons = sermons.map((s) => {
+      if ((s.folder || 'Pregação') === 'Pregação' && s.subFolder === themeName) {
+        return { ...s, subFolder: fallbackTheme };
+      }
+      return s;
+    });
+    setSermons(nextSermons);
+  };
+
+  const handleMoveSermonToSubFolder = (id: string, subFolderName: string) => {
+    const targetSub = subFolderName.trim() || 'Culto';
+    setSermons((prev) =>
+      prev.map((s) => {
+        if (s.id !== id) return s;
+        return { ...s, folder: 'Pregação', subFolder: targetSub };
+      })
+    );
+  };
+
+  const handleSaveNotes = (nextNotes: QuickNote[]) => {
+    setQuickNotes(nextNotes);
+  };
+
+  const handleApplyFlourishOutline = (newSermon: Sermon) => {
+    const targetFolder = newSermon.folder || selectedFolder || folders[0] || 'Pregação';
+    const targetSubFolder =
+      targetFolder === 'Pregação'
+        ? newSermon.subFolder || selectedPreachingTheme || preachingThemes[0] || 'Culto'
+        : newSermon.subFolder;
+    const enriched: Sermon = {
+      ...newSermon,
+      folder: targetFolder,
+      ...(targetSubFolder ? { subFolder: targetSubFolder } : {}),
+    };
+    setSermons((prev) => [enriched, ...prev]);
+    setActiveSermonId(enriched.id);
+    setTotalSeconds((enriched.targetTotalMinutes || 35) * 60);
+    setMessagesView('editor');
+    setActiveTab('sermons');
+  };
+
+  const openAiWizard = (source: WizardStartMode = 'active-sermon', initialStep: 1 | 2 = 1) => {
+    setAiWizardSource(source);
+    setAiWizardInitialStep(initialStep);
+    setIsAiWizardOpen(true);
+  };
+
+  const handleImportAndOpenAiWizard = (importedSermon: Sermon) => {
+    handleApplyFlourishOutline(importedSermon);
+    setActiveTab('sermons');
+    setAiWizardSource('active-sermon');
+    setAiWizardInitialStep(2);
+    setIsAiWizardOpen(true);
+  };
+
+  const handleApplyWizardToActiveSermon = (
+    updatedSermon: Sermon,
+    openProjectionAfter = false
+  ) => {
+    handleUpdateSermon(updatedSermon);
+    setCurrentTopicIndex(0);
+    if (openProjectionAfter) {
+      setIsProjectionOpen(true);
+    }
+  };
+
+  const handleCreateNewSermonFromWizard = (
+    newSermon: Sermon,
+    openProjectionAfter = false
+  ) => {
+    const targetFolder = newSermon.folder || selectedFolder || folders[0] || 'Pregação';
+    const targetSubFolder =
+      targetFolder === 'Pregação'
+        ? newSermon.subFolder || selectedPreachingTheme || preachingThemes[0] || 'Culto'
+        : newSermon.subFolder;
+    const enriched: Sermon = {
+      ...newSermon,
+      folder: targetFolder,
+      ...(targetSubFolder ? { subFolder: targetSubFolder } : {}),
+    };
+    setSermons((prev) => [enriched, ...prev]);
+    setActiveSermonId(enriched.id);
+    setTotalSeconds((enriched.targetTotalMinutes || 35) * 60);
+    setCurrentTopicIndex(0);
+    setMessagesView('editor');
+    setActiveTab('sermons');
+    if (openProjectionAfter) {
+      setIsProjectionOpen(true);
+    }
+  };
+
+  const handleSelectSermon = (id: string) => {
+    setActiveSermonId(id);
+  };
+
+  const handleChangeBibleVersion = (nextVersion: BibleVersion) => {
+    setBibleVersion(nextVersion);
+  };
+
+  const handleChangeSlideTheme = (nextTheme: SlideTheme) => {
+    setSlideTheme(nextTheme);
+  };
+
+  const handleOpenBibleForTopic = (topic: SermonTopic) => {
+    if (topic.scriptureReference) {
+      const parsed = parseScriptureReference(topic.scriptureReference);
+      if (parsed) {
+        setBibleDrawerTarget({
+          book: parsed.book.name,
+          chapter: parsed.chapter,
+          verse: parsed.verseStart,
+        });
+      }
+    }
+    setIsBibleDrawerOpen(true);
+  };
+
+  const handleToggleBibleHighlight = (verse: BibleVerse) => {
+    const key = `${verse.book}_${verse.chapter}_${verse.verse}`;
+    const exists = savedHighlights.some((h) => h.key === key);
+    const nextHighlights = exists
+      ? savedHighlights.filter((h) => h.key !== key)
+      : [
+          {
+            key,
+            book: verse.book,
+            chapter: verse.chapter,
+            verse: verse.verse,
+            text: verse.text,
+            version: verse.version,
+          },
+          ...savedHighlights,
+        ];
+    setSavedHighlights(nextHighlights);
+  };
+
+  const handleToggleDrawerHighlight = async (book: string, chapter: number, verseNum: number) => {
+    const key = `${book}_${chapter}_${verseNum}`;
+    const alreadyExists = savedHighlights.some((h) => h.key === key);
+    if (alreadyExists) {
+      const nextHighlights = savedHighlights.filter((h) => h.key !== key);
+      setSavedHighlights(nextHighlights);
+      return;
+    }
+
+    let text = '';
+    try {
+      const chapterRes = await fetchBibleChapter(bibleVersion, book, chapter);
+      text = chapterRes.verses.find((v) => v.verse === verseNum)?.text || '';
+    } catch {}
+
+    setSavedHighlights((prev) => {
+      if (prev.some((h) => h.key === key)) return prev;
+      return [
+        {
+          key,
+          book,
+          chapter,
+          verse: verseNum,
+          text,
+          version: bibleVersion,
+        },
+        ...prev,
+      ];
+    });
+  };
+
+  const handleUpdateTopicScripture = (topicId: string, scriptureRef: string, scriptureText: string) => {
+    if (!activeSermon) return;
+    const updatedTopics = activeSermon.topics.map((t) =>
+      t.id === topicId ? { ...t, scriptureReference: scriptureRef, scriptureText } : t
+    );
+    handleUpdateSermon({ ...activeSermon, topics: updatedTopics });
+  };
+
+  const handleProjectBibleVerse = (verse: BibleVerse) => {
+    setIsBlackout(false);
+    setCustomVerseSlide({
+      reference: verse.reference || `${verse.book} ${verse.chapter}:${verse.verse}`,
+      text: verse.text,
+      version: verse.version,
+      fontScale: verseFontScale,
+    });
+  };
+
+  const activeSlideFontScale = customVerseSlide
+    ? clampSlideFontScale(customVerseSlide.fontScale ?? verseFontScale)
+    : clampSlideFontScale(
+        activeSermon?.topics[currentTopicIndex]?.slide?.fontScale ??
+          activeSermon?.topics[currentTopicIndex]?.fontScale ??
+          1.0
+      );
+
+  const handleAdjustActiveFontScale = (delta: number) => {
+    if (customVerseSlide) {
+      const next = clampSlideFontScale((customVerseSlide.fontScale ?? verseFontScale) + delta);
+      setVerseFontScale(next);
+      setCustomVerseSlide((prev) => (prev ? { ...prev, fontScale: next } : null));
+      return;
+    }
+    if (!activeSermon) return;
+    const targetTopic = activeSermon.topics[currentTopicIndex];
+    if (!targetTopic) return;
+    const baseScale = targetTopic.slide?.fontScale ?? targetTopic.fontScale ?? 1.0;
+    const next = clampSlideFontScale(baseScale + delta);
+    const updatedTopics = activeSermon.topics.map((t, idx) =>
+      idx === currentTopicIndex
+        ? {
+            ...t,
+            fontScale: next,
+            ...(t.slide ? { slide: { ...t.slide, fontScale: next } } : {}),
+          }
+        : t
+    );
+    handleUpdateSermon({ ...activeSermon, topics: updatedTopics });
+  };
+
+  const handleAddBackgroundAssets = (added: SlideBackgroundAsset[]) => {
+    if (added.length === 0) return;
+    setBackgroundAssets((prev) => [...added, ...prev].slice(0, MAX_STORED_BACKGROUNDS));
+  };
+
+  const handleRenameBackgroundAsset = (id: string, name: string) => {
+    const cleaned = name.trim().slice(0, 80);
+    if (!cleaned) return;
+    const nowIso = new Date().toISOString();
+    setBackgroundAssets((prev) =>
+      prev.map((bg) => (bg.id === id ? { ...bg, name: cleaned, updatedAt: nowIso } : bg))
+    );
+  };
+
+  const handleDeleteBackgroundAsset = (id: string) => {
+    setBackgroundAssets((prev) => prev.filter((bg) => bg.id !== id));
+  };
+
+  const handleCopyPairingValue = (key: string, value: string) => {
+    navigator.clipboard?.writeText(value);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 2000);
+  };
+
+  const handleSelectTopicAndClearVerse = (idx: number) => {
+    setCustomVerseSlide(null);
+    setCurrentTopicIndex(idx);
+  };
+
+  const ensurePlayableAudioUrl = useCallback(
+    async (
+      track: NonNullable<Sermon['audioTrack']>,
+      sermonId: string
+    ): Promise<string> => {
+      if (!track.url) return '';
+      try {
+        const probe = await fetch(track.url, { method: 'HEAD' });
+        if (probe.ok) return track.url;
+      } catch {}
+
+      let blob: Blob | null = null;
+      const localCached = await loadAudioBlobLocally(track.url);
+      if (localCached?.blob) {
+        blob = localCached.blob;
+      } else if (track.driveFileId && driveAccessToken) {
+        try {
+          blob = await downloadDriveAudioBlob(driveAccessToken, track.driveFileId);
+          await saveAudioBlobLocally({
+            key: track.url,
+            blob,
+            fileName: track.fileName,
+            mimeType: 'audio/mpeg',
+            driveFileId: track.driveFileId,
+            updatedAt: Date.now(),
+          });
+        } catch {}
+      }
+
+      if (!blob) return track.url;
+
+      try {
+        const formData = new FormData();
+        formData.append(
+          'file',
+          new File([blob], track.fileName || 'audio-mensagem.mp3', { type: 'audio/mpeg' })
+        );
+        const upRes = await fetch('/api/audio/upload', { method: 'POST', body: formData });
+        const upData = (await upRes.json().catch(() => null)) as {
+          ok?: boolean;
+          url?: string;
+        } | null;
+        if (upRes.ok && upData?.ok && upData.url) {
+          const freshUrl = upData.url;
+          await saveAudioBlobLocally({
+            key: freshUrl,
+            blob,
+            fileName: track.fileName,
+            mimeType: 'audio/mpeg',
+            driveFileId: track.driveFileId,
+            updatedAt: Date.now(),
+          });
+          setSermons((prev) =>
+            prev.map((s) =>
+              s.id === sermonId && s.audioTrack
+                ? { ...s, audioTrack: { ...s.audioTrack, url: freshUrl } }
+                : s
+            )
+          );
+          return freshUrl;
+        }
+      } catch {}
+
+      return URL.createObjectURL(blob);
+    },
+    [driveAccessToken]
+  );
+
+  // Telão MP3 Audio Controls — never alter currentTopicIndex, isBlackout, or customVerseSlide
+  const handleToggleAudioPlay = () => {
+    const activeTrack = activeSermon?.audioTrack;
+    const willPlay = !(projectionAudioState?.isPlaying ?? false);
+
+    if (willPlay && activeTrack && activeSermon) {
+      void ensurePlayableAudioUrl(activeTrack, activeSermon.id).then((resolvedUrl) => {
+        if (resolvedUrl && resolvedUrl !== activeTrack.url && !resolvedUrl.startsWith('blob:')) {
+          setProjectionAudioState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  url: resolvedUrl,
+                  commandSeq: (prev.commandSeq ?? 0) + 1,
+                }
+              : prev
+          );
+        }
+      });
+    }
+
+    setProjectionAudioState((prev) => {
+      const base = prev || buildAudioStateFromTrack(activeSermon?.audioTrack);
+      if (!base) return null;
+      return {
+        ...base,
+        isPlaying: !base.isPlaying,
+        commandSeq: (base.commandSeq ?? 0) + 1,
+      };
+    });
+  };
+
+  const handleQuickUploadPresentationAudio = (file: File) => {
+    if (!activeSermon) return;
+    const url = URL.createObjectURL(file);
+    const newTrack = {
+      url,
+      fileName: file.name,
+      defaultVolume: 0.7,
+      loop: true,
+    };
+    const updatedSermons = sermons.map((s) => (s.id === activeSermon.id ? { ...s, audioTrack: newTrack } : s));
+    setSermons(updatedSermons);
+    setProjectionAudioState({
+      url,
+      fileName: file.name,
+      volume: 0.7,
+      loop: true,
+      isPlaying: true,
+      commandSeq: 1,
+    });
+  };
+
+  const handleAdjustAudioVolume = (delta: number) => {
+    setProjectionAudioState((prev) => {
+      const base = prev || buildAudioStateFromTrack(activeSermon?.audioTrack);
+      if (!base) return null;
+      return {
+        ...base,
+        volume: adjustAudioVolume(base.volume, delta),
+      };
+    });
+  };
+
+  const handleSetAudioVolume = (volume: number) => {
+    setProjectionAudioState((prev) => {
+      const base = prev || buildAudioStateFromTrack(activeSermon?.audioTrack);
+      if (!base) return null;
+      return {
+        ...base,
+        volume: clampAudioVolume(volume),
+      };
+    });
+  };
+
+  const handleToggleAudioLoop = () => {
+    setProjectionAudioState((prev) => {
+      const base = prev || buildAudioStateFromTrack(activeSermon?.audioTrack);
+      if (!base) return null;
+      return {
+        ...base,
+        loop: !base.loop,
+      };
+    });
+  };
+
+  const handleExportBackup = () => {
+    try {
+      const bundle = buildSermonBackupBundle({
+        sermons,
+        folders,
+        preachingThemes,
+        quickNotes,
+        events,
+        backgroundAssets,
+        savedHighlights,
+        preacherName,
+        bibleVersion,
+        slideTheme,
+      });
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const today = new Date().toISOString().split('T')[0];
+      a.href = url;
+      a.download = `YESHUA-Backup-${today}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setBackupFeedback({
+        type: 'success',
+        message: `Backup exportado com ${sermons.length} mensagem(ns), ${events.length} evento(s) e ${backgroundAssets.length} fundo(s). Abra este arquivo no outro aparelho em Ajustes > Importar Backup.`,
+      });
+    } catch {
+      setBackupFeedback({
+        type: 'error',
+        message: 'Não foi possível gerar o arquivo de backup.',
+      });
+    }
+  };
+
+  const handleImportBackupFile = async (file: File) => {
+    try {
+      const raw = await file.text();
+      const parsed = parseSermonBackupBundle(raw);
+      if (!parsed) {
+        setBackupFeedback({
+          type: 'error',
+          message: 'Arquivo inválido. Selecione um backup .json exportado pelo YESHUA.',
+        });
+        return;
+      }
+
+      const existingMap = new Map(sermons.map((s) => [sanitizeId(s.id, 'sermon'), s]));
+      let addedCount = 0;
+      let updatedCount = 0;
+
+      for (const incoming of parsed.sermons) {
+        const cleanId = sanitizeId(incoming.id, 'sermon');
+        const current = existingMap.get(cleanId);
+        if (!current) {
+          existingMap.set(cleanId, incoming);
+          addedCount += 1;
+        } else if (
+          incoming.updatedAt &&
+          current.updatedAt &&
+          incoming.updatedAt > current.updatedAt
+        ) {
+          existingMap.set(cleanId, incoming);
+          updatedCount += 1;
+        }
+      }
+
+      const nextSermons = Array.from(existingMap.values());
+      const nextFolders = Array.from(new Set([...folders, ...parsed.folders]));
+      const nextThemes = Array.from(new Set([...preachingThemes, ...parsed.preachingThemes]));
+      const existingNoteIds = new Set(quickNotes.map((n) => n.id));
+      const nextNotes = [
+        ...quickNotes,
+        ...parsed.quickNotes.filter((n) => !existingNoteIds.has(n.id)),
+      ];
+      const existingEventIds = new Set(events.map((ev) => ev.id));
+      const nextEvents = [
+        ...events,
+        ...parsed.events.filter((ev) => !existingEventIds.has(ev.id)),
+      ];
+      const existingBgIds = new Set(backgroundAssets.map((bg) => bg.id));
+      const nextBackgrounds = [
+        ...backgroundAssets,
+        ...parsed.backgroundAssets.filter((bg) => !existingBgIds.has(bg.id)),
+      ].slice(0, MAX_STORED_BACKGROUNDS);
+      const existingHighlightKeys = new Set(savedHighlights.map((h) => h.key));
+      const nextHighlights = [
+        ...savedHighlights,
+        ...parsed.savedHighlights.filter((h) => !existingHighlightKeys.has(h.key)),
+      ];
+
+      setSermons(nextSermons);
+      setFolders(nextFolders);
+      setPreachingThemes(nextThemes);
+      setQuickNotes(nextNotes);
+      setEvents(nextEvents);
+      setBackgroundAssets(nextBackgrounds);
+      setSavedHighlights(nextHighlights);
+      if (!preacherName.trim() && parsed.preacherName) {
+        setPreacherName(parsed.preacherName);
+      }
+
+      setBackupFeedback({
+        type: 'success',
+        message: `Importação concluída: ${addedCount} nova(s), ${updatedCount} atualizada(s). Total neste aparelho: ${nextSermons.length} mensagem(ns).`,
+      });
+    } catch {
+      setBackupFeedback({
+        type: 'error',
+        message: 'Não foi possível ler o arquivo selecionado.',
+      });
+    }
+  };
+
+  const applyMergedDriveState = useCallback(
+    (parsed: NonNullable<ReturnType<typeof parseSermonBackupBundle>>) => {
+      const { merged, addedSermons, updatedSermons } = mergeDriveBundleWithLocalState(
+        {
+          sermons,
+          folders,
+          preachingThemes,
+          quickNotes,
+          events,
+          backgroundAssets,
+          savedHighlights,
+          preacherName,
+          bibleVersion,
+          slideTheme,
+        },
+        parsed,
+        defaultSermonIds
+      );
+      setSermons(merged.sermons);
+      setFolders(merged.folders);
+      setPreachingThemes(merged.preachingThemes);
+      setQuickNotes(merged.quickNotes);
+      setEvents(merged.events);
+      setBackgroundAssets(merged.backgroundAssets);
+      setSavedHighlights(merged.savedHighlights);
+      if (!preacherName.trim() && merged.preacherName) {
+        setPreacherName(merged.preacherName);
+      }
+      return { addedSermons, updatedSermons, total: merged.sermons.length };
+    },
+    [
+      sermons,
+      folders,
+      preachingThemes,
+      quickNotes,
+      events,
+      backgroundAssets,
+      savedHighlights,
+      preacherName,
+      bibleVersion,
+      slideTheme,
+      defaultSermonIds,
+    ]
+  );
+
+  const handleSignInGoogle = async () => {
+    setIsSigningInGoogle(true);
+    setAuthNotice(null);
+    setDriveError(null);
+    setDriveFeedback(null);
+    try {
+      const { user, accessToken } = await signInWithGoogleDrive();
+      setGoogleUser(user);
+      setDriveAccessToken(accessToken);
+      const inspection = await refreshDriveInspection(accessToken);
+      if (inspection?.backupFile) {
+        const hasOnlyDefaultsLocally = sermons.every((s) => defaultSermonIds.has(s.id));
+        if (hasOnlyDefaultsLocally) {
+          const downloaded = await downloadDriveBackupBundle(accessToken, inspection.backupFile.id);
+          if (downloaded) {
+            const stats = applyMergedDriveState(downloaded);
+            setDriveFeedback({
+              type: 'success',
+              message: `Backup do Google Drive restaurado automaticamente: ${stats.addedSermons} nova(s) mensagem(ns) carregada(s).`,
+            });
+          }
+        }
+      }
+    } catch (err: unknown) {
+      setAuthNotice(
+        err instanceof Error ? err.message : 'Não foi possível conectar ao Google Drive.'
+      );
+    } finally {
+      setIsSigningInGoogle(false);
+    }
+  };
+
+  const handleSignOutGoogle = async () => {
+    await logoutGoogleAccount();
+    clearKnownCloudSyncCache();
+    syncedSermonRefsRef.current.clear();
+    syncedEventRefsRef.current.clear();
+    syncedBgRefsRef.current.clear();
+    syncedPrefsSigRef.current = '';
+    setGoogleUser(null);
+    setDriveAccessToken(null);
+    setDriveInspection(null);
+    setDriveError(null);
+    setDriveFeedback(null);
+    setCloudSyncStatus('idle');
+    setLastCloudSyncAt(null);
+  };
+
+  const handleRestoreFromDrive = async () => {
+    if (!driveAccessToken || !driveInspection?.backupFile?.id) return;
+    setIsSyncingDrive(true);
+    setDriveError(null);
+    setDriveFeedback(null);
+    try {
+      const parsed = await downloadDriveBackupBundle(
+        driveAccessToken,
+        driveInspection.backupFile.id
+      );
+      if (!parsed) {
+        setDriveFeedback({
+          type: 'error',
+          message: 'O arquivo de backup no Google Drive está vazio ou inválido.',
+        });
+        return;
+      }
+      const stats = applyMergedDriveState(parsed);
+      const nowIso = new Date().toISOString();
+      setLastDriveSyncAt(nowIso);
+      setLastDriveFileId(driveInspection.backupFile.id);
+      setDriveFeedback({
+        type: 'success',
+        message: `Google Drive sincronizado: ${stats.addedSermons} adicionada(s), ${stats.updatedSermons} atualizada(s). Total: ${stats.total} mensagem(ns).`,
+      });
+    } catch (err: unknown) {
+      if (err instanceof DriveAuthExpiredError) {
+        invalidateCachedDriveAccessToken();
+        setDriveAccessToken(null);
+        setDriveError(err.message);
+      } else {
+        setDriveError(
+          err instanceof Error ? err.message : 'Erro ao baixar dados do Google Drive.'
+        );
+      }
+    } finally {
+      setIsSyncingDrive(false);
+    }
+  };
+
+  const pendingLocalMp3Uploads = useMemo(
+    () =>
+      sermons
+        .filter((s) => s.audioTrack && !s.audioTrack.driveFileId)
+        .map((s) => ({
+          sermonId: s.id,
+          sermonTitle: s.title,
+          fileName: s.audioTrack!.fileName,
+        })),
+    [sermons]
+  );
+
+  const handleRequestUploadBackupToDrive = () => {
+    setPendingDriveConfirmAction({
+      type: 'upload-backup',
+      isOverwrite: Boolean(driveInspection?.backupFile?.id),
+      existingModifiedAt: driveInspection?.backupFile?.modifiedTime,
+      sermonsCount: sermons.length,
+      foldersCount: folders.length,
+      eventsCount: events.length,
+      notesCount: quickNotes.length,
+      backgroundsCount: backgroundAssets.length,
+      pendingAudioUploads: pendingLocalMp3Uploads,
+    });
+  };
+
+  const handleRequestUploadAudioToDrive = (targetSermon: Sermon) => {
+    if (!targetSermon.audioTrack) return;
+    setPendingDriveConfirmAction({
+      type: 'upload-audio',
+      sermonId: targetSermon.id,
+      sermonTitle: targetSermon.title,
+      fileName: targetSermon.audioTrack.fileName,
+    });
+  };
+
+  const handleRequestDeleteDriveFile = (file: DriveFileMeta, isBackupJson: boolean) => {
+    setPendingDriveConfirmAction({
+      type: 'delete-drive-file',
+      fileId: file.id,
+      fileName: file.name,
+      isBackupJson,
+    });
+  };
+
+  const resolveBlobForSermonAudio = async (
+    track: NonNullable<Sermon['audioTrack']>
+  ): Promise<Blob | null> => {
+    const cached = await loadAudioBlobLocally(track.url);
+    if (cached?.blob) return cached.blob;
+    try {
+      const res = await fetch(track.url);
+      if (res.ok) {
+        const blob = await res.blob();
+        await saveAudioBlobLocally({
+          key: track.url,
+          blob,
+          fileName: track.fileName,
+          mimeType: blob.type || 'audio/mpeg',
+          driveFileId: track.driveFileId,
+          updatedAt: Date.now(),
+        });
+        return blob;
+      }
+    } catch {}
+    return null;
+  };
+
+  const handleExecuteConfirmedDriveAction = async () => {
+    const action = pendingDriveConfirmAction;
+    if (!action || !driveAccessToken) return;
+
+    setIsSyncingDrive(true);
+    setDriveError(null);
+    setDriveFeedback(null);
+
+    try {
+      if (action.type === 'upload-audio') {
+        const target = sermons.find((s) => s.id === action.sermonId);
+        if (!target?.audioTrack) {
+          throw new Error('Áudio MP3 não encontrado nesta mensagem.');
+        }
+        const blob = await resolveBlobForSermonAudio(target.audioTrack);
+        if (!blob) {
+          throw new Error(
+            'Não foi possível localizar os dados locais deste MP3 para envio. Reanexe o arquivo.'
+          );
+        }
+        const uploaded = await uploadMp3ToDrive(driveAccessToken, {
+          file: blob,
+          fileName: target.audioTrack.fileName,
+          folderId: driveInspection?.folderId,
+          sermonId: target.id,
+        });
+        await saveAudioBlobLocally({
+          key: target.audioTrack.url,
+          blob,
+          fileName: target.audioTrack.fileName,
+          mimeType: 'audio/mpeg',
+          driveFileId: uploaded.file.id,
+          updatedAt: Date.now(),
+        });
+        setSermons((prev) =>
+          prev.map((s) =>
+            s.id === target.id && s.audioTrack
+              ? {
+                  ...s,
+                  audioTrack: { ...s.audioTrack, driveFileId: uploaded.file.id },
+                }
+              : s
+          )
+        );
+        await refreshDriveInspection(driveAccessToken);
+        setDriveFeedback({
+          type: 'success',
+          message: `MP3 "${target.audioTrack.fileName}" salvo no Google Drive com sucesso.`,
+        });
+      } else if (action.type === 'upload-backup') {
+        let updatedSermons = [...sermons];
+        let workingFolderId = driveInspection?.folderId || null;
+
+        for (let i = 0; i < updatedSermons.length; i++) {
+          const s = updatedSermons[i];
+          if (s.audioTrack && !s.audioTrack.driveFileId) {
+            const blob = await resolveBlobForSermonAudio(s.audioTrack);
+            if (blob) {
+              const up = await uploadMp3ToDrive(driveAccessToken, {
+                file: blob,
+                fileName: s.audioTrack.fileName,
+                folderId: workingFolderId,
+                sermonId: s.id,
+              });
+              workingFolderId = up.folderId;
+              updatedSermons[i] = {
+                ...s,
+                audioTrack: { ...s.audioTrack, driveFileId: up.file.id },
+              };
+            }
+          }
+        }
+
+        const bundle = buildDriveBundleFromState({
+          sermons: updatedSermons,
+          folders,
+          preachingThemes,
+          quickNotes,
+          events,
+          backgroundAssets,
+          savedHighlights,
+          preacherName,
+          bibleVersion,
+          slideTheme,
+        });
+
+        const saved = await saveBackupBundleToDrive(driveAccessToken, {
+          bundle,
+          folderId: workingFolderId,
+          existingFileId: driveInspection?.backupFile?.id || lastDriveFileId,
+        });
+
+        setSermons(updatedSermons);
+        const nowIso = new Date().toISOString();
+        setLastDriveSyncAt(nowIso);
+        setLastDriveFileId(saved.file.id);
+        await refreshDriveInspection(driveAccessToken);
+        setDriveFeedback({
+          type: 'success',
+          message: `Backup salvo no Google Drive (${updatedSermons.length} mensagem(ns) e ${events.length} evento(s)).`,
+        });
+      } else if (action.type === 'delete-drive-file') {
+        await deleteDriveFile(driveAccessToken, action.fileId);
+        if (!action.isBackupJson) {
+          setSermons((prev) =>
+            prev.map((s) =>
+              s.audioTrack?.driveFileId === action.fileId
+                ? {
+                    ...s,
+                    audioTrack: {
+                      url: s.audioTrack.url,
+                      fileName: s.audioTrack.fileName,
+                      defaultVolume: s.audioTrack.defaultVolume,
+                      loop: s.audioTrack.loop,
+                    },
+                  }
+                : s
+            )
+          );
+        } else {
+          setLastDriveFileId(null);
+        }
+        await refreshDriveInspection(driveAccessToken);
+        setDriveFeedback({
+          type: 'success',
+          message: `Arquivo "${action.fileName}" removido do Google Drive.`,
+        });
+      }
+      setPendingDriveConfirmAction(null);
+    } catch (err: unknown) {
+      if (err instanceof DriveAuthExpiredError) {
+        invalidateCachedDriveAccessToken();
+        setDriveAccessToken(null);
+        setDriveError(err.message);
+        setPendingDriveConfirmAction(null);
+      } else {
+        setDriveError(
+          err instanceof Error ? err.message : 'Erro ao atualizar arquivos no Google Drive.'
+        );
+      }
+    } finally {
+      setIsSyncingDrive(false);
+    }
+  };
+
+  // If Pulpit Mode is active, render full-screen pulpit focus interface
+  if (isPulpitActive && activeSermon) {
+    return (
+      <>
+        <PulpitView
+          sermon={activeSermon}
+          currentTopicIndex={currentTopicIndex}
+          onSelectTopicIndex={handleSelectTopicAndClearVerse}
+          onExitPulpit={() => setIsPulpitActive(false)}
+          elapsedSeconds={elapsedSeconds}
+          totalSeconds={totalSeconds}
+          isRunning={isRunning}
+          onTogglePlay={handleTogglePlay}
+          onResetTimer={handleResetTimer}
+          onAddMinutes={handleAddMinutes}
+          soundEnabled={soundEnabled}
+          onToggleSound={() => setSoundEnabled(!soundEnabled)}
+          onOpenProjection={() => setIsProjectionOpen(true)}
+          onUpdateTopicScripture={handleUpdateTopicScripture}
+          bibleVersion={bibleVersion}
+          onChangeBibleVersion={handleChangeBibleVersion}
+          highlightedVerses={highlightedVerses}
+          onToggleBibleHighlight={handleToggleDrawerHighlight}
+          pairingCode={pairingCode}
+          connectedDisplays={connectedDisplays}
+          isBlackout={isBlackout}
+          onToggleBlackout={() => setIsBlackout((prev) => !prev)}
+          onProjectVerse={handleProjectBibleVerse}
+          customVerseSlide={customVerseSlide}
+          onClearCustomVerseSlide={() => setCustomVerseSlide(null)}
+          btDeviceName={bluetooth.status === 'connected' ? bluetooth.deviceName : null}
+          versesPerScreen={versesPerScreen}
+          onChangeVersesPerScreen={setVersesPerScreen}
+          audioState={projectionAudioState}
+          onToggleAudioPlay={handleToggleAudioPlay}
+          onAdjustAudioVolume={handleAdjustAudioVolume}
+          onSetAudioVolume={handleSetAudioVolume}
+          onToggleAudioLoop={handleToggleAudioLoop}
+        />
+        <SlideProjectionModal
+          isOpen={isProjectionOpen}
+          onClose={() => setIsProjectionOpen(false)}
+          sermon={activeSermon}
+          currentTopicIndex={currentTopicIndex}
+          onSelectTopicIndex={handleSelectTopicAndClearVerse}
+          pairingCode={pairingCode}
+          connectedDisplays={connectedDisplays}
+          isSocketConnected={isSocketConnected}
+          isHttpFallbackActive={isHttpFallbackActive}
+          cloudRelayActive={cloudRelayActive}
+          cloudRelayError={cloudRelayError}
+          receiverBaseUrl={receiverBaseUrl}
+          receiverDirectUrl={receiverDirectUrl}
+          publicReceiverDirectUrl={publicReceiverDirectUrl}
+          isDevHost={isDevHost}
+          publicUrlReachable={publicUrlReachable}
+          onDownloadStandaloneHtml={downloadStandaloneTelaoFile}
+          onRetryCloudSync={() => void retryCloudSync()}
+          onRegenerateCode={regenerateCode}
+          isBlackout={isBlackout}
+          onToggleBlackout={() => setIsBlackout((prev) => !prev)}
+          slideTheme={slideTheme}
+          onChangeSlideTheme={handleChangeSlideTheme}
+          customVerseSlide={customVerseSlide}
+          onClearCustomVerseSlide={() => setCustomVerseSlide(null)}
+          btSupported={bluetooth.isSupported}
+          btStatus={bluetooth.status}
+          btDeviceName={bluetooth.deviceName}
+          onConnectBluetooth={() => bluetooth.connectDevice(false)}
+          onDisconnectBluetooth={bluetooth.disconnectDevice}
+          versesPerScreen={versesPerScreen}
+          activeFontScale={activeSlideFontScale}
+          onAdjustActiveFontScale={handleAdjustActiveFontScale}
+          onOpenSlideStyleModal={() => setSlideStyleModalIndex(currentTopicIndex)}
+          audioState={projectionAudioState}
+          onToggleAudioPlay={handleToggleAudioPlay}
+          onAdjustAudioVolume={handleAdjustAudioVolume}
+          onSetAudioVolume={handleSetAudioVolume}
+          onToggleAudioLoop={handleToggleAudioLoop}
+        />
+        <SlideStyleModal
+          isOpen={slideStyleModalIndex !== null}
+          onClose={() => setSlideStyleModalIndex(null)}
+          sermon={activeSermon}
+          initialTopicIndex={slideStyleModalIndex ?? currentTopicIndex}
+          slideTheme={slideTheme}
+          onUpdateSermon={handleUpdateSermon}
+          backgroundAssets={backgroundAssets}
+          onAddBackgroundAssets={handleAddBackgroundAssets}
+          onRenameBackgroundAsset={handleRenameBackgroundAsset}
+          onDeleteBackgroundAsset={handleDeleteBackgroundAsset}
+        />
+      </>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#EFECE4] dark:bg-[#070A10] text-stone-900 dark:text-slate-100 flex flex-col font-sans transition-colors">
+      {/* Universal Top & Bottom Shell */}
+      <Header
+        activeTab={activeTab}
+        onSelectTab={(tab) => {
+          if (tab === 'sermons') {
+            setMessagesView('folders');
+          }
+          setActiveTab(tab);
+        }}
+        uiTheme={uiTheme}
+        onChangeUiTheme={handleChangeUiTheme}
+        preacherName={preacherName}
+        folderHeader={activeTab === 'sermons' ? folderHeader : null}
+        googleAccountState={{
+          isSignedIn: Boolean(googleUser),
+          hasDriveToken: Boolean(driveAccessToken),
+          photoUrl: googleUser?.photoURL || null,
+          displayName: googleUser?.displayName || null,
+        }}
+      />
+
+      {/* Main Tab Routing */}
+      <main className="flex-1 pb-24">
+        {/* Tab 0: Home Dashboard */}
+        {activeTab === 'home' && activeSermon && (
+          <HomeDashboard
+            userName={preacherName.trim() || googleUser?.displayName || null}
+            activeSermon={activeSermon}
+            sermonsCount={sermons.length}
+            events={events}
+            foldersCount={folders.length}
+            notes={quickNotes}
+            onStartPreaching={handleEnterPulpitWithSermon}
+            onEditActiveSermon={(sermon) => {
+              handleSelectSermon(sermon.id);
+              setSelectedFolder(sermon.folder || 'Pregação');
+              setMessagesView('editor');
+              setActiveTab('sermons');
+            }}
+            onOpenSchedule={() => setActiveTab('schedule')}
+            onOpenMessages={(opts) => {
+              setSelectedPreachingTheme(null);
+              if (opts?.view === 'favorites') {
+                setMessagesView('favorites');
+              } else if (opts?.folderName) {
+                setSelectedFolder(opts.folderName);
+                setMessagesView('folder');
+              } else {
+                setMessagesView('folders');
+              }
+              setActiveTab('sermons');
+            }}
+            onOpenNotes={() => setActiveTab('notes')}
+            onOpenProjector={() => setActiveTab('projection')}
+            onOpenTimer={() => setActiveTab('pulpit')}
+            onOpenImport={() => setIsImportOpen(true)}
+            onOpenFlourish={() => setIsFlourishOpen(true)}
+            onOpenAiPresentation={(source) => openAiWizard(source || 'new-idea')}
+            onCreateBlankSermon={() => {
+              handleCreateSermon(selectedFolder || 'Pregação');
+              setMessagesView('editor');
+              setActiveTab('sermons');
+            }}
+            onOpenBiblePassage={(book, chapter, verse) => {
+              setRequestedBiblePassage({
+                book,
+                chapter,
+                verse,
+                nonce: Date.now(),
+              });
+              setActiveTab('bible');
+            }}
+          />
+        )}
+
+        {/* Tab 1: Pulpit & Timer Hub */}
+        {activeTab === 'pulpit' && (
+          <div className="mx-auto max-w-5xl px-4 sm:px-6 py-6 space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => setActiveTab('home')}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] px-3.5 py-2 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Voltar ao Início</span>
+              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsFlourishOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] px-3.5 py-2 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[#D99B00]" />
+                  <span>Florescer Ideia (IA)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsImportOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] px-3.5 py-2 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
+                >
+                  <FileUp className="w-3.5 h-3.5 text-[#D99B00]" />
+                  <span>Importar Word / PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (activeSermon) handleEnterPulpitWithSermon(activeSermon);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-4 py-2 text-xs font-bold text-stone-950 shadow-sm transition-colors"
+                >
+                  <Presentation className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate max-w-[180px] sm:max-w-xs">
+                    Subir ao Púlpito
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {/* The Central Preacher Timer Component */}
+            <PreacherTimer
+              elapsedSeconds={elapsedSeconds}
+              totalSeconds={totalSeconds}
+              isRunning={isRunning}
+              onTogglePlay={handleTogglePlay}
+              onReset={handleResetTimer}
+              onAddMinutes={handleAddMinutes}
+              onSetTotalMinutes={handleSetTotalMinutes}
+              soundEnabled={soundEnabled}
+              onToggleSound={() => setSoundEnabled(!soundEnabled)}
+            />
+
+            {/* Feature Highlight Cards */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+              <div className="rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-5 shadow-sm space-y-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                  <Clock className="w-4 h-4" />
+                </div>
+                <h3 className="font-display text-sm font-bold text-stone-900 dark:text-white">
+                  Cronômetro com Alerta por Cor
+                </h3>
+                <p className="text-xs text-stone-500 dark:text-slate-400 leading-relaxed">
+                  Verde no início, amarelo na metade e vermelho aos 80%. Ao estourar, a tela pisca suavemente para conclusão tranquila.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-5 shadow-sm space-y-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-500/15 text-[#B8860B] dark:text-[#F5B700]">
+                  <BookOpen className="w-4 h-4" />
+                </div>
+                <h3 className="font-display text-sm font-bold text-stone-900 dark:text-white">
+                  Bíblia Integrada sem Sair da Tela
+                </h3>
+                <p className="text-xs text-stone-500 dark:text-slate-400 leading-relaxed">
+                  Toque na referência do tópico e abra o texto completo NVI, ARA ou NVT sem interromper o cronômetro do púlpito.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-5 shadow-sm space-y-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-rose-500/15 text-rose-600 dark:text-rose-400">
+                  <Tv className="w-4 h-4" />
+                </div>
+                <h3 className="font-display text-sm font-bold text-stone-900 dark:text-white">
+                  Projeção Sincronizada no Telão
+                </h3>
+                <p className="text-xs text-stone-500 dark:text-slate-400 leading-relaxed">
+                  Conecte qualquer PC por código de 6 dígitos, link direto ou arquivo .html e mude os slides ao vivo do púlpito.
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Tab 2: Messages, Folders & Topic Editor */}
+        {activeTab === 'sermons' && (
+          <MessageEditor
+            sermons={sermons}
+            folders={folders}
+            preachingThemes={preachingThemes}
+            activeSermonId={activeSermonId}
+            screenView={messagesView}
+            selectedFolder={selectedFolder}
+            selectedPreachingTheme={selectedPreachingTheme}
+            onChangeScreenView={setMessagesView}
+            onSelectFolder={(f) => {
+              setSelectedPreachingTheme(null);
+              setSelectedFolder(f);
+            }}
+            onSelectPreachingTheme={setSelectedPreachingTheme}
+            onCreateFolder={handleCreateFolder}
+            onDeleteFolder={handleDeleteFolder}
+            onCreatePreachingTheme={handleCreatePreachingTheme}
+            onDeletePreachingTheme={handleDeletePreachingTheme}
+            onSelectSermon={handleSelectSermon}
+            onUpdateSermon={handleUpdateSermon}
+            onCreateSermon={handleCreateSermon}
+            onDeleteSermon={handleDeleteSermon}
+            onToggleFavoriteSermon={handleToggleFavoriteSermon}
+            onMoveSermonToFolder={handleMoveSermonToFolder}
+            onMoveSermonToSubFolder={handleMoveSermonToSubFolder}
+            onEnterPulpitWithSermon={handleEnterPulpitWithSermon}
+            onOpenFlourish={() => setIsFlourishOpen(true)}
+            onOpenImport={() => setIsImportOpen(true)}
+            onOpenProjection={() => setIsProjectionOpen(true)}
+            onOpenAiPresentationWizard={openAiWizard}
+            onOpenBibleForTopic={handleOpenBibleForTopic}
+            onUpdateFolderHeader={setFolderHeader}
+            bibleVersion={bibleVersion}
+            slideTheme={slideTheme}
+            backgroundAssets={backgroundAssets}
+            onAddBackgroundAssets={handleAddBackgroundAssets}
+            onRenameBackgroundAsset={handleRenameBackgroundAsset}
+            onDeleteBackgroundAsset={handleDeleteBackgroundAsset}
+            hasDriveToken={Boolean(driveAccessToken)}
+            onRequestUploadAudioToDrive={handleRequestUploadAudioToDrive}
+            onEnsurePlayableAudioUrl={ensurePlayableAudioUrl}
+          />
+        )}
+
+        {/* Tab 3: Dedicated Complete Bible Browser (NVI / ARA / NVT) */}
+        {activeTab === 'bible' && (
+          <BibleView
+            version={bibleVersion}
+            onChangeVersion={handleChangeBibleVersion}
+            highlightedVerses={highlightedVerses}
+            savedHighlightsList={savedHighlights}
+            onToggleHighlight={handleToggleBibleHighlight}
+            onOpenPulpitDrawer={(book, chapter, verse) => {
+              setBibleDrawerTarget({ book, chapter, verse });
+              setIsBibleDrawerOpen(true);
+            }}
+            onUseVerseInActiveSermon={(verse) => {
+              if (activeSermon && activeSermon.topics[currentTopicIndex]) {
+                handleUpdateTopicScripture(
+                  activeSermon.topics[currentTopicIndex].id,
+                  `${verse.book} ${verse.chapter}:${verse.verse}`,
+                  verse.text
+                );
+              }
+            }}
+            onProjectVerse={handleProjectBibleVerse}
+            activeSermonTitle={activeSermon?.title}
+            requestedPassage={requestedBiblePassage}
+            versesPerScreen={versesPerScreen}
+            onChangeVersesPerScreen={setVersesPerScreen}
+          />
+        )}
+
+        {/* Tab 4: Projection / Slide Manager */}
+        {activeTab === 'projection' && (
+          <div className="mx-auto max-w-5xl px-4 sm:px-6 py-6 space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E5E0D5] dark:border-slate-800 pb-5">
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('home')}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-stone-500 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white mb-2"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Voltar ao Início</span>
+                </button>
+                <span className="block text-[11px] font-bold uppercase tracking-wider text-[#B8860B] dark:text-amber-400">
+                  Telão Público · Link com Código ou Bluetooth
+                </span>
+                <h2 className="font-display text-2xl font-bold text-stone-900 dark:text-white">
+                  Projeção ao Vivo via Link Público ou Bluetooth
+                </h2>
+                <p className="text-xs text-stone-500 dark:text-slate-400">
+                  Qualquer e-mail, aparelho ou navegador abre o link público com o código de 6 dígitos (ou via Bluetooth) sem precisar de login
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setSlideStyleModalIndex(currentTopicIndex)}
+                  className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-50 dark:bg-amber-500/15 px-3.5 py-2.5 text-xs font-bold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-500/25 transition-colors"
+                >
+                  <Palette className="w-4 h-4 shrink-0" />
+                  <span>Fundos &amp; Texto</span>
+                </button>
+
+                <div
+                  className="inline-flex items-center gap-1 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800/90 px-2 py-1.5 text-xs"
+                  title="Tamanho do texto no slide"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleAdjustActiveFontScale(-0.1)}
+                    className="p-1 rounded-lg hover:bg-stone-100 dark:hover:bg-slate-700 text-stone-700 dark:text-slate-200"
+                    aria-label="Diminuir texto do slide"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <span className="font-mono text-[11px] font-bold text-stone-700 dark:text-slate-200 min-w-[38px] text-center tabular-nums">
+                    {Math.round(activeSlideFontScale * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleAdjustActiveFontScale(0.1)}
+                    className="p-1 rounded-lg hover:bg-stone-100 dark:hover:bg-slate-700 text-stone-700 dark:text-slate-200"
+                    aria-label="Aumentar texto do slide"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => openAiWizard('active-sermon')}
+                  className="flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 px-4 py-2.5 text-xs font-bold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 transition-colors"
+                >
+                  <Sparkles className="w-4 h-4 shrink-0" />
+                  <span>Criar Slides IA</span>
+                </button>
+
+                <button
+                  onClick={() => onEnterReceiverMode()}
+                  className="flex items-center gap-2 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800/90 px-4 py-2.5 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
+                >
+                  <MonitorPlay className="w-4 h-4 text-[#D99B00]" />
+                  <span>Parear este PC com Celular / Tablet</span>
+                </button>
+
+                <button
+                  onClick={() => setIsProjectionOpen(true)}
+                  className="flex items-center gap-2 rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-5 py-2.5 text-xs font-bold text-stone-950 active:scale-95 transition-all shadow-sm"
+                >
+                  <Tv className="w-4 h-4" />
+                  <span>Abrir Prévia do Telão</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Real-Time Multi-Device Pairing Control Card */}
+            <div className="rounded-2xl border border-[#E5E0D5] dark:border-amber-500/30 bg-white dark:bg-[#111722] p-5 sm:p-6 shadow-sm space-y-5">
+              {/* Transmission Channel Tabs */}
+              <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3 border-b border-[#EFECE4] dark:border-slate-800 pb-4">
+                <div className="grid grid-cols-2 sm:inline-flex items-center gap-1 rounded-xl bg-[#FAF8F4] dark:bg-slate-900 p-1 border border-[#E5E0D5] dark:border-slate-800 text-xs font-semibold w-full sm:w-auto">
+                  <button
+                    type="button"
+                    onClick={() => setTransmissionMode('online')}
+                    className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 sm:px-3 py-2 transition-colors whitespace-nowrap ${
+                      transmissionMode === 'online'
+                        ? 'bg-[#F5B700] text-stone-950 font-bold'
+                        : 'text-stone-500 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <Wifi className="w-3.5 h-3.5 shrink-0" />
+                    <span className="sm:hidden">Online / PAN</span>
+                    <span className="hidden sm:inline">Online / PAN (Código)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTransmissionMode('bluetooth')}
+                    className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 sm:px-3 py-2 transition-colors whitespace-nowrap ${
+                      transmissionMode === 'bluetooth'
+                        ? 'bg-sky-500 text-slate-950 font-bold'
+                        : 'text-stone-500 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <Bluetooth className="w-3.5 h-3.5 shrink-0" />
+                    <span className="sm:hidden">Bluetooth BLE</span>
+                    <span className="hidden sm:inline">Bluetooth Direto (BLE)</span>
+                  </button>
+                </div>
+
+                {/* Global Slide Theme & Blackout Controls */}
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-stone-500 dark:text-slate-400">
+                    <span>Tema:</span>
+                    {(['noir', 'gold', 'minimal', 'warm'] as const).map((thm) => (
+                      <button
+                        key={thm}
+                        onClick={() => handleChangeSlideTheme(thm)}
+                        className={`rounded-lg px-2.5 py-1 capitalize transition-colors ${
+                          slideTheme === thm
+                            ? 'bg-[#F5B700] text-stone-950 font-bold'
+                            : 'bg-[#FAF8F4] dark:bg-slate-800 border border-[#E5E0D5] dark:border-slate-700 text-stone-700 dark:text-slate-300'
+                        }`}
+                      >
+                        {thm}
+                      </button>
+                    ))}
+                  </div>
+
+                  {customVerseSlide && (
+                    <button
+                      onClick={() => setCustomVerseSlide(null)}
+                      className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-700 dark:text-amber-300"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Limpar ({customVerseSlide.reference})</span>
+                    </button>
+                  )}
+
+                  <button
+                    onClick={() => setIsBlackout((prev) => !prev)}
+                    className={`flex items-center gap-1.5 rounded-lg border px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                      isBlackout
+                        ? 'border-rose-500 bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                        : 'border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 text-stone-700 dark:text-slate-200'
+                    }`}
+                  >
+                    {isBlackout ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                    <span>{isBlackout ? 'Restaurar Telão' : 'Blackout Ao Vivo'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div
+                data-testid="projection-tab-audio-bar"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] dark:border-amber-500/30 bg-[#FAF8F4] dark:bg-slate-900/70 px-4 py-2.5 text-xs"
+              >
+                {projectionAudioState ? (
+                  <>
+                    <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={handleToggleAudioPlay}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold transition-colors ${
+                          projectionAudioState.isPlaying
+                            ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                            : 'bg-[#F5B700] text-stone-950 hover:bg-[#E5A900]'
+                        }`}
+                      >
+                        {projectionAudioState.isPlaying ? (
+                          <Pause className="w-3.5 h-3.5 fill-current" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                        )}
+                        <span>
+                          {projectionAudioState.isPlaying
+                            ? 'Pausar MP3 no Telão'
+                            : 'Tocar MP3 no Telão'}
+                        </span>
+                      </button>
+
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Music className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
+                        <span className="font-semibold text-stone-800 dark:text-slate-100 truncate max-w-[180px]">
+                          {projectionAudioState.fileName}
+                        </span>
+                        <span className="text-[11px] text-stone-500 dark:text-slate-400 hidden sm:inline">
+                          · Mantém o slide atual no Telão
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleToggleAudioLoop}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          projectionAudioState.loop
+                            ? 'border-amber-500/50 bg-amber-500/15 text-[#9C6F00] dark:text-amber-300'
+                            : 'border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-stone-600 dark:text-slate-300'
+                        }`}
+                      >
+                        <Repeat className="w-3 h-3" />
+                        <span>{projectionAudioState.loop ? 'Plano de fundo' : 'Tocar 1x'}</span>
+                      </button>
+
+                      <div className="flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1">
+                        <Volume2 className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
+                        <button
+                          type="button"
+                          onClick={() => handleAdjustAudioVolume(-0.1)}
+                          className="p-0.5 rounded hover:bg-stone-100 dark:hover:bg-slate-700"
+                          aria-label="Diminuir volume do MP3"
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          aria-label="Controle de volume MP3 no Telão"
+                          value={Math.round(clampAudioVolume(projectionAudioState.volume) * 100)}
+                          onChange={(e) => handleSetAudioVolume(Number(e.target.value) / 100)}
+                          className="w-20 accent-[#F5B700] cursor-pointer"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleAdjustAudioVolume(0.1)}
+                          className="p-0.5 rounded hover:bg-stone-100 dark:hover:bg-slate-700"
+                          aria-label="Aumentar volume do MP3"
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                        <span className="font-mono text-[11px] font-bold text-[#9C6F00] dark:text-[#F5B700] min-w-[34px] text-right tabular-nums">
+                          {formatAudioVolumePercent(projectionAudioState.volume)}
+                        </span>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-3 w-full">
+                    <div className="flex items-center gap-2">
+                      <label className="inline-flex items-center gap-1.5 rounded-lg bg-[#F5B700] text-stone-950 hover:bg-[#E5A900] px-3.5 py-1.5 text-xs font-bold cursor-pointer transition-colors">
+                        <Music className="w-3.5 h-3.5" />
+                        <span>Selecionar MP3 para o Telão</span>
+                        <input
+                          type="file"
+                          accept="audio/mpeg,audio/mp3,audio/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (f) handleQuickUploadPresentationAudio(f);
+                          }}
+                        />
+                      </label>
+                      <span className="text-stone-500 dark:text-slate-400 text-[11px]">
+                        · Toca no telão a qualquer momento mantendo o último slide (fundo/som)
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {transmissionMode === 'online' ? (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  {/* Left: Generated 6-Digit Pairing Code */}
+                  <div className="lg:col-span-5 flex flex-col justify-between gap-4 border-b lg:border-b-0 lg:border-r border-[#EFECE4] dark:border-slate-800 pb-5 lg:pb-0 lg:pr-6">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-mono uppercase tracking-wider text-stone-500 dark:text-slate-400">
+                          Código do Seu Tablet / Púlpito
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-0.5 text-[11px] font-mono font-semibold border ${
+                            connectedDisplays > 0 || cloudRelayActive
+                              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                              : isSocketConnected || isHttpFallbackActive
+                              ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                              : 'border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 text-stone-500 dark:text-slate-400'
+                          }`}
+                        >
+                          <Wifi className="w-3 h-3" />
+                          {connectedDisplays > 0
+                            ? `${connectedDisplays} tela(s) conectada(s)`
+                            : cloudRelayActive
+                            ? 'Sala Pública Ativa · Qualquer Conta'
+                            : isSocketConnected || isHttpFallbackActive
+                            ? 'Sala Ativa (Rede Local)'
+                            : 'Publicando sala...'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-stone-500 dark:text-slate-400">
+                        Envie o link compartilhado ao lado ou digite este código de 6 dígitos no telão. Qualquer conta ou navegador entra direto na apresentação.
+                      </p>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-950 px-4 py-3">
+                      <span
+                        data-testid="host-pairing-code"
+                        className="font-mono text-3xl sm:text-4xl font-extrabold tracking-[0.2em] text-[#B8860B] dark:text-[#F5B700] tabular-nums"
+                      >
+                        {pairingCode || '------'}
+                      </span>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() => pairingCode && handleCopyPairingValue('code', pairingCode)}
+                          className="flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
+                          title="Copiar código"
+                        >
+                          {copiedKey === 'code' ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-500" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          <span>{copiedKey === 'code' ? 'Copiado' : 'Copiar'}</span>
+                        </button>
+
+                        <button
+                          onClick={regenerateCode}
+                          className="p-2 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white transition-colors"
+                          title="Gerar novo código de conexão"
+                          aria-label="Gerar novo código"
+                        >
+                          <RefreshCw className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Right: Public Shared Room Link & Standalone File */}
+                  <div className="lg:col-span-7 flex flex-col justify-between gap-4">
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-mono uppercase tracking-wider text-stone-500 dark:text-slate-400">
+                          Link Público da Sala (Abre Direto na Apresentação)
+                        </span>
+                        {isDevHost && (
+                          <button
+                            type="button"
+                            onClick={() => void recheckPublicUrl()}
+                            disabled={checkingPublicUrl}
+                            className="inline-flex items-center gap-1 text-[11px] font-mono text-amber-700 dark:text-amber-300 disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${checkingPublicUrl ? 'animate-spin' : ''}`} />
+                            <span>{checkingPublicUrl ? 'Verificando link...' : 'Verificar link público'}</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-950 px-3.5 py-2.5">
+                        <LinkIcon className="w-4 h-4 text-[#D99B00] shrink-0" />
+                        <code
+                          data-testid="receiver-public-link"
+                          className="flex-1 font-mono text-xs text-stone-700 dark:text-slate-200 truncate min-w-[180px]"
+                        >
+                          {publicReceiverDirectUrl || receiverDirectUrl}
+                        </code>
+                        <button
+                          type="button"
+                          data-testid="copy-shared-room-link-btn"
+                          onClick={() =>
+                            handleCopyPairingValue(
+                              'link',
+                              publicReceiverDirectUrl || receiverDirectUrl
+                            )
+                          }
+                          className="flex items-center gap-1 rounded-lg bg-[#F5B700] hover:bg-[#E5A900] px-3 py-1.5 text-xs font-bold text-stone-950 transition-colors"
+                        >
+                          {copiedKey === 'link' ? (
+                            <Check className="w-3.5 h-3.5" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          <span>{copiedKey === 'link' ? 'Link Copiado!' : 'Copiar Link da Sala'}</span>
+                        </button>
+
+                        <a
+                          href={receiverDirectUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300 hover:border-[#F5B700] transition-colors"
+                          title="Abrir sala compartilhada direto nesta apresentação"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Abrir Sala</span>
+                        </a>
+
+                        <a
+                          href={isDevHost && publicUrlReachable !== true ? localPreviewBaseUrl : receiverBaseUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[11px] font-medium text-stone-600 dark:text-slate-300 hover:border-[#F5B700] transition-colors"
+                          title="Abrir tela para digitar manualmente um código de sala"
+                        >
+                          <span>Digitar Código</span>
+                        </a>
+                      </div>
+
+                      {isDevHost && publicUrlReachable === false && (
+                        <p className="text-[11px] text-amber-800 dark:text-amber-300/90 px-1">
+                          Nota do ambiente de prévia: no AI Studio, clique em <strong>Compartilhar / Share</strong> no topo caso o link <code className="font-mono">ais-pre-...</code> retorne 404 em outro dispositivo, ou baixe o arquivo <code className="font-mono">.html</code> abaixo.
+                        </p>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/35 bg-emerald-50 dark:bg-emerald-500/10 px-4 py-3 text-xs text-emerald-900 dark:text-emerald-100">
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <p className="font-semibold text-emerald-800 dark:text-emerald-300">
+                            Alternativa universal em arquivo único (.html):
+                          </p>
+                          <p className="text-[11px] text-emerald-800/85 dark:text-emerald-100/85 leading-relaxed">
+                            Baixe este arquivo para abrir a apresentação em qualquer PC ou navegador sem depender de link nem conta Google.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="download-standalone-telao"
+                          onClick={downloadStandaloneTelaoFile}
+                          className="flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-bold text-white transition-colors shrink-0"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Baixar Telão (.html)</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {cloudRelayError && (
+                      <div
+                        role="alert"
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-200"
+                      >
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                          <AlertCircle className="w-4 h-4 text-rose-500 dark:text-rose-400 shrink-0" />
+                          <span>{cloudRelayError}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void retryCloudSync()}
+                          className="rounded-lg border border-rose-400/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-100 hover:bg-rose-500/25 transition-colors shrink-0"
+                        >
+                          Tentar Novamente
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 px-4 py-3 text-xs text-stone-600 dark:text-slate-300 leading-relaxed">
+                      <strong className="text-amber-800 dark:text-amber-300">Dica sem Wi-Fi:</strong> Ative a{' '}
+                      <span className="font-semibold text-stone-900 dark:text-white">Ancoragem Bluetooth (PAN)</span> entre o celular/tablet e o computador para usar o mesmo código de 6 dígitos em rede local.
+                    </div>
+
+                    <div
+                      data-testid="projection-local-storage-note"
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#0D131D] px-4 py-3 text-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="font-bold text-stone-800 dark:text-slate-100 flex items-center gap-1.5">
+                          <HardDrive className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
+                          <span>
+                            {sermons.length} mensagens salvas localmente neste aparelho
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-stone-500 dark:text-slate-400">
+                          A sala compartilhada acima projeta os slides ao vivo para qualquer conta. Para copiar todas as suas mensagens para outro aparelho, use Backup (.json) em Ajustes.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('account')}
+                        className="rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 px-3 py-1.5 text-[11px] font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors shrink-0"
+                      >
+                        Backup (.json)
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6" data-testid="bluetooth-panel">
+                  <div className="lg:col-span-6 space-y-4 border-b lg:border-b-0 lg:border-r border-[#EFECE4] dark:border-slate-800 pb-5 lg:pb-0 lg:pr-6">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-mono uppercase tracking-wider text-sky-600 dark:text-sky-400">
+                        Transmissão BLE GATT
+                      </span>
+                      <span
+                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-0.5 text-[11px] font-mono font-semibold border whitespace-nowrap ${
+                          bluetooth.status === 'connected'
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                            : bluetooth.isSupported
+                            ? 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                            : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                        }`}
+                      >
+                        {bluetooth.status === 'connected' ? (
+                          <>
+                            <BluetoothConnected className="w-3 h-3 shrink-0" />
+                            <span>{bluetooth.deviceName || 'Conectado'}</span>
+                          </>
+                        ) : bluetooth.isSupported ? (
+                          <>
+                            <Bluetooth className="w-3 h-3 shrink-0" />
+                            <span>Web Bluetooth Pronto</span>
+                          </>
+                        ) : (
+                          <span>BLE Indisponível</span>
+                        )}
+                      </span>
+                    </div>
+
+                    <p className="text-xs text-stone-500 dark:text-slate-400 leading-relaxed">
+                      Pareie o Tablet diretamente com um receptor BLE compatível (serviço <code className="text-sky-700 dark:text-sky-300">IDE-TELAO</code>). Cada avanço de tópico transmite automaticamente.
+                    </p>
+
+                    {bluetooth.errorMessage && (
+                      <div className="rounded-xl border border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+                        {bluetooth.errorMessage}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      {bluetooth.status === 'connected' ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => bluetooth.transmitCurrentSlide()}
+                            className="flex items-center gap-2 rounded-xl bg-sky-600 hover:bg-sky-500 px-4 py-2.5 text-xs font-bold text-white transition-colors"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                            <span>Reenviar Slide Atual</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={bluetooth.disconnectDevice}
+                            className="rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 px-4 py-2.5 text-xs font-semibold text-stone-700 dark:text-slate-200 transition-colors"
+                          >
+                            Desconectar Bluetooth
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => bluetooth.connectDevice(false)}
+                            disabled={!bluetooth.isSupported || bluetooth.status === 'scanning'}
+                            className="flex items-center gap-2 rounded-xl bg-sky-600 hover:bg-sky-500 px-4 py-2.5 text-xs font-bold text-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                          >
+                            <Bluetooth className="w-4 h-4 shrink-0" />
+                            <span>
+                              {bluetooth.status === 'scanning'
+                                ? 'Buscando Dispositivos...'
+                                : 'Parear Receptor YESHUA (BLE)'}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => bluetooth.connectDevice(true)}
+                            disabled={!bluetooth.isSupported || bluetooth.status === 'scanning'}
+                            className="rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-xs font-semibold text-stone-700 dark:text-slate-200 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                          >
+                            Listar Todos BLE
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-6 flex flex-col justify-between gap-4">
+                    <div className="rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-950 p-4 space-y-2 text-xs font-mono">
+                      <div className="flex items-center justify-between text-stone-500 dark:text-slate-400">
+                        <span>Pacotes enviados (BLE):</span>
+                        <span className="text-sky-700 dark:text-sky-300 font-bold tabular-nums">
+                          {bluetooth.packetsSent} slides ({bluetooth.chunksSent} pacotes)
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-stone-500 dark:text-slate-400">
+                        <span>Código vinculado no frame:</span>
+                        <span className="text-[#B8860B] dark:text-amber-300 font-bold">{pairingCode || '------'}</span>
+                      </div>
+                      <div className="text-[11px] text-stone-400 dark:text-slate-500 pt-1 border-t border-[#E5E0D5] dark:border-slate-800 break-all">
+                        Service UUID: {IDE_BT_SERVICE_UUID}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 p-3.5 text-xs text-stone-600 dark:text-slate-300 leading-relaxed">
+                      <strong className="text-stone-900 dark:text-white">Nota sobre navegadores:</strong> Para ligar Tablet → PC sem Wi-Fi usando apenas o navegador, ative o <strong>Bluetooth PAN (Tethering Bluetooth)</strong> e use o <strong>Código de 6 dígitos</strong> na aba ao lado.
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Slide previews for active sermon */}
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-mono text-stone-500 dark:text-slate-400">
+                  Slides gerados para "{activeSermon.title}" ({activeSermon.topics.length} tópicos)
+                </span>
+                <span className="text-xs font-mono text-[#B8860B] dark:text-amber-400">
+                  Slide ativo no telão: {currentTopicIndex + 1} / {activeSermon.topics.length}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                {activeSermon.topics.map((top, idx) => {
+                  const isActiveSlide = idx === currentTopicIndex && !customVerseSlide;
+                  return (
+                    <button
+                      type="button"
+                      key={top.id}
+                      onClick={() => handleSelectTopicAndClearVerse(idx)}
+                      className={`text-left w-full group cursor-pointer rounded-2xl border p-4 shadow-sm transition-all ${
+                        isActiveSlide
+                          ? 'border-[#F5B700] bg-[#FDF8EC] dark:bg-amber-500/10 ring-1 ring-[#F5B700]/40'
+                          : 'border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] hover:border-[#F5B700]/70'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between text-xs font-mono text-stone-500 dark:text-slate-400 mb-2">
+                        <span className="text-[#B8860B] dark:text-amber-400 font-bold">
+                          Slide {idx + 1} {isActiveSlide ? '· NO TELÃO' : ''}
+                        </span>
+                        <span>{top.targetMinutes} min</span>
+                      </div>
+
+                      <SlideCanvas
+                        compact
+                        respectSlideTheme
+                        aspectRatio={activeSermon.presentationAspect}
+                        sermonTitle={activeSermon.title}
+                        mainPassage={activeSermon.mainPassage}
+                        topics={activeSermon.topics}
+                        currentTopicIndex={idx}
+                        isBlackout={false}
+                        slideTheme={slideTheme}
+                        versesPerScreen={versesPerScreen}
+                      />
+
+                      <div className="mt-3 flex items-center justify-between text-xs text-stone-500 dark:text-slate-400">
+                        <span className="truncate max-w-[180px]">{top.title}</span>
+                        <span className="flex items-center gap-2">
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSlideStyleModalIndex(idx);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setSlideStyleModalIndex(idx);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 px-2 py-0.5 text-[11px] font-semibold text-stone-600 dark:text-slate-200 hover:border-[#F5B700]"
+                          >
+                            <Palette className="w-3 h-3" />
+                            Fundo
+                          </span>
+                          <span className="text-[#B8860B] dark:text-amber-400 group-hover:underline flex items-center gap-1">
+                            {isActiveSlide ? 'Projetando' : 'Projetar'} <ChevronRight className="w-3.5 h-3.5" />
+                          </span>
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Tab 5: Schedule / Agenda */}
+        {activeTab === 'schedule' && (
+          <ScheduleView
+            events={events}
+            sermons={sermons}
+            onAddEvent={(newEv) => {
+              setEvents((prev) => [newEv, ...prev]);
+            }}
+            onDeleteEvent={(id) => {
+              setEvents((prev) => prev.filter((e) => e.id !== id));
+            }}
+            onSelectSermonToPreach={(sId) => {
+              const matched = sermons.find((s) => s.id === sId);
+              if (matched) {
+                handleEnterPulpitWithSermon(matched);
+              }
+            }}
+          />
+        )}
+
+        {/* Tab 6: Quick Notes */}
+        {activeTab === 'notes' && (
+          <NotesView
+            notes={quickNotes}
+            onSaveNotes={handleSaveNotes}
+            onBackHome={() => setActiveTab('home')}
+          />
+        )}
+
+        {/* Tab 7: Google Drive, Local Storage, Backup & Tools */}
+        {activeTab === 'account' && (
+          <AccountView
+            preacherName={preacherName}
+            onChangePreacherName={setPreacherName}
+            onExportBackup={handleExportBackup}
+            onImportBackupFile={handleImportBackupFile}
+            backupFeedback={backupFeedback}
+            uiTheme={uiTheme}
+            onChangeUiTheme={handleChangeUiTheme}
+            sermonsCount={sermons.length}
+            foldersCount={folders.length}
+            eventsCount={events.length}
+            notesCount={quickNotes.length}
+            localHealth={localStorageHealth}
+            googleUser={googleUser}
+            isCheckingAuth={isCheckingAuth}
+            isSigningInGoogle={isSigningInGoogle}
+            hasDriveToken={Boolean(driveAccessToken)}
+            authNotice={authNotice}
+            onSignInGoogle={() => void handleSignInGoogle()}
+            onSignOutGoogle={() => void handleSignOutGoogle()}
+            driveInspection={driveInspection}
+            isInspectingDrive={isInspectingDrive}
+            isSyncingDrive={isSyncingDrive}
+            driveError={driveError}
+            driveFeedback={driveFeedback}
+            lastDriveSyncAt={lastDriveSyncAt}
+            cloudSyncStatus={cloudSyncStatus}
+            lastCloudSyncAt={lastCloudSyncAt}
+            pendingLocalMp3Count={pendingLocalMp3Uploads.length}
+            onRefreshDrive={() => {
+              if (driveAccessToken) void refreshDriveInspection(driveAccessToken);
+            }}
+            onRequestUploadBackupToDrive={handleRequestUploadBackupToDrive}
+            onRestoreFromDrive={() => void handleRestoreFromDrive()}
+            onRequestDeleteDriveFile={handleRequestDeleteDriveFile}
+            onOpenProjector={() => setActiveTab('projection')}
+            onOpenTimer={() => setActiveTab('pulpit')}
+            onOpenImport={() => setIsImportOpen(true)}
+            onOpenFlourish={() => setIsFlourishOpen(true)}
+          />
+        )}
+      </main>
+
+      {/* Global Modals & Drawers */}
+      <SlideProjectionModal
+        isOpen={isProjectionOpen}
+        onClose={() => setIsProjectionOpen(false)}
+        sermon={activeSermon}
+        currentTopicIndex={currentTopicIndex}
+        onSelectTopicIndex={handleSelectTopicAndClearVerse}
+        pairingCode={pairingCode}
+        connectedDisplays={connectedDisplays}
+        isSocketConnected={isSocketConnected}
+        isHttpFallbackActive={isHttpFallbackActive}
+        cloudRelayActive={cloudRelayActive}
+        cloudRelayError={cloudRelayError}
+        receiverBaseUrl={receiverBaseUrl}
+        receiverDirectUrl={receiverDirectUrl}
+        publicReceiverDirectUrl={publicReceiverDirectUrl}
+        isDevHost={isDevHost}
+        publicUrlReachable={publicUrlReachable}
+        onDownloadStandaloneHtml={downloadStandaloneTelaoFile}
+        onRetryCloudSync={() => void retryCloudSync()}
+        onRegenerateCode={regenerateCode}
+        isBlackout={isBlackout}
+        onToggleBlackout={() => setIsBlackout((prev) => !prev)}
+        slideTheme={slideTheme}
+        onChangeSlideTheme={handleChangeSlideTheme}
+        customVerseSlide={customVerseSlide}
+        onClearCustomVerseSlide={() => setCustomVerseSlide(null)}
+        btSupported={bluetooth.isSupported}
+        btStatus={bluetooth.status}
+        btDeviceName={bluetooth.deviceName}
+        onConnectBluetooth={() => bluetooth.connectDevice(false)}
+        onDisconnectBluetooth={bluetooth.disconnectDevice}
+        versesPerScreen={versesPerScreen}
+        activeFontScale={activeSlideFontScale}
+        onAdjustActiveFontScale={handleAdjustActiveFontScale}
+        onOpenSlideStyleModal={() => setSlideStyleModalIndex(currentTopicIndex)}
+        audioState={projectionAudioState}
+        onToggleAudioPlay={handleToggleAudioPlay}
+        onAdjustAudioVolume={handleAdjustAudioVolume}
+        onSetAudioVolume={handleSetAudioVolume}
+        onToggleAudioLoop={handleToggleAudioLoop}
+      />
+
+      {activeSermon && (
+        <SlideStyleModal
+          isOpen={slideStyleModalIndex !== null}
+          onClose={() => setSlideStyleModalIndex(null)}
+          sermon={activeSermon}
+          initialTopicIndex={slideStyleModalIndex ?? currentTopicIndex}
+          slideTheme={slideTheme}
+          onUpdateSermon={handleUpdateSermon}
+          backgroundAssets={backgroundAssets}
+          onAddBackgroundAssets={handleAddBackgroundAssets}
+          onRenameBackgroundAsset={handleRenameBackgroundAsset}
+          onDeleteBackgroundAsset={handleDeleteBackgroundAsset}
+        />
+      )}
+
+      <FlourishModal
+        isOpen={isFlourishOpen}
+        onClose={() => setIsFlourishOpen(false)}
+        onApplyOutline={handleApplyFlourishOutline}
+        defaultBibleVersion={bibleVersion}
+      />
+
+      <AiPresentationWizardModal
+        isOpen={isAiWizardOpen}
+        onClose={() => setIsAiWizardOpen(false)}
+        activeSermon={activeSermon}
+        defaultSource={aiWizardSource}
+        initialStep={aiWizardInitialStep}
+        defaultBibleVersion={bibleVersion}
+        defaultSlideTheme={slideTheme}
+        onApplyToActiveSermon={handleApplyWizardToActiveSermon}
+        onCreateNewSermonFromPresentation={handleCreateNewSermonFromWizard}
+      />
+
+      <ImportOutlineModal
+        isOpen={isImportOpen}
+        defaultBibleVersion={bibleVersion}
+        onClose={() => setIsImportOpen(false)}
+        onImportComplete={(importedSermon) => {
+          handleApplyFlourishOutline(importedSermon);
+          setActiveTab('sermons');
+        }}
+        onImportAndOpenAiWizard={handleImportAndOpenAiWizard}
+      />
+
+      <BibleDrawer
+        isOpen={isBibleDrawerOpen}
+        onClose={() => setIsBibleDrawerOpen(false)}
+        initialBook={bibleDrawerTarget.book}
+        initialChapter={bibleDrawerTarget.chapter}
+        initialVerse={bibleDrawerTarget.verse}
+        defaultVersion={bibleVersion}
+        onChangeVersion={handleChangeBibleVersion}
+        highlightedVerses={highlightedVerses}
+        onToggleHighlight={handleToggleDrawerHighlight}
+        onProjectVerse={handleProjectBibleVerse}
+        versesPerScreen={versesPerScreen}
+        onChangeVersesPerScreen={setVersesPerScreen}
+        onInsertVerseToSermon={(verse) => {
+          if (activeSermon && activeSermon.topics[currentTopicIndex]) {
+            handleUpdateTopicScripture(
+              activeSermon.topics[currentTopicIndex].id,
+              `${verse.book} ${verse.chapter}:${verse.verse}`,
+              verse.text
+            );
+          }
+          setIsBibleDrawerOpen(false);
+        }}
+      />
+
+      <DriveConfirmModal
+        action={pendingDriveConfirmAction}
+        isBusy={isSyncingDrive}
+        onCancel={() => {
+          if (!isSyncingDrive) setPendingDriveConfirmAction(null);
+        }}
+        onConfirm={() => void handleExecuteConfirmedDriveAction()}
+      />
+
+      <OfflineIndicator />
+    </div>
+  );
+}

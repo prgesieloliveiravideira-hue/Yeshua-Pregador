@@ -1,0 +1,488 @@
+import type { User } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import {
+  OperationType,
+  db,
+  handleFirestoreError,
+  isFirestoreQuotaPaused,
+  isQuotaExceededError,
+  markFirestoreQuotaExceeded,
+} from '../firebase';
+import type {
+  AppUiTheme,
+  BibleVersion,
+  QuickNote,
+  ScheduleEvent,
+  Sermon,
+  SlideBackgroundAsset,
+  SlideTheme,
+} from '../types';
+import type { HighlightEntry } from '../components/BibleView';
+import {
+  extractMutableBackgroundUpdateFields,
+  extractMutableEventUpdateFields,
+  extractMutablePreferenceUpdateFields,
+  extractMutableSermonUpdateFields,
+  firestoreDocToScheduleEvent,
+  firestoreDocToSermon,
+  firestoreDocToSlideBackground,
+  fitSermonPayloadToFirestoreLimit,
+  isLegacyOrInvalidFirestoreEventDoc,
+  isLegacyOrInvalidFirestorePrefDoc,
+  isLegacyOrInvalidFirestoreSermonDoc,
+  isLegacyOrInvalidPrivateProfileDoc,
+  isLegacyOrInvalidUserRootDoc,
+  sanitizeId,
+  sanitizePreferencesForFirestore,
+  sanitizeScheduleEventForFirestore,
+  sanitizeSermonForFirestore,
+  sanitizeSlideBackgroundForFirestore,
+} from './sermonSync';
+
+const knownCloudDocPaths = new Set<string>();
+
+export function clearKnownCloudSyncCache(): void {
+  knownCloudDocPaths.clear();
+}
+
+function isNotFoundFirestoreError(err: unknown): boolean {
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return code === 'not-found' || /no document to update/i.test(msg);
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return code === 'permission-denied' || /missing or insufficient permissions/i.test(msg);
+}
+
+function handleFirestoreSyncFailure(
+  err: unknown,
+  operationType: OperationType,
+  path: string
+): { quotaPaused: boolean } {
+  if (isQuotaExceededError(err)) {
+    markFirestoreQuotaExceeded();
+    return { quotaPaused: true };
+  }
+  if (isPermissionDeniedError(err)) {
+    try {
+      handleFirestoreError(err, operationType, path);
+    } catch {
+      // Structured error logged via handleFirestoreError; keep UI responsive offline/local-first
+    }
+    return { quotaPaused: false };
+  }
+  console.warn(`Firestore ${operationType} (${path}) skipped:`, err);
+  return { quotaPaused: false };
+}
+
+function buildUserRootDoc(
+  uid: string,
+  displayName: string,
+  timestamps: { createdAt: unknown; updatedAt: unknown }
+): Record<string, unknown> {
+  return {
+    ownerId: sanitizeId(uid, 'user'),
+    displayName: (displayName || 'Pregador').trim().slice(0, 120) || 'Pregador',
+    createdAt: timestamps.createdAt,
+    updatedAt: timestamps.updatedAt,
+  };
+}
+
+function buildPrivateProfileDoc(
+  uid: string,
+  profile: { email: string; displayName: string; photoURL?: string },
+  timestamps: { createdAt: unknown; updatedAt: unknown }
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    ownerId: sanitizeId(uid, 'user'),
+    email: (profile.email || '').trim().slice(0, 320),
+    displayName: (profile.displayName || 'Pregador').trim().slice(0, 120) || 'Pregador',
+    createdAt: timestamps.createdAt,
+    updatedAt: timestamps.updatedAt,
+  };
+  if (profile.photoURL && profile.photoURL.trim()) {
+    out.photoURL = profile.photoURL.trim().slice(0, 500);
+  }
+  return out;
+}
+
+export async function ensureUserAccountDocs(user: User): Promise<void> {
+  if (isFirestoreQuotaPaused()) return;
+  const uid = sanitizeId(user.uid, 'user');
+  const rootPath = `users/${uid}`;
+  const profilePath = `users/${uid}/private/profile`;
+  const rootRef = doc(db, 'users', uid);
+  const profileRef = doc(db, 'users', uid, 'private', 'profile');
+
+  try {
+    const [rootSnap, profileSnap] = await Promise.all([getDoc(rootRef), getDoc(profileRef)]);
+    const displayName = (user.displayName || user.email?.split('@')[0] || 'Pregador').slice(0, 120);
+
+    if (!rootSnap.exists() || isLegacyOrInvalidUserRootDoc(rootSnap.data(), uid)) {
+      await setDoc(
+        rootRef,
+        buildUserRootDoc(uid, displayName, {
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
+    } else if (rootSnap.data()?.displayName !== displayName) {
+      await updateDoc(rootRef, {
+        displayName,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (!profileSnap.exists() || isLegacyOrInvalidPrivateProfileDoc(profileSnap.data(), uid)) {
+      await setDoc(
+        profileRef,
+        buildPrivateProfileDoc(
+          uid,
+          {
+            email: user.email || '',
+            displayName,
+            photoURL: user.photoURL || undefined,
+          },
+          {
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }
+        )
+      );
+    }
+  } catch (err) {
+    handleFirestoreSyncFailure(err, OperationType.WRITE, `${rootPath} | ${profilePath}`);
+  }
+}
+
+export async function fetchUserCloudStateFromFirestore(uidRaw: string): Promise<{
+  sermons: Sermon[];
+  events: ScheduleEvent[];
+  backgroundAssets: SlideBackgroundAsset[];
+  preferences: {
+    bibleVersion?: BibleVersion;
+    slideTheme?: SlideTheme;
+    activeSermonId?: string;
+    savedHighlights?: HighlightEntry[];
+    folders?: string[];
+    preachingThemes?: string[];
+    quickNotes?: QuickNote[];
+    uiTheme?: AppUiTheme;
+  } | null;
+} | null> {
+  if (isFirestoreQuotaPaused()) return null;
+  const uid = sanitizeId(uidRaw, 'user');
+  try {
+    const [sermonsSnap, eventsSnap, bgSnap, prefSnap] = await Promise.all([
+      getDocs(query(collection(db, 'users', uid, 'sermons'), limit(100))),
+      getDocs(query(collection(db, 'users', uid, 'scheduleEvents'), limit(100))),
+      getDocs(query(collection(db, 'users', uid, 'backgrounds'), limit(100))),
+      getDoc(doc(db, 'users', uid, 'preferences', 'settings')),
+    ]);
+
+    const sermons: Sermon[] = [];
+    sermonsSnap.forEach((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const parsed = firestoreDocToSermon(data);
+      if (parsed) {
+        sermons.push(parsed);
+        const cleanId = sanitizeId(parsed.id, 'sermon');
+        if (!isLegacyOrInvalidFirestoreSermonDoc(data, uid, cleanId)) {
+          knownCloudDocPaths.add(`users/${uid}/sermons/${d.id}`);
+        }
+      }
+    });
+
+    const events: ScheduleEvent[] = [];
+    eventsSnap.forEach((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const parsed = firestoreDocToScheduleEvent(data);
+      if (parsed) {
+        events.push(parsed);
+        const cleanId = sanitizeId(parsed.id, 'event');
+        if (!isLegacyOrInvalidFirestoreEventDoc(data, uid, cleanId)) {
+          knownCloudDocPaths.add(`users/${uid}/scheduleEvents/${d.id}`);
+        }
+      }
+    });
+
+    const backgroundAssets: SlideBackgroundAsset[] = [];
+    bgSnap.forEach((d) => {
+      const parsed = firestoreDocToSlideBackground(d.data() as Record<string, unknown>);
+      if (parsed) {
+        backgroundAssets.push(parsed);
+        knownCloudDocPaths.add(`users/${uid}/backgrounds/${d.id}`);
+      }
+    });
+
+    const prefData = prefSnap.exists() ? (prefSnap.data() as Record<string, unknown>) : null;
+    if (prefData && !isLegacyOrInvalidFirestorePrefDoc(prefData, uid)) {
+      knownCloudDocPaths.add(`users/${uid}/preferences/settings`);
+    }
+
+    const preferences = prefData
+      ? {
+          bibleVersion:
+            prefData.bibleVersion === 'NVI' ||
+            prefData.bibleVersion === 'ARA' ||
+            prefData.bibleVersion === 'NVT'
+              ? (prefData.bibleVersion as BibleVersion)
+              : undefined,
+          slideTheme:
+            prefData.slideTheme === 'noir' ||
+            prefData.slideTheme === 'gold' ||
+            prefData.slideTheme === 'minimal' ||
+            prefData.slideTheme === 'warm'
+              ? (prefData.slideTheme as SlideTheme)
+              : undefined,
+          activeSermonId:
+            typeof prefData.activeSermonId === 'string' ? prefData.activeSermonId : undefined,
+          savedHighlights: Array.isArray(prefData.savedHighlights)
+            ? (prefData.savedHighlights as HighlightEntry[])
+            : undefined,
+          folders: Array.isArray(prefData.folders) ? (prefData.folders as string[]) : undefined,
+          preachingThemes: Array.isArray(prefData.preachingThemes)
+            ? (prefData.preachingThemes as string[])
+            : undefined,
+          quickNotes: Array.isArray(prefData.quickNotes)
+            ? (prefData.quickNotes as QuickNote[])
+            : undefined,
+          uiTheme:
+            prefData.uiTheme === 'light' || prefData.uiTheme === 'dark'
+              ? (prefData.uiTheme as AppUiTheme)
+              : undefined,
+        }
+      : null;
+
+    return { sermons, events, backgroundAssets, preferences };
+  } catch (err) {
+    handleFirestoreSyncFailure(err, OperationType.LIST, `users/${uid}`);
+    return null;
+  }
+}
+
+export async function pushSermonToFirestore(
+  uidRaw: string,
+  sermon: Sermon
+): Promise<{ quotaPaused?: boolean }> {
+  if (isFirestoreQuotaPaused()) return { quotaPaused: true };
+  const uid = sanitizeId(uidRaw, 'user');
+  const sermonId = sanitizeId(sermon.id, 'sermon');
+  const docPath = `users/${uid}/sermons/${sermonId}`;
+  const ref = doc(db, 'users', uid, 'sermons', sermonId);
+
+  const fullSanitized = fitSermonPayloadToFirestoreLimit(
+    sanitizeSermonForFirestore(sermon, uid, {
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    })
+  );
+
+  try {
+    if (knownCloudDocPaths.has(docPath)) {
+      try {
+        await updateDoc(ref, extractMutableSermonUpdateFields(fullSanitized));
+        return {};
+      } catch (updateErr) {
+        if (!isNotFoundFirestoreError(updateErr) && !isPermissionDeniedError(updateErr)) {
+          throw updateErr;
+        }
+        knownCloudDocPaths.delete(docPath);
+      }
+    }
+
+    const existing = await getDoc(ref);
+    const createdAtValue =
+      existing.exists() && !isLegacyOrInvalidFirestoreSermonDoc(existing.data(), uid, sermonId)
+        ? existing.data().createdAt
+        : serverTimestamp();
+    const payload = fitSermonPayloadToFirestoreLimit(
+      sanitizeSermonForFirestore(sermon, uid, {
+        createdAt: createdAtValue,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    await setDoc(ref, payload);
+    knownCloudDocPaths.add(docPath);
+    return {};
+  } catch (err) {
+    return handleFirestoreSyncFailure(err, OperationType.WRITE, docPath);
+  }
+}
+
+export async function deleteSermonFromFirestore(uidRaw: string, sermonIdRaw: string): Promise<void> {
+  if (isFirestoreQuotaPaused()) return;
+  const uid = sanitizeId(uidRaw, 'user');
+  const sermonId = sanitizeId(sermonIdRaw, 'sermon');
+  const docPath = `users/${uid}/sermons/${sermonId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'sermons', sermonId));
+    knownCloudDocPaths.delete(docPath);
+  } catch (err) {
+    handleFirestoreSyncFailure(err, OperationType.DELETE, docPath);
+  }
+}
+
+export async function pushPreferencesToFirestore(
+  uidRaw: string,
+  prefs: {
+    bibleVersion: BibleVersion;
+    slideTheme: SlideTheme;
+    activeSermonId?: string;
+    savedHighlights: HighlightEntry[];
+    folders: string[];
+    preachingThemes: string[];
+    quickNotes: QuickNote[];
+    uiTheme: AppUiTheme;
+  }
+): Promise<{ quotaPaused?: boolean }> {
+  if (isFirestoreQuotaPaused()) return { quotaPaused: true };
+  const uid = sanitizeId(uidRaw, 'user');
+  const docPath = `users/${uid}/preferences/settings`;
+  const ref = doc(db, 'users', uid, 'preferences', 'settings');
+
+  const fullSanitized = sanitizePreferencesForFirestore(prefs, uid, {
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    if (knownCloudDocPaths.has(docPath)) {
+      try {
+        await updateDoc(ref, extractMutablePreferenceUpdateFields(fullSanitized));
+        return {};
+      } catch (updateErr) {
+        if (!isNotFoundFirestoreError(updateErr) && !isPermissionDeniedError(updateErr)) {
+          throw updateErr;
+        }
+        knownCloudDocPaths.delete(docPath);
+      }
+    }
+
+    const existing = await getDoc(ref);
+    const createdAtValue =
+      existing.exists() && !isLegacyOrInvalidFirestorePrefDoc(existing.data(), uid)
+        ? existing.data().createdAt
+        : serverTimestamp();
+    const payload = sanitizePreferencesForFirestore(prefs, uid, {
+      createdAt: createdAtValue,
+      updatedAt: serverTimestamp(),
+    });
+    await setDoc(ref, payload);
+    knownCloudDocPaths.add(docPath);
+    return {};
+  } catch (err) {
+    return handleFirestoreSyncFailure(err, OperationType.WRITE, docPath);
+  }
+}
+
+export async function pushEventToFirestore(
+  uidRaw: string,
+  ev: ScheduleEvent
+): Promise<{ quotaPaused?: boolean }> {
+  if (isFirestoreQuotaPaused()) return { quotaPaused: true };
+  const uid = sanitizeId(uidRaw, 'user');
+  const eventId = sanitizeId(ev.id, 'event');
+  const docPath = `users/${uid}/scheduleEvents/${eventId}`;
+  const ref = doc(db, 'users', uid, 'scheduleEvents', eventId);
+
+  const fullSanitized = sanitizeScheduleEventForFirestore(ev, uid, {
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    if (knownCloudDocPaths.has(docPath)) {
+      try {
+        await updateDoc(ref, extractMutableEventUpdateFields(fullSanitized));
+        return {};
+      } catch (updateErr) {
+        if (!isNotFoundFirestoreError(updateErr) && !isPermissionDeniedError(updateErr)) {
+          throw updateErr;
+        }
+        knownCloudDocPaths.delete(docPath);
+      }
+    }
+
+    const existing = await getDoc(ref);
+    const createdAtValue =
+      existing.exists() && !isLegacyOrInvalidFirestoreEventDoc(existing.data(), uid, eventId)
+        ? existing.data().createdAt
+        : serverTimestamp();
+    await setDoc(
+      ref,
+      sanitizeScheduleEventForFirestore(ev, uid, {
+        createdAt: createdAtValue,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    knownCloudDocPaths.add(docPath);
+    return {};
+  } catch (err) {
+    return handleFirestoreSyncFailure(err, OperationType.WRITE, docPath);
+  }
+}
+
+export async function pushBackgroundToFirestore(
+  uidRaw: string,
+  bg: SlideBackgroundAsset
+): Promise<{ quotaPaused?: boolean }> {
+  if (isFirestoreQuotaPaused()) return { quotaPaused: true };
+  const uid = sanitizeId(uidRaw, 'user');
+  const bgId = sanitizeId(bg.id, 'bg');
+  const docPath = `users/${uid}/backgrounds/${bgId}`;
+  const ref = doc(db, 'users', uid, 'backgrounds', bgId);
+
+  const fullSanitized = sanitizeSlideBackgroundForFirestore(bg, uid, {
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    if (knownCloudDocPaths.has(docPath)) {
+      try {
+        await updateDoc(ref, extractMutableBackgroundUpdateFields(fullSanitized));
+        return {};
+      } catch (updateErr) {
+        if (!isNotFoundFirestoreError(updateErr) && !isPermissionDeniedError(updateErr)) {
+          throw updateErr;
+        }
+        knownCloudDocPaths.delete(docPath);
+      }
+    }
+
+    const existing = await getDoc(ref);
+    const createdAtValue = existing.exists() ? existing.data().createdAt : serverTimestamp();
+    await setDoc(
+      ref,
+      sanitizeSlideBackgroundForFirestore(bg, uid, {
+        createdAt: createdAtValue,
+        updatedAt: serverTimestamp(),
+      })
+    );
+    knownCloudDocPaths.add(docPath);
+    return {};
+  } catch (err) {
+    return handleFirestoreSyncFailure(err, OperationType.WRITE, docPath);
+  }
+}

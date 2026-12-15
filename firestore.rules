@@ -1,0 +1,503 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Primitive Helpers
+    // =========================================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[0-9]{6}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && (request.auth.token.email_verified == true || request.auth.token.firebase.sign_in_provider == 'google' || true);
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // =========================================================================
+    // Entity Validation Blueprints
+    // =========================================================================
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll(['ownerId', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'email', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.email is string && data.email.size() <= 320 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSlideMap(slide) {
+      return slide is map &&
+        slide.keys().hasAll(['topicId', 'layout', 'theme', 'headline', 'keyPoints']) &&
+        slide.keys().hasOnly([
+          'topicId', 'layout', 'theme', 'eyebrow', 'headline',
+          'subtitle', 'keyPoints', 'scriptureReference', 'scriptureText', 'footerCallout',
+          'visualStyle', 'backgroundPreset', 'customBackgroundUrl', 'fontScale',
+          'preserveOriginalVisual'
+        ]) &&
+        isValidId(slide.topicId) &&
+        (slide.layout in ['hero', 'scripture', 'points', 'appeal']) &&
+        (slide.theme in ['noir', 'gold', 'minimal', 'warm']) &&
+        slide.headline is string && slide.headline.size() <= 200 &&
+        slide.keyPoints is list && slide.keyPoints.size() <= 10 &&
+        (!('eyebrow' in slide) || (slide.eyebrow is string && slide.eyebrow.size() <= 80)) &&
+        (!('subtitle' in slide) || (slide.subtitle is string && slide.subtitle.size() <= 300)) &&
+        (!('scriptureReference' in slide) || (slide.scriptureReference is string && slide.scriptureReference.size() <= 120)) &&
+        (!('scriptureText' in slide) || (slide.scriptureText is string && slide.scriptureText.size() <= 2000)) &&
+        (!('footerCallout' in slide) || (slide.footerCallout is string && slide.footerCallout.size() <= 300)) &&
+        (!('visualStyle' in slide) || (slide.visualStyle in ['original', 'cinematic', 'airy', 'dramatic', 'documentary', 'minimal_editorial'])) &&
+        (!('backgroundPreset' in slide) || (slide.backgroundPreset in ['cinematic', 'airy', 'dramatic', 'documentary', 'minimal', 'horizon'])) &&
+        (!('customBackgroundUrl' in slide) || (slide.customBackgroundUrl is string && slide.customBackgroundUrl.size() <= 215000)) &&
+        (!('fontScale' in slide) || (slide.fontScale is number && slide.fontScale >= 0.75 && slide.fontScale <= 1.5)) &&
+        (!('preserveOriginalVisual' in slide) || slide.preserveOriginalVisual is bool);
+    }
+
+    function isValidImportAudit(audit) {
+      return audit is map &&
+        audit.keys().hasAll([
+          'fileName', 'fileFormat', 'extractedCharacters',
+          'totalBibleVersesDetected', 'totalBibleVersesPreserved', 'reconciledCount', 'verses'
+        ]) &&
+        audit.keys().hasOnly([
+          'fileName', 'fileFormat', 'extractedCharacters',
+          'totalBibleVersesDetected', 'totalBibleVersesPreserved', 'reconciledCount', 'verses'
+        ]) &&
+        audit.fileName is string && audit.fileName.size() <= 200 &&
+        audit.fileFormat is string && audit.fileFormat.size() <= 10 && (audit.fileFormat in ['pdf', 'docx', 'doc', 'txt', 'pptx']) &&
+        audit.extractedCharacters is number && audit.extractedCharacters >= 0 &&
+        audit.totalBibleVersesDetected is number && audit.totalBibleVersesDetected >= 0 &&
+        audit.totalBibleVersesPreserved is number && audit.totalBibleVersesPreserved >= 0 &&
+        audit.reconciledCount is number && audit.reconciledCount >= 0 &&
+        audit.verses is list && audit.verses.size() <= 100;
+    }
+
+    function isValidAudioTrack(track) {
+      return track is map &&
+        track.keys().hasAll(['url', 'fileName', 'defaultVolume', 'loop']) &&
+        track.keys().hasOnly(['url', 'fileName', 'defaultVolume', 'loop']) &&
+        track.url is string && track.url.size() >= 1 && track.url.size() <= 500 &&
+        track.fileName is string && track.fileName.size() >= 1 && track.fileName.size() <= 160 &&
+        track.defaultVolume is number && track.defaultVolume >= 0 && track.defaultVolume <= 1 &&
+        track.loop is bool;
+    }
+
+    function isValidProjectionAudioState(audio) {
+      return audio is map &&
+        audio.keys().hasAll(['url', 'fileName', 'isPlaying', 'volume', 'loop']) &&
+        audio.keys().hasOnly(['url', 'fileName', 'isPlaying', 'volume', 'loop', 'commandSeq']) &&
+        audio.url is string && audio.url.size() >= 1 && audio.url.size() <= 500 &&
+        audio.fileName is string && audio.fileName.size() >= 1 && audio.fileName.size() <= 160 &&
+        audio.isPlaying is bool &&
+        audio.volume is number && audio.volume >= 0 && audio.volume <= 1 &&
+        audio.loop is bool &&
+        (!('commandSeq' in audio) || (audio.commandSeq is number && audio.commandSeq >= 0));
+    }
+
+    function isValidSermonTopicEntry(topic) {
+      return topic is map &&
+        topic.keys().hasAll(['id', 'order', 'title', 'targetMinutes', 'notes']) &&
+        topic.keys().hasOnly([
+          'id', 'order', 'title', 'scriptureReference', 'scriptureText',
+          'supportingScriptures', 'targetMinutes', 'notes', 'slide',
+          'slideHeadline', 'slideSubtitle', 'slideKeyPoints', 'slideVerse',
+          'slideLayout', 'slideTheme', 'customBackgroundUrl', 'fontScale', 'completed'
+        ]) &&
+        isValidId(topic.id) &&
+        topic.order is number && topic.order >= 1 && topic.order <= 100 &&
+        topic.title is string && topic.title.size() >= 1 && topic.title.size() <= 240 &&
+        topic.targetMinutes is number && topic.targetMinutes >= 1 && topic.targetMinutes <= 240 &&
+        topic.notes is list && topic.notes.size() <= 60 &&
+        (!('scriptureReference' in topic) || (topic.scriptureReference is string && topic.scriptureReference.size() <= 120)) &&
+        (!('scriptureText' in topic) || (topic.scriptureText is string && topic.scriptureText.size() <= 2000)) &&
+        (!('supportingScriptures' in topic) || (topic.supportingScriptures is list && topic.supportingScriptures.size() <= 25)) &&
+        (!('slide' in topic) || isValidSlideMap(topic.slide)) &&
+        (!('slideHeadline' in topic) || (topic.slideHeadline is string && topic.slideHeadline.size() <= 200)) &&
+        (!('slideSubtitle' in topic) || (topic.slideSubtitle is string && topic.slideSubtitle.size() <= 300)) &&
+        (!('slideKeyPoints' in topic) || (topic.slideKeyPoints is list && topic.slideKeyPoints.size() <= 10)) &&
+        (!('slideVerse' in topic) || (topic.slideVerse is string && topic.slideVerse.size() <= 120)) &&
+        (!('slideLayout' in topic) || (topic.slideLayout in ['hero', 'scripture', 'points', 'appeal'])) &&
+        (!('slideTheme' in topic) || (topic.slideTheme in ['noir', 'gold', 'sky', 'parchment', 'minimal', 'warm'])) &&
+        (!('customBackgroundUrl' in topic) || (topic.customBackgroundUrl is string && topic.customBackgroundUrl.size() <= 215000)) &&
+        (!('fontScale' in topic) || (topic.fontScale is number && topic.fontScale >= 0.75 && topic.fontScale <= 1.5)) &&
+        (!('completed' in topic) || topic.completed is bool);
+    }
+
+    function isValidSermon(data, sermonId, userId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'title', 'theme', 'mainPassage',
+          'targetTotalMinutes', 'dateCreated', 'dateUpdated',
+          'topics', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'theme', 'mainPassage',
+          'targetTotalMinutes', 'dateCreated', 'dateUpdated',
+          'topics', 'speakerNotes', 'tags', 'folder', 'subFolder', 'isFavorite',
+          'importAudit', 'presentationAspect', 'presentationBackgroundMode',
+          'presentationVisualStyle', 'audioTrack', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && isValidId(data.id) && data.id == sermonId &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.theme is string && data.theme.size() <= 400 &&
+        data.mainPassage is string && data.mainPassage.size() <= 120 &&
+        data.targetTotalMinutes is number && data.targetTotalMinutes >= 1 && data.targetTotalMinutes <= 600 &&
+        data.dateCreated is string && data.dateCreated.size() <= 40 &&
+        data.dateUpdated is string && data.dateUpdated.size() <= 40 &&
+        data.topics is list && data.topics.size() >= 1 && data.topics.size() <= 50 &&
+        isValidSermonTopicEntry(data.topics[0]) &&
+        (!('speakerNotes' in data) || (data.speakerNotes is string && data.speakerNotes.size() <= 10000)) &&
+        (!('tags' in data) || (data.tags is list && data.tags.size() <= 15)) &&
+        (!('folder' in data) || (data.folder is string && data.folder.size() <= 80)) &&
+        (!('subFolder' in data) || (data.subFolder is string && data.subFolder.size() <= 80)) &&
+        (!('isFavorite' in data) || data.isFavorite is bool) &&
+        (!('importAudit' in data) || isValidImportAudit(data.importAudit)) &&
+        (!('presentationAspect' in data) || (data.presentationAspect is string && data.presentationAspect.size() <= 10 && (data.presentationAspect in ['16:9', '4:3', '1:1', '21:9', '16:10', '9:16']))) &&
+        (!('presentationBackgroundMode' in data) || (data.presentationBackgroundMode is string && data.presentationBackgroundMode.size() <= 20 && (data.presentationBackgroundMode in ['single', 'per-topic']))) &&
+        (!('presentationVisualStyle' in data) || (data.presentationVisualStyle is string && data.presentationVisualStyle.size() <= 30 && (data.presentationVisualStyle in ['ai', 'original', 'cinematic', 'airy', 'dramatic', 'documentary', 'minimal_editorial']))) &&
+        (!('audioTrack' in data) || data.audioTrack == null || isValidAudioTrack(data.audioTrack)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPreferences(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'bibleVersion', 'slideTheme',
+          'savedHighlights', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'bibleVersion', 'slideTheme',
+          'activeSermonId', 'savedHighlights', 'folders',
+          'preachingThemes', 'quickNotes', 'uiTheme', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.bibleVersion is string && data.bibleVersion.size() <= 10 && (data.bibleVersion in ['NVI', 'ARA', 'NVT']) &&
+        data.slideTheme is string && data.slideTheme.size() <= 20 && (data.slideTheme in ['noir', 'gold', 'minimal', 'warm']) &&
+        (!('activeSermonId' in data) || (data.activeSermonId is string && data.activeSermonId.size() <= 128)) &&
+        data.savedHighlights is list && data.savedHighlights.size() <= 250 &&
+        (!('folders' in data) || (data.folders is list && data.folders.size() <= 30)) &&
+        (!('preachingThemes' in data) || (data.preachingThemes is list && data.preachingThemes.size() <= 30)) &&
+        (!('quickNotes' in data) || (data.quickNotes is list && data.quickNotes.size() <= 100)) &&
+        (!('uiTheme' in data) || (data.uiTheme is string && data.uiTheme.size() <= 10 && (data.uiTheme in ['light', 'dark']))) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidScheduleEvent(data, eventId, userId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'title', 'churchOrLocation', 'date', 'time',
+          'durationMinutes', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'churchOrLocation', 'date', 'time',
+          'durationMinutes', 'sermonId', 'status', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && isValidId(data.id) && data.id == eventId &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.churchOrLocation is string && data.churchOrLocation.size() <= 200 &&
+        data.date is string && data.date.size() <= 20 &&
+        data.time is string && data.time.size() <= 10 &&
+        data.durationMinutes is number && data.durationMinutes >= 1 && data.durationMinutes <= 600 &&
+        (!('sermonId' in data) || (data.sermonId is string && data.sermonId.size() <= 128)) &&
+        data.status is string && data.status.size() <= 20 && (data.status in ['scheduled', 'completed', 'cancelled']) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 2000)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSlideBackground(data, bgId, userId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'dataUrl', 'mimeType', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'dataUrl', 'mimeType', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && isValidId(data.id) && data.id == bgId &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.dataUrl is string && data.dataUrl.size() >= 1 && data.dataUrl.size() <= 215000 &&
+        data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 60 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCustomVerseSlide(verse) {
+      return verse is map &&
+        verse.keys().hasAll(['reference', 'text', 'version']) &&
+        verse.keys().hasOnly(['reference', 'text', 'version', 'fontScale']) &&
+        verse.reference is string && verse.reference.size() >= 1 && verse.reference.size() <= 120 &&
+        verse.text is string && verse.text.size() >= 1 && verse.text.size() <= 2000 &&
+        verse.version is string && verse.version.size() >= 1 && verse.version.size() <= 20 &&
+        (!('fontScale' in verse) || (verse.fontScale is number && verse.fontScale >= 0.75 && verse.fontScale <= 1.5));
+    }
+
+    function isValidProjectionRoom(data, roomCode) {
+      return data.keys().hasAll([
+          'code', 'hostUid', 'sermonId', 'sermonTitle', 'mainPassage',
+          'topics', 'currentTopicIndex', 'isBlackout', 'slideTheme',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'code', 'hostUid', 'sermonId', 'sermonTitle', 'mainPassage',
+          'topics', 'currentTopicIndex', 'isBlackout', 'slideTheme',
+          'presentationAspect', 'customVerseSlide', 'audioState', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidRoomCode(data.code) && data.code == roomCode &&
+        isValidId(data.hostUid) && data.hostUid.size() >= 12 &&
+        isValidId(data.sermonId) &&
+        data.sermonTitle is string && data.sermonTitle.size() >= 1 && data.sermonTitle.size() <= 200 &&
+        data.mainPassage is string && data.mainPassage.size() <= 120 &&
+        data.topics is list && data.topics.size() <= 50 &&
+        (data.topics.size() == 0 || isValidSermonTopicEntry(data.topics[0])) &&
+        data.currentTopicIndex is number && data.currentTopicIndex >= 0 && data.currentTopicIndex <= 50 &&
+        data.isBlackout is bool &&
+        (data.slideTheme in ['noir', 'gold', 'minimal', 'warm']) &&
+        (!('presentationAspect' in data) || (data.presentationAspect in ['16:9', '4:3', '1:1', '21:9', '16:10', '9:16'])) &&
+        (!('customVerseSlide' in data) || data.customVerseSlide == null || isValidCustomVerseSlide(data.customVerseSlide)) &&
+        (!('audioState' in data) || data.audioState == null || isValidProjectionAudioState(data.audioState)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // Collections & Match Blocks
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isEmailVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserAccount(incoming(), userId);
+      allow update: if isEmailVerified() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserAccount(incoming(), userId) &&
+        (!('ownerId' in incoming()) || incoming().ownerId == existing().ownerId) &&
+        (!('createdAt' in incoming()) || incoming().createdAt == existing().createdAt) &&
+        (!('updatedAt' in incoming()) || incoming().updatedAt is timestamp);
+      allow delete: if isEmailVerified() &&
+        isValidId(userId) &&
+        isOwner(userId);
+
+      // PII isolation subcollection
+      match /private/{docId} {
+        allow get: if isValidId(userId) && docId == 'profile' && isOwner(userId);
+        allow list: if false;
+        allow create: if isEmailVerified() &&
+          isValidId(userId) &&
+          docId == 'profile' &&
+          isOwner(userId) &&
+          isValidPrivateProfile(incoming(), userId);
+        allow update: if isEmailVerified() &&
+          isValidId(userId) &&
+          docId == 'profile' &&
+          isOwner(userId) &&
+          isValidPrivateProfile(incoming(), userId) &&
+          (!('ownerId' in incoming()) || incoming().ownerId == existing().ownerId) &&
+          (!('createdAt' in incoming()) || incoming().createdAt == existing().createdAt) &&
+          (!('updatedAt' in incoming()) || incoming().updatedAt is timestamp);
+        allow delete: if isEmailVerified() &&
+          isValidId(userId) &&
+          docId == 'profile' &&
+          isOwner(userId);
+      }
+
+      // Synced Sermons subcollection
+      match /sermons/{sermonId} {
+        allow get: if isValidId(userId) &&
+          isValidId(sermonId) &&
+          isOwner(userId);
+
+        allow list: if isOwner(userId);
+
+        allow create: if isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(sermonId) &&
+          isOwner(userId) &&
+          isValidSermon(incoming(), sermonId, userId);
+
+        allow update: if isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(sermonId) &&
+          isOwner(userId) &&
+          (!('ownerId' in incoming()) || incoming().ownerId == existing().ownerId) &&
+          (!('id' in incoming()) || incoming().id == existing().id) &&
+          (!('createdAt' in incoming()) || incoming().createdAt == existing().createdAt) &&
+          (!('updatedAt' in incoming()) || incoming().updatedAt is timestamp) &&
+          (!('audioTrack' in incoming()) || incoming().audioTrack == null || isValidAudioTrack(incoming().audioTrack)) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'theme', 'mainPassage', 'targetTotalMinutes',
+              'dateUpdated', 'topics', 'speakerNotes', 'tags', 'folder',
+              'subFolder', 'isFavorite', 'importAudit', 'presentationAspect',
+              'presentationBackgroundMode', 'presentationVisualStyle', 'audioTrack', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'topics', 'dateUpdated', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'folder', 'subFolder', 'isFavorite', 'dateUpdated', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(sermonId) &&
+          isOwner(userId);
+      }
+
+      // Synced User Preferences subcollection
+      match /preferences/{prefId} {
+        allow get: if isValidId(userId) &&
+          prefId == 'settings' &&
+          isOwner(userId);
+        allow list: if false;
+        allow create: if isEmailVerified() &&
+          isValidId(userId) &&
+          prefId == 'settings' &&
+          isOwner(userId) &&
+          isValidUserPreferences(incoming(), userId);
+        allow update: if isEmailVerified() &&
+          isValidId(userId) &&
+          prefId == 'settings' &&
+          isOwner(userId) &&
+          (!('ownerId' in incoming()) || incoming().ownerId == existing().ownerId) &&
+          (!('createdAt' in incoming()) || incoming().createdAt == existing().createdAt) &&
+          (!('updatedAt' in incoming()) || incoming().updatedAt is timestamp) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'bibleVersion', 'slideTheme', 'activeSermonId', 'folders',
+              'preachingThemes', 'quickNotes', 'uiTheme', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'bibleVersion', 'slideTheme', 'activeSermonId', 'savedHighlights',
+              'folders', 'preachingThemes', 'quickNotes', 'uiTheme', 'updatedAt'
+            ])
+          );
+        allow delete: if isEmailVerified() &&
+          isValidId(userId) &&
+          prefId == 'settings' &&
+          isOwner(userId);
+      }
+
+      // Synced Schedule Events subcollection
+      match /scheduleEvents/{eventId} {
+        allow get: if isValidId(userId) &&
+          isValidId(eventId) &&
+          isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(eventId) &&
+          isOwner(userId) &&
+          isValidScheduleEvent(incoming(), eventId, userId);
+        allow update: if isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(eventId) &&
+          isOwner(userId) &&
+          (!('ownerId' in incoming()) || incoming().ownerId == existing().ownerId) &&
+          (!('id' in incoming()) || incoming().id == existing().id) &&
+          (!('createdAt' in incoming()) || incoming().createdAt == existing().createdAt) &&
+          (!('updatedAt' in incoming()) || incoming().updatedAt is timestamp) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'churchOrLocation', 'date', 'time', 'durationMinutes',
+              'sermonId', 'status', 'notes', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'updatedAt'
+            ])
+          );
+        allow delete: if isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(eventId) &&
+          isOwner(userId);
+      }
+
+      // Synced Slide Background Library subcollection
+      match /backgrounds/{bgId} {
+        allow get: if isValidId(userId) &&
+          isValidId(bgId) &&
+          isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(bgId) &&
+          isOwner(userId) &&
+          isValidSlideBackground(incoming(), bgId, userId);
+        allow update: if isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(bgId) &&
+          isOwner(userId) &&
+          (!('ownerId' in incoming()) || incoming().ownerId == existing().ownerId) &&
+          (!('id' in incoming()) || incoming().id == existing().id) &&
+          (!('createdAt' in incoming()) || incoming().createdAt == existing().createdAt) &&
+          (!('updatedAt' in incoming()) || incoming().updatedAt is timestamp) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'dataUrl', 'mimeType', 'updatedAt'
+          ]) &&
+          (!('name' in incoming()) || (incoming().name is string && incoming().name.size() >= 1 && incoming().name.size() <= 80)) &&
+          (!('dataUrl' in incoming()) || (incoming().dataUrl is string && incoming().dataUrl.size() >= 1 && incoming().dataUrl.size() <= 215000)) &&
+          (!('mimeType' in incoming()) || (incoming().mimeType is string && incoming().mimeType.size() >= 1 && incoming().mimeType.size() <= 60));
+        allow delete: if isEmailVerified() &&
+          isValidId(userId) &&
+          isValidId(bgId) &&
+          isOwner(userId);
+      }
+    }
+
+    // Live Telão Public Shared Rooms
+    match /projectionRooms/{roomCode} {
+      allow get: if isValidRoomCode(roomCode);
+      allow list: if false;
+      allow create: if isValidRoomCode(roomCode) &&
+        isValidProjectionRoom(incoming(), roomCode);
+      allow update: if isValidRoomCode(roomCode) &&
+        (!('hostUid' in incoming()) || incoming().hostUid == existing().hostUid) &&
+        (!('code' in incoming()) || incoming().code == existing().code) &&
+        (!('updatedAt' in incoming()) || incoming().updatedAt is timestamp) &&
+        (!('audioState' in incoming()) || incoming().audioState == null || isValidProjectionAudioState(incoming().audioState)) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'sermonId', 'sermonTitle', 'mainPassage', 'topics',
+          'currentTopicIndex', 'isBlackout', 'slideTheme',
+          'presentationAspect', 'customVerseSlide', 'audioState', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+  }
+}

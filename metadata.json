@@ -1,0 +1,6 @@
+{
+  "name": "IDE APP - Temporizador do Pregador",
+  "description": "Aplicativo profissional para púlpito e produtividade com cronômetro de alerta por cor, estrutura de mensagens em tópicos, bíblia integrada e projeção em tempo real.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,532 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Conta raiz do pregador autenticado (sem PII exposta).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID do proprietário autenticado.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Nome público exibido para o usuário.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Data/hora de criação registrada pelo servidor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Data/hora da última atualização registrada pelo servidor."
+        }
+      },
+      "required": ["ownerId", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserPrivateProfile": {
+      "title": "UserPrivateProfile",
+      "description": "Dados pessoais privados (PII) isolados do usuário autenticado.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID do proprietário autenticado.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Endereço de e-mail verificado da conta Google.",
+          "maxLength": 320
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Nome completo da conta Google.",
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "URL do avatar da conta Google.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Data/hora de criação registrada pelo servidor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Data/hora da última atualização registrada pelo servidor."
+        }
+      },
+      "required": ["ownerId", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "Sermon": {
+      "title": "Sermon",
+      "description": "Esboço e mensagem estruturada do pregador sincronizada entre celular, tablet e PC.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Identificador único do sermão.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "UID do pregador proprietário da mensagem.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Título principal da mensagem.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "theme": {
+          "type": "string",
+          "description": "Tema central ou resumo da pregação.",
+          "maxLength": 400
+        },
+        "mainPassage": {
+          "type": "string",
+          "description": "Referência bíblica base da mensagem.",
+          "maxLength": 120
+        },
+        "targetTotalMinutes": {
+          "type": "number",
+          "description": "Tempo total previsto no púlpito em minutos (1 a 600)."
+        },
+        "dateCreated": {
+          "type": "string",
+          "description": "Data de criação exibida no editor (YYYY-MM-DD).",
+          "maxLength": 40
+        },
+        "dateUpdated": {
+          "type": "string",
+          "description": "Data de atualização exibida no editor (YYYY-MM-DD).",
+          "maxLength": 40
+        },
+        "topics": {
+          "type": "array",
+          "description": "Lista estruturada de tópicos (1 a 50 itens) com notas, versículos e slides PowerPoint."
+        },
+        "speakerNotes": {
+          "type": "string",
+          "description": "Anotações gerais opcionais do pregador.",
+          "maxLength": 10000
+        },
+        "tags": {
+          "type": "array",
+          "description": "Etiquetas opcionais da mensagem (até 15 itens)."
+        },
+        "folder": {
+          "type": "string",
+          "description": "Pasta organizacional da mensagem (ex: Pregação).",
+          "maxLength": 80
+        },
+        "subFolder": {
+          "type": "string",
+          "description": "Tema ou subpasta dentro de Pregação (ex: Oferta, Culto, Encontro, Imersão).",
+          "maxLength": 80
+        },
+        "isFavorite": {
+          "type": "boolean",
+          "description": "Indica se a mensagem foi favoritada com estrela."
+        },
+        "importAudit": {
+          "type": "object",
+          "description": "Auditoria opcional de versículos preservados na importação de Word/PDF."
+        },
+        "presentationAspect": {
+          "type": "string",
+          "description": "Proporção escolhida para a apresentação de slides.",
+          "enum": ["16:9", "4:3", "1:1", "21:9", "16:10", "9:16"],
+          "maxLength": 10
+        },
+        "presentationBackgroundMode": {
+          "type": "string",
+          "description": "Modo de arte de fundo dos slides (único ou por tópico).",
+          "enum": ["single", "per-topic"],
+          "maxLength": 20
+        },
+        "presentationVisualStyle": {
+          "type": "string",
+          "description": "Estilo visual escolhido no assistente de criação por IA.",
+          "enum": ["ai", "original", "cinematic", "airy", "dramatic", "documentary", "minimal_editorial"],
+          "maxLength": 30
+        },
+        "audioTrack": {
+          "type": "object",
+          "description": "Faixa de áudio MP3 opcional vinculada à mensagem para reprodução no final da palavra ou como plano de fundo no Telão (url, fileName, defaultVolume, loop)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de criação gerado pelo servidor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp da última modificação gerado pelo servidor."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "theme",
+        "mainPassage",
+        "targetTotalMinutes",
+        "dateCreated",
+        "dateUpdated",
+        "topics",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Preferências sincronizadas do pregador (versão bíblica, tema do telão, marcações).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID do proprietário.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "bibleVersion": {
+          "type": "string",
+          "description": "Versão bíblica preferida.",
+          "enum": ["NVI", "ARA", "NVT"],
+          "maxLength": 10
+        },
+        "slideTheme": {
+          "type": "string",
+          "description": "Tema visual preferido para o telão.",
+          "enum": ["noir", "gold", "minimal", "warm"],
+          "maxLength": 20
+        },
+        "activeSermonId": {
+          "type": "string",
+          "description": "ID da última mensagem selecionada.",
+          "maxLength": 128
+        },
+        "savedHighlights": {
+          "type": "array",
+          "description": "Versículos destacados na Bíblia (até 250 itens)."
+        },
+        "folders": {
+          "type": "array",
+          "description": "Lista de pastas organizacionais de mensagens (até 30 itens)."
+        },
+        "preachingThemes": {
+          "type": "array",
+          "description": "Temas/pastas internas da aba Pregação (até 30 itens)."
+        },
+        "quickNotes": {
+          "type": "array",
+          "description": "Anotações rápidas sincronizadas do pregador (até 100 itens)."
+        },
+        "uiTheme": {
+          "type": "string",
+          "description": "Tema da interface do app.",
+          "enum": ["light", "dark"],
+          "maxLength": 10
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de criação gerado pelo servidor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de atualização gerado pelo servidor."
+        }
+      },
+      "required": [
+        "ownerId",
+        "bibleVersion",
+        "slideTheme",
+        "savedHighlights",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScheduleEvent": {
+      "title": "ScheduleEvent",
+      "description": "Compromisso da agenda de pregação sincronizado entre dispositivos.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Identificador do evento.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "UID do proprietário.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Título do culto ou evento.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "churchOrLocation": {
+          "type": "string",
+          "description": "Igreja ou local da ministração.",
+          "maxLength": 200
+        },
+        "date": {
+          "type": "string",
+          "description": "Data do evento (YYYY-MM-DD).",
+          "maxLength": 20
+        },
+        "time": {
+          "type": "string",
+          "description": "Horário do evento (HH:MM).",
+          "maxLength": 10
+        },
+        "durationMinutes": {
+          "type": "number",
+          "description": "Duração prevista em minutos (1 a 600)."
+        },
+        "sermonId": {
+          "type": "string",
+          "description": "ID opcional da mensagem vinculada.",
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "description": "Situação do compromisso.",
+          "enum": ["scheduled", "completed", "cancelled"],
+          "maxLength": 20
+        },
+        "notes": {
+          "type": "string",
+          "description": "Observações adicionais.",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de criação gerado pelo servidor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de atualização gerado pelo servidor."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "churchOrLocation",
+        "date",
+        "time",
+        "durationMinutes",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProjectionRoom": {
+      "title": "ProjectionRoom",
+      "description": "Sala pública compartilhada ao vivo no Telão endereçada por código de 6 dígitos (sem PII e sem exigir login), acessível de qualquer conta ou aparelho.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "Código numérico de 6 dígitos da sessão de projeção.",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[0-9]{6}$"
+        },
+        "hostUid": {
+          "type": "string",
+          "description": "Identificador local anônimo da sessão transmissora (mín. 12 caracteres) para vincular atualizações ao aparelho anfitrião.",
+          "minLength": 12,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sermonId": {
+          "type": "string",
+          "description": "ID da mensagem atualmente projetada.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sermonTitle": {
+          "type": "string",
+          "description": "Título da mensagem exibido no cabeçalho do slide.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "mainPassage": {
+          "type": "string",
+          "description": "Passagem bíblica base exibida no rodapé do slide.",
+          "maxLength": 120
+        },
+        "topics": {
+          "type": "array",
+          "description": "Lista compacta de tópicos e metadados de slide (até 50 itens)."
+        },
+        "currentTopicIndex": {
+          "type": "number",
+          "description": "Índice do slide ativo (0 a 50)."
+        },
+        "isBlackout": {
+          "type": "boolean",
+          "description": "Indica se o telão está em modo blackout."
+        },
+        "slideTheme": {
+          "type": "string",
+          "description": "Tema visual ativo no telão.",
+          "enum": ["noir", "gold", "minimal", "warm"],
+          "maxLength": 20
+        },
+        "presentationAspect": {
+          "type": "string",
+          "description": "Proporção da tela selecionada para os slides.",
+          "enum": ["16:9", "4:3", "1:1", "21:9", "16:10", "9:16"],
+          "maxLength": 10
+        },
+        "customVerseSlide": {
+          "type": "object",
+          "description": "Versículo avulso opcional projetado da Bíblia (reference, text, version, fontScale)."
+        },
+        "audioState": {
+          "type": "object",
+          "description": "Estado sincronizado de reprodução MP3 no Telão (url, fileName, isPlaying, volume, loop, commandSeq)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de criação gerado pelo servidor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp da última atualização de slide gerado pelo servidor."
+        }
+      },
+      "required": [
+        "code",
+        "hostUid",
+        "sermonId",
+        "sermonTitle",
+        "mainPassage",
+        "topics",
+        "currentTopicIndex",
+        "isBlackout",
+        "slideTheme",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SlideBackground": {
+      "title": "SlideBackground",
+      "description": "Banco de dados pessoal de fundos anexados pelo pregador para aplicar individualmente nos slides.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Identificador único do fundo.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "UID do pregador proprietário.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Nome identificador do fundo na biblioteca.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "dataUrl": {
+          "type": "string",
+          "description": "Imagem comprimida em Data URL ou link HTTPS.",
+          "minLength": 1,
+          "maxLength": 215000
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "Tipo MIME da imagem ou link.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de criação gerado pelo servidor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp de atualização gerado pelo servidor."
+        }
+      },
+      "required": ["id", "ownerId", "name", "dataUrl", "mimeType", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Documento raiz do usuário autenticado (sem PII) para ancorar suas subcoleções privadas."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateProfile" },
+      "description": "Perfil privado com PII (e-mail, foto) isolado exclusivamente para o próprio proprietário."
+    },
+    "/users/{userId}/sermons/{sermonId}": {
+      "schema": { "$ref": "#/entities/Sermon" },
+      "description": "Mensagens e esboços estruturados do usuário sincronizados em tempo real entre celular, PC e tablet."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": { "$ref": "#/entities/UserPreferences" },
+      "description": "Preferências de leitura bíblica, tema de slides e versículos destacados."
+    },
+    "/users/{userId}/scheduleEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/ScheduleEvent" },
+      "description": "Agenda de pregações sincronizada entre dispositivos."
+    },
+    "/users/{userId}/backgrounds/{bgId}": {
+      "schema": { "$ref": "#/entities/SlideBackground" },
+      "description": "Banco de imagens de fundo de slides do usuário sincronizado entre celular e PC."
+    },
+    "/projectionRooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/ProjectionRoom" },
+      "description": "Salas ao vivo do Telão indexadas por código de 6 dígitos (leitura por código exato sem exigir o mesmo e-mail)."
+    }
+  }
+}

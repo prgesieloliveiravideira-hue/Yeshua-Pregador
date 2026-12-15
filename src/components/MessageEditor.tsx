@@ -1,0 +1,2552 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Plus,
+  Trash2,
+  Edit2,
+  Sparkles,
+  Presentation,
+  Play,
+  Pause,
+  Clock,
+  BookOpen,
+  ChevronDown,
+  ChevronUp,
+  Check,
+  FileUp,
+  ShieldCheck,
+  Loader2,
+  AlertCircle,
+  Tv,
+  Search,
+  Folder,
+  FolderPlus,
+  Star,
+  ArrowDownCircle,
+  MoreVertical,
+  ArrowLeft,
+  FolderOpen,
+  Palette,
+  Minus,
+  FileImage,
+  Music,
+  Volume2,
+  VolumeX,
+  Repeat,
+  Cloud,
+} from 'lucide-react';
+import {
+  BibleVersion,
+  Sermon,
+  SermonSlide,
+  SermonTopic,
+  SlideBackgroundAsset,
+  SlideLayoutType,
+  SlideTheme,
+} from '../types';
+import { stripFormattingMarkers } from '../utils/sermonFormatting';
+import {
+  getSlideLayoutLabel,
+  mergeSlidesIntoTopics,
+  resolveTopicSlide,
+  shiftTopicNoteLine,
+  shiftTopicPrimaryScripture,
+  shiftTopicSupportingScripture,
+} from '../utils/slideUtils';
+import { clampSlideFontScale } from '../utils/versePagination';
+import {
+  DEFAULT_AUDIO_VOLUME,
+  MAX_MP3_UPLOAD_BYTES,
+  adjustAudioVolume,
+  clampAudioVolume,
+  formatAudioVolumePercent,
+  isValidMp3FileMeta,
+} from '../utils/audioSync';
+import { loadAudioBlobLocally, saveAudioBlobLocally } from '../utils/localPersistence';
+import { fetchBibleChapter } from '../utils/bibleClient';
+import { parseScriptureReference } from '../data/bibleData';
+import { SlideCanvas } from './SlideCanvas';
+import { SlideStyleModal } from './SlideStyleModal';
+import type { WizardStartMode } from './AiPresentationWizardModal';
+import type { FolderHeaderConfig } from './Header';
+
+export type MessagesScreenView = 'folders' | 'folder' | 'favorites' | 'editor';
+
+interface MessageEditorProps {
+  sermons: Sermon[];
+  folders: string[];
+  preachingThemes: string[];
+  activeSermonId: string;
+  screenView: MessagesScreenView;
+  selectedFolder: string;
+  selectedPreachingTheme: string | null;
+  onChangeScreenView: (view: MessagesScreenView) => void;
+  onSelectFolder: (folderName: string) => void;
+  onSelectPreachingTheme: (themeName: string | null) => void;
+  onCreateFolder: (folderName: string) => void;
+  onDeleteFolder: (folderName: string) => void;
+  onCreatePreachingTheme: (themeName: string) => void;
+  onDeletePreachingTheme: (themeName: string) => void;
+  onSelectSermon: (id: string) => void;
+  onUpdateSermon: (sermon: Sermon) => void;
+  onCreateSermon: (folderName?: string, subFolderName?: string) => string;
+  onDeleteSermon: (id: string) => void;
+  onToggleFavoriteSermon: (id: string) => void;
+  onMoveSermonToFolder: (id: string, folderName: string) => void;
+  onMoveSermonToSubFolder: (id: string, subFolderName: string) => void;
+  onEnterPulpitWithSermon: (sermon: Sermon) => void;
+  onOpenFlourish: () => void;
+  onOpenImport: () => void;
+  onOpenProjection: () => void;
+  onOpenAiPresentationWizard?: (source?: WizardStartMode) => void;
+  onOpenBibleForTopic: (topic: SermonTopic) => void;
+  onUpdateFolderHeader?: (cfg: FolderHeaderConfig | null) => void;
+  bibleVersion?: BibleVersion;
+  slideTheme?: SlideTheme;
+  backgroundAssets?: SlideBackgroundAsset[];
+  onAddBackgroundAssets?: (assets: SlideBackgroundAsset[]) => void;
+  onRenameBackgroundAsset?: (id: string, name: string) => void;
+  onDeleteBackgroundAsset?: (id: string) => void;
+  hasDriveToken?: boolean;
+  onRequestUploadAudioToDrive?: (sermon: Sermon) => void;
+  onEnsurePlayableAudioUrl?: (
+    track: NonNullable<Sermon['audioTrack']>,
+    sermonId: string
+  ) => Promise<string>;
+}
+
+function downloadSermonOutlineTxt(sermon: Sermon) {
+  const lines: string[] = [
+    sermon.title.toUpperCase(),
+    sermon.theme ? `Tema: ${sermon.theme}` : '',
+    sermon.mainPassage ? `Passagem Base: ${sermon.mainPassage}` : '',
+    `Duração Prevista: ${sermon.targetTotalMinutes} min`,
+    '',
+    '========================================',
+    '',
+  ];
+
+  for (const topic of sermon.topics) {
+    lines.push(`${topic.title} (${topic.targetMinutes} min)`);
+    if (topic.scriptureReference) {
+      lines.push(`Texto: ${topic.scriptureReference}`);
+    }
+    if (topic.scriptureText) {
+      lines.push(`"${topic.scriptureText}"`);
+    }
+    for (const note of topic.notes || []) {
+      lines.push(`• ${stripFormattingMarkers(note)}`);
+    }
+    lines.push('');
+  }
+
+  const blob = new Blob([lines.filter((l) => l !== undefined).join('\n')], {
+    type: 'text/plain;charset=utf-8',
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const safeName =
+    sermon.title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/gi, '-')
+      .replace(/^-|-$/g, '') || 'esboco';
+  a.href = url;
+  a.download = `${safeName}.txt`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export const MessageEditor: React.FC<MessageEditorProps> = ({
+  sermons,
+  folders,
+  preachingThemes,
+  activeSermonId,
+  screenView,
+  selectedFolder,
+  selectedPreachingTheme,
+  onChangeScreenView,
+  onSelectFolder,
+  onSelectPreachingTheme,
+  onCreateFolder,
+  onDeleteFolder,
+  onCreatePreachingTheme,
+  onDeletePreachingTheme,
+  onSelectSermon,
+  onUpdateSermon,
+  onCreateSermon,
+  onDeleteSermon,
+  onToggleFavoriteSermon,
+  onMoveSermonToFolder,
+  onMoveSermonToSubFolder,
+  onEnterPulpitWithSermon,
+  onOpenFlourish,
+  onOpenImport,
+  onOpenProjection,
+  onOpenAiPresentationWizard,
+  onOpenBibleForTopic,
+  onUpdateFolderHeader,
+  bibleVersion = 'NVI',
+  slideTheme = 'noir',
+  backgroundAssets = [],
+  onAddBackgroundAssets,
+  onRenameBackgroundAsset,
+  onDeleteBackgroundAsset,
+  hasDriveToken = false,
+  onRequestUploadAudioToDrive,
+  onEnsurePlayableAudioUrl,
+}) => {
+  const activeSermon = sermons.find((s) => s.id === activeSermonId) || sermons[0];
+  const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
+  const [resolvingScriptureTopicId, setResolvingScriptureTopicId] = useState<string | null>(null);
+  const [scriptureLookupError, setScriptureLookupError] = useState<string | null>(null);
+  const [isGeneratingSlides, setIsGeneratingSlides] = useState(false);
+  const [slideGenError, setSlideGenError] = useState<string | null>(null);
+  const [slideGenSuccess, setSlideGenSuccess] = useState<string | null>(null);
+  const [expandedSlideTopicIds, setExpandedSlideTopicIds] = useState<Record<string, boolean>>({});
+  const [styleModalTopicIndex, setStyleModalTopicIndex] = useState<number | null>(null);
+  const [isUploadingAudio, setIsUploadingAudio] = useState(false);
+  const [audioUploadError, setAudioUploadError] = useState<string | null>(null);
+  const [isPreviewPlayingAudio, setIsPreviewPlayingAudio] = useState(false);
+  const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Folder & List controls
+  const [folderSearchQuery, setFolderSearchQuery] = useState('');
+  const [showAddMenu, setShowAddMenu] = useState(false);
+  const [openRowMenuId, setOpenRowMenuId] = useState<string | null>(null);
+  const [confirmDeleteSermonId, setConfirmDeleteSermonId] = useState<string | null>(null);
+  const [confirmDeleteFolder, setConfirmDeleteFolder] = useState(false);
+  const [confirmDeleteThemeFolder, setConfirmDeleteThemeFolder] = useState(false);
+  const [isCreatingFolder, setIsCreatingFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [isCreatingThemeFolder, setIsCreatingThemeFolder] = useState(false);
+  const [newThemeFolderName, setNewThemeFolderName] = useState('');
+
+  const defaultThemeName = preachingThemes.includes('Culto')
+    ? 'Culto'
+    : preachingThemes[0] || 'Culto';
+
+  const getSermonThemeFolder = (s: Sermon): string => {
+    const raw = s.subFolder?.trim();
+    if (raw) return raw;
+    return defaultThemeName;
+  };
+
+  // Sync top Header bar when inside Folder Detail view
+  useEffect(() => {
+    if (!onUpdateFolderHeader) return;
+    if (screenView === 'folder') {
+      if (selectedFolder === 'Pregação' && selectedPreachingTheme) {
+        onUpdateFolderHeader({
+          folderName: `Pregação · ${selectedPreachingTheme}`,
+          canDelete: preachingThemes.length > 1,
+          onBack: () => {
+            setConfirmDeleteThemeFolder(false);
+            onSelectPreachingTheme(null);
+          },
+          onDeleteFolder: () => setConfirmDeleteThemeFolder(true),
+        });
+      } else {
+        onUpdateFolderHeader({
+          folderName: selectedFolder,
+          canDelete: folders.length > 1 && selectedFolder !== 'Pregação',
+          onBack: () => {
+            setConfirmDeleteFolder(false);
+            onSelectPreachingTheme(null);
+            onChangeScreenView('folders');
+          },
+          onDeleteFolder: () => setConfirmDeleteFolder(true),
+        });
+      }
+    } else if (screenView === 'favorites') {
+      onUpdateFolderHeader({
+        folderName: 'Favoritas',
+        canDelete: false,
+        onBack: () => onChangeScreenView('folders'),
+      });
+    } else {
+      onUpdateFolderHeader(null);
+    }
+    return () => {
+      onUpdateFolderHeader(null);
+    };
+  }, [
+    screenView,
+    selectedFolder,
+    selectedPreachingTheme,
+    folders.length,
+    preachingThemes.length,
+    onChangeScreenView,
+    onSelectPreachingTheme,
+    onUpdateFolderHeader,
+  ]);
+
+  useEffect(() => {
+    setSlideGenError(null);
+    setSlideGenSuccess(null);
+    setScriptureLookupError(null);
+    setAudioUploadError(null);
+    setEditingTopicId(null);
+    if (audioPreviewRef.current) {
+      audioPreviewRef.current.pause();
+      audioPreviewRef.current = null;
+      setIsPreviewPlayingAudio(false);
+    }
+    if (
+      activeSermon &&
+      (activeSermon.importAudit ||
+        activeSermon.tags?.includes('PowerPoint Original') ||
+        activeSermon.topics.some((t) => Boolean(t.slide?.preserveOriginalVisual))) &&
+      activeSermon.topics.some((t) => Boolean(t.slide))
+    ) {
+      const autoExpanded: Record<string, boolean> = {};
+      for (const t of activeSermon.topics) {
+        if (t.slide) autoExpanded[t.id] = true;
+      }
+      setExpandedSlideTopicIds(autoExpanded);
+    } else {
+      setExpandedSlideTopicIds({});
+    }
+  }, [activeSermonId]);
+
+  useEffect(() => {
+    return () => {
+      if (audioPreviewRef.current) {
+        audioPreviewRef.current.pause();
+        audioPreviewRef.current = null;
+      }
+    };
+  }, []);
+
+  const folderSermons = useMemo(() => {
+    const q = folderSearchQuery.trim().toLowerCase();
+    return sermons.filter((s) => {
+      const sFolder = s.folder?.trim() || 'Pregação';
+      if (screenView === 'favorites') {
+        if (!s.isFavorite) return false;
+      } else if (screenView === 'folder') {
+        if (sFolder !== selectedFolder) return false;
+      }
+      if (!q) return true;
+      return (
+        s.title.toLowerCase().includes(q) ||
+        (s.theme || '').toLowerCase().includes(q) ||
+        (s.mainPassage || '').toLowerCase().includes(q) ||
+        (s.subFolder || '').toLowerCase().includes(q)
+      );
+    });
+  }, [sermons, screenView, selectedFolder, folderSearchQuery]);
+
+  // =========================================================================
+  // VIEW 1: FOLDERS OVERVIEW ("Pastas Organizadas")
+  // =========================================================================
+  if (screenView === 'folders') {
+    const favoriteCount = sermons.filter((s) => s.isFavorite).length;
+
+    return (
+      <div className="mx-auto max-w-5xl px-4 sm:px-6 py-6 sm:py-8 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="font-display text-2xl font-extrabold text-stone-900 dark:text-white">
+              Suas Pastas & Mensagens
+            </h1>
+            <p className="text-xs sm:text-sm text-stone-500 dark:text-slate-400">
+              Organize seus esboços por série, ministério ou tema
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setIsCreatingFolder((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] px-3.5 py-2 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors whitespace-nowrap"
+            >
+              <FolderPlus className="w-4 h-4 text-[#D99B00]" />
+              <span>Nova Pasta</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                onCreateSermon(selectedFolder || folders[0] || 'Pregação');
+                onChangeScreenView('editor');
+              }}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-4 py-2 text-xs font-bold text-stone-950 shadow-sm transition-colors whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Adicionar mensagem</span>
+            </button>
+          </div>
+        </div>
+
+        {isCreatingFolder && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!newFolderName.trim()) return;
+              onCreateFolder(newFolderName.trim());
+              setNewFolderName('');
+              setIsCreatingFolder(false);
+            }}
+            className="flex flex-wrap items-center gap-2 rounded-2xl border border-[#F5B700]/60 bg-white dark:bg-[#111722] p-4 shadow-sm"
+          >
+            <input
+              type="text"
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              placeholder="Nome da nova pasta (ex: Conferência, Família, Jovens)..."
+              autoFocus
+              className="flex-1 min-w-[200px] rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 px-3.5 py-2 text-xs text-stone-900 dark:text-white focus:border-[#F5B700] focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-4 py-2 text-xs font-bold text-stone-950"
+            >
+              Criar Pasta
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsCreatingFolder(false)}
+              className="rounded-xl px-3 py-2 text-xs font-semibold text-stone-500 hover:text-stone-900 dark:hover:text-white"
+            >
+              Cancelar
+            </button>
+          </form>
+        )}
+
+        {/* Folders Grid */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {folders.map((folderName) => {
+            const count = sermons.filter(
+              (s) => (s.folder?.trim() || 'Pregação') === folderName
+            ).length;
+            return (
+              <button
+                key={folderName}
+                type="button"
+                onClick={() => {
+                  onSelectFolder(folderName);
+                  onChangeScreenView('folder');
+                }}
+                className="group flex items-center justify-between rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-5 text-left shadow-sm hover:border-[#F5B700] transition-all cursor-pointer"
+              >
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#FDF8EC] dark:bg-amber-500/10 text-[#D99B00] shrink-0">
+                    <Folder className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="font-display text-sm font-bold text-stone-900 dark:text-white truncate">
+                      {folderName}
+                    </h2>
+                    <p className="text-xs text-stone-500 dark:text-slate-400 tabular-nums mt-0.5">
+                      {count} {count === 1 ? 'mensagem' : 'mensagens'}
+                    </p>
+                  </div>
+                </div>
+                <span className="text-xs font-semibold text-[#B8860B] dark:text-[#F5B700] group-hover:underline shrink-0">
+                  Abrir
+                </span>
+              </button>
+            );
+          })}
+
+          {/* Favoritas Folder Shortcut */}
+          <button
+            type="button"
+            onClick={() => onChangeScreenView('favorites')}
+            className="group flex items-center justify-between rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-5 text-left shadow-sm hover:border-[#F5B700] transition-all cursor-pointer"
+          >
+            <div className="flex items-center gap-3.5 min-w-0">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#FDF8EC] dark:bg-amber-500/10 text-[#D99B00] shrink-0">
+                <Star className="w-5 h-5 fill-[#F5B700] text-[#D99B00]" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="font-display text-sm font-bold text-stone-900 dark:text-white truncate">
+                  Favoritas
+                </h2>
+                <p className="text-xs text-stone-500 dark:text-slate-400 tabular-nums mt-0.5">
+                  {favoriteCount} {favoriteCount === 1 ? 'mensagem' : 'mensagens'}
+                </p>
+              </div>
+            </div>
+            <span className="text-xs font-semibold text-[#B8860B] dark:text-[#F5B700] group-hover:underline shrink-0">
+              Abrir
+            </span>
+          </button>
+        </div>
+
+        {/* Quick AI tools strip */}
+        <div className="flex flex-wrap items-center gap-2.5 pt-2">
+          <button
+            type="button"
+            onClick={onOpenImport}
+            className="inline-flex items-center gap-2 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] px-4 py-2.5 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
+          >
+            <FileUp className="w-4 h-4 text-[#D99B00]" />
+            <span>Importar Word / PDF (IA)</span>
+          </button>
+          <button
+            type="button"
+            onClick={onOpenFlourish}
+            className="inline-flex items-center gap-2 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] px-4 py-2.5 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
+          >
+            <Sparkles className="w-4 h-4 text-[#D99B00]" />
+            <span>Florescer uma Ideia (IA)</span>
+          </button>
+          {onOpenAiPresentationWizard && (
+            <>
+              <button
+                type="button"
+                onClick={() => onOpenAiPresentationWizard('dual-pdf')}
+                className="inline-flex items-center gap-2 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] px-4 py-2.5 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
+              >
+                <FileImage className="w-4 h-4 text-[#D99B00]" />
+                <span>PowerPoint + Word</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenAiPresentationWizard('new-idea')}
+                className="inline-flex items-center gap-2 rounded-xl border border-[#F5B700]/60 bg-[#FEF8E3] dark:bg-amber-500/10 px-4 py-2.5 text-xs font-bold text-[#8C5B00] dark:text-[#F5B700] hover:border-[#F5B700] transition-colors"
+              >
+                <Presentation className="w-4 h-4" />
+                <span>Criar Apresentação por IA</span>
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // VIEW 2: FOLDER DETAIL / FAVORITES LIST (Faithful to Screenshot 3!)
+  // =========================================================================
+  if (screenView === 'folder' || screenView === 'favorites') {
+    const isPreachingFolder = screenView === 'folder' && selectedFolder === 'Pregação';
+    const allPreachingSermons = sermons.filter(
+      (s) => (s.folder?.trim() || 'Pregação') === 'Pregação'
+    );
+
+    const orderedThemeNames = Array.from(
+      new Set([
+        ...preachingThemes,
+        ...allPreachingSermons.map((s) => getSermonThemeFolder(s)),
+      ])
+    );
+
+    const visibleSermons =
+      isPreachingFolder && selectedPreachingTheme
+        ? folderSermons.filter((s) => getSermonThemeFolder(s) === selectedPreachingTheme)
+        : folderSermons;
+
+    const groupedByTheme: { themeName: string; items: Sermon[] }[] = orderedThemeNames
+      .map((themeName) => ({
+        themeName,
+        items: folderSermons.filter((s) => getSermonThemeFolder(s) === themeName),
+      }))
+      .filter((g) => g.items.length > 0);
+
+    const renderSermonRow = (s: Sermon) => {
+      const showSubtitle =
+        Boolean(s.theme?.trim()) &&
+        s.theme.trim().toLowerCase() !== s.title.trim().toLowerCase();
+      const isRowMenuOpen = openRowMenuId === s.id;
+      const isConfirmDelete = confirmDeleteSermonId === s.id;
+      const sermonFolder = s.folder?.trim() || 'Pregação';
+      const currentTheme = getSermonThemeFolder(s);
+
+      return (
+        <div
+          key={s.id}
+          onClick={() => {
+            onSelectSermon(s.id);
+            onChangeScreenView('editor');
+          }}
+          className="relative rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] px-5 py-4 shadow-2xs hover:border-[#F5B700]/80 transition-all cursor-pointer"
+        >
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0 flex-1 space-y-1">
+              <h3 className="font-display text-sm sm:text-[15px] font-bold text-stone-900 dark:text-white truncate">
+                {s.title}
+              </h3>
+              {showSubtitle && (
+                <p className="text-xs text-stone-500 dark:text-slate-400 truncate">
+                  {s.theme}
+                </p>
+              )}
+              <div className="flex items-center gap-3.5 text-[11px] text-stone-400 dark:text-slate-500 font-medium tabular-nums pt-0.5">
+                <span className="inline-flex items-center gap-1">
+                  <Clock className="w-3 h-3 shrink-0" />
+                  <span>{s.targetTotalMinutes} min</span>
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <Folder className="w-3 h-3 shrink-0" />
+                  <span>{s.topics.length} tópicos</span>
+                </span>
+              </div>
+            </div>
+
+            {/* Right actions: Download, Favorite Star, 3-dot Menu */}
+            <div
+              className="flex items-center gap-1.5 sm:gap-2 shrink-0"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                onClick={() => downloadSermonOutlineTxt(s)}
+                className="p-1.5 rounded-lg text-stone-400 hover:text-stone-700 dark:text-slate-400 dark:hover:text-white hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors"
+                title="Baixar esboço (.txt)"
+                aria-label={`Baixar ${s.title}`}
+              >
+                <ArrowDownCircle className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onToggleFavoriteSermon(s.id)}
+                className="p-1.5 rounded-lg hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors"
+                title={s.isFavorite ? 'Remover dos favoritos' : 'Marcar como favorita'}
+                aria-label={s.isFavorite ? 'Desfavoritar mensagem' : 'Favoritar mensagem'}
+              >
+                <Star
+                  className={`w-4 h-4 ${
+                    s.isFavorite
+                      ? 'fill-[#F5B700] text-[#D99B00]'
+                      : 'text-stone-400 dark:text-slate-500'
+                  }`}
+                />
+              </button>
+
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setOpenRowMenuId(isRowMenuOpen ? null : s.id)
+                  }
+                  className="p-1.5 rounded-lg text-stone-400 hover:text-stone-700 dark:text-slate-400 dark:hover:text-white hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors"
+                  title="Mais ações"
+                  aria-label={`Ações para ${s.title}`}
+                >
+                  <MoreVertical className="w-4 h-4" />
+                </button>
+
+                {isRowMenuOpen && (
+                  <div className="absolute right-0 top-9 z-30 w-52 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] p-1.5 shadow-xl space-y-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenRowMenuId(null);
+                        onSelectSermon(s.id);
+                        onChangeScreenView('editor');
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
+                    >
+                      <Edit2 className="w-3.5 h-3.5 text-[#D99B00]" />
+                      <span>Editar Esboço</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenRowMenuId(null);
+                        onEnterPulpitWithSermon(s);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
+                    >
+                      <Play className="w-3.5 h-3.5 text-[#D99B00]" />
+                      <span>Iniciar Pregação</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenRowMenuId(null);
+                        onSelectSermon(s.id);
+                        onOpenProjection();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
+                    >
+                      <Tv className="w-3.5 h-3.5 text-[#D99B00]" />
+                      <span>Projetar no Telão</span>
+                    </button>
+
+                    {sermonFolder === 'Pregação' && orderedThemeNames.length > 1 && (
+                      <div className="border-t border-[#EFECE4] dark:border-slate-800 pt-1 mt-1">
+                        <span className="block px-2.5 py-1 text-[10px] font-mono uppercase text-stone-400">
+                          Tema em Pregação:
+                        </span>
+                        {orderedThemeNames
+                          .filter((themeOpt) => themeOpt !== currentTheme)
+                          .map((themeOpt) => (
+                            <button
+                              key={themeOpt}
+                              type="button"
+                              onClick={() => {
+                                onMoveSermonToSubFolder(s.id, themeOpt);
+                                setOpenRowMenuId(null);
+                              }}
+                              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-stone-700 dark:text-slate-200 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
+                            >
+                              <Folder className="w-3 h-3 text-[#D99B00]" />
+                              <span className="truncate">{themeOpt}</span>
+                            </button>
+                          ))}
+                      </div>
+                    )}
+
+                    {folders.length > 1 && (
+                      <div className="border-t border-[#EFECE4] dark:border-slate-800 pt-1 mt-1">
+                        <span className="block px-2.5 py-1 text-[10px] font-mono uppercase text-stone-400">
+                          Mover para pasta:
+                        </span>
+                        {folders
+                          .filter((f) => f !== sermonFolder)
+                          .map((targetF) => (
+                            <button
+                              key={targetF}
+                              type="button"
+                              onClick={() => {
+                                onMoveSermonToFolder(s.id, targetF);
+                                setOpenRowMenuId(null);
+                              }}
+                              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-stone-700 dark:text-slate-200 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
+                            >
+                              <Folder className="w-3 h-3 text-[#D99B00]" />
+                              <span className="truncate">{targetF}</span>
+                            </button>
+                          ))}
+                      </div>
+                    )}
+
+                    {sermons.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenRowMenuId(null);
+                          setConfirmDeleteSermonId(s.id);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 border-t border-[#EFECE4] dark:border-slate-800 mt-1"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Excluir Mensagem</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {isConfirmDelete && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-900 dark:text-rose-200"
+            >
+              <span>Excluir esta mensagem permanentemente?</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeleteSermon(s.id);
+                    setConfirmDeleteSermonId(null);
+                  }}
+                  className="rounded-lg bg-rose-600 px-3 py-1 font-bold text-white"
+                >
+                  Excluir
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteSermonId(null)}
+                  className="px-2 py-1 font-semibold text-stone-600 dark:text-slate-300"
+                >
+                  Cancelar
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    };
+
+    return (
+      <div className="mx-auto max-w-5xl px-4 sm:px-6 py-5 space-y-4">
+        {/* Inline confirmation banner if user clicked delete main folder */}
+        {confirmDeleteFolder && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs text-rose-900 dark:text-rose-200">
+            <span>
+              Excluir a pasta <strong>{selectedFolder}</strong>? As mensagens serão movidas para a primeira pasta restante.
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteFolder(selectedFolder);
+                  setConfirmDeleteFolder(false);
+                }}
+                className="rounded-lg bg-rose-600 px-3 py-1.5 font-bold text-white hover:bg-rose-500"
+              >
+                Confirmar Exclusão
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteFolder(false)}
+                className="rounded-lg px-2.5 py-1.5 font-semibold text-stone-600 dark:text-slate-300"
+              >
+                Cancelar
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Inline confirmation banner if user clicked delete theme subfolder inside Pregação */}
+        {confirmDeleteThemeFolder && selectedPreachingTheme && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs text-rose-900 dark:text-rose-200">
+            <span>
+              Excluir a pasta de tema <strong>{selectedPreachingTheme}</strong>? As mensagens serão movidas para outro tema em Pregação.
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  onDeletePreachingTheme(selectedPreachingTheme);
+                  setConfirmDeleteThemeFolder(false);
+                }}
+                className="rounded-lg bg-rose-600 px-3 py-1.5 font-bold text-white hover:bg-rose-500"
+              >
+                Confirmar Exclusão
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteThemeFolder(false)}
+                className="rounded-lg px-2.5 py-1.5 font-semibold text-stone-600 dark:text-slate-300"
+              >
+                Cancelar
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Search bar: "Buscar nesta pasta..." */}
+        <div className="relative">
+          <Search className="w-4 h-4 text-stone-400 absolute left-4 top-3" />
+          <input
+            type="text"
+            value={folderSearchQuery}
+            onChange={(e) => setFolderSearchQuery(e.target.value)}
+            placeholder={
+              screenView === 'favorites'
+                ? 'Buscar nas favoritas...'
+                : isPreachingFolder && selectedPreachingTheme
+                ? `Buscar em ${selectedPreachingTheme}...`
+                : 'Buscar nesta pasta...'
+            }
+            aria-label="Buscar nesta pasta"
+            className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] pl-10 pr-4 py-2.5 text-sm text-stone-900 dark:text-white placeholder-stone-400 shadow-2xs focus:border-[#F5B700] focus:outline-none"
+          />
+        </div>
+
+        {/* Actions row: "+ Nova Pasta" (inside Pregação) + Gold "+ Adicionar mensagem" */}
+        <div className="relative flex flex-wrap items-center justify-between gap-2.5">
+          {isPreachingFolder ? (
+            selectedPreachingTheme ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDeleteThemeFolder(false);
+                  onSelectPreachingTheme(null);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] px-3.5 py-2 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors whitespace-nowrap"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Todos os temas</span>
+              </button>
+            ) : (
+              <span className="text-[11px] font-bold uppercase tracking-[0.08em] text-stone-500 dark:text-slate-400">
+                Temas de Pregação
+              </span>
+            )
+          ) : (
+            <span />
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 ml-auto">
+            {isPreachingFolder && (
+              <button
+                type="button"
+                onClick={() => setIsCreatingThemeFolder((prev) => !prev)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] px-3.5 py-2 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors whitespace-nowrap"
+              >
+                <FolderPlus className="w-4 h-4 text-[#D99B00]" />
+                <span>Nova Pasta</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowAddMenu((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-4 py-2 text-xs font-bold text-stone-950 shadow-sm active:scale-[0.98] transition-all whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Adicionar mensagem</span>
+            </button>
+          </div>
+
+          {showAddMenu && (
+            <div className="absolute right-0 top-11 z-20 w-56 rounded-2xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] p-1.5 shadow-xl space-y-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAddMenu(false);
+                  onCreateSermon(
+                    screenView === 'folder' ? selectedFolder : folders[0] || 'Pregação',
+                    isPreachingFolder ? selectedPreachingTheme || defaultThemeName : undefined
+                  );
+                  onChangeScreenView('editor');
+                }}
+                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
+              >
+                <Plus className="w-3.5 h-3.5 text-[#D99B00]" />
+                <span>
+                  {isPreachingFolder && selectedPreachingTheme
+                    ? `Criar em ${selectedPreachingTheme}`
+                    : 'Criar Mensagem em Branco'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAddMenu(false);
+                  onOpenImport();
+                }}
+                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
+              >
+                <FileUp className="w-3.5 h-3.5 text-[#D99B00]" />
+                <span>Importar Word / PDF (IA)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAddMenu(false);
+                  onOpenFlourish();
+                }}
+                className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#D99B00]" />
+                <span>Florescer Ideia (IA)</span>
+              </button>
+              {onOpenAiPresentationWizard && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddMenu(false);
+                      onOpenAiPresentationWizard('dual-pdf');
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
+                  >
+                    <FileImage className="w-3.5 h-3.5 text-[#D99B00]" />
+                    <span>PowerPoint + Word</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAddMenu(false);
+                      onOpenAiPresentationWizard('new-idea');
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold text-[#8C5B00] dark:text-[#F5B700] hover:bg-[#FEF8E3] dark:hover:bg-slate-800"
+                  >
+                    <Presentation className="w-3.5 h-3.5 text-[#D99B00]" />
+                    <span>Criar Apresentação por IA</span>
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Inline create theme folder form inside Pregação */}
+        {isPreachingFolder && isCreatingThemeFolder && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const clean = newThemeFolderName.trim();
+              if (!clean) return;
+              onCreatePreachingTheme(clean);
+              onSelectPreachingTheme(clean);
+              setNewThemeFolderName('');
+              setIsCreatingThemeFolder(false);
+            }}
+            className="flex flex-wrap items-center gap-2 rounded-2xl border border-[#F5B700]/60 bg-white dark:bg-[#111722] p-4 shadow-sm"
+          >
+            <input
+              type="text"
+              value={newThemeFolderName}
+              onChange={(e) => setNewThemeFolderName(e.target.value)}
+              placeholder="Nome do tema / pasta (ex: Santa Ceia, Jovens, Conferência)..."
+              autoFocus
+              className="flex-1 min-w-[200px] rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 px-3.5 py-2 text-xs text-stone-900 dark:text-white focus:border-[#F5B700] focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-4 py-2 text-xs font-bold text-stone-950"
+            >
+              Criar Pasta
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsCreatingThemeFolder(false)}
+              className="rounded-xl px-3 py-2 text-xs font-semibold text-stone-500 hover:text-stone-900 dark:hover:text-white"
+            >
+              Cancelar
+            </button>
+          </form>
+        )}
+
+        {/* Theme Folders Grid inside Pregação (visible at Pregação overview level) */}
+        {isPreachingFolder && !selectedPreachingTheme && (
+          <div
+            data-testid="preaching-themes-grid"
+            className="grid grid-cols-2 sm:grid-cols-4 gap-3"
+          >
+            {orderedThemeNames.map((themeName) => {
+              const count = allPreachingSermons.filter(
+                (s) => getSermonThemeFolder(s) === themeName
+              ).length;
+              return (
+                <button
+                  key={themeName}
+                  type="button"
+                  onClick={() => onSelectPreachingTheme(themeName)}
+                  className="group flex items-center gap-3 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-3.5 text-left shadow-2xs hover:border-[#F5B700] transition-all cursor-pointer"
+                >
+                  <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#FDF8EC] dark:bg-amber-500/10 text-[#D99B00] shrink-0">
+                    <Folder className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="font-display text-xs sm:text-sm font-bold text-stone-900 dark:text-white truncate">
+                      {themeName}
+                    </div>
+                    <div className="text-[11px] text-stone-500 dark:text-slate-400 tabular-nums">
+                      {count} {count === 1 ? 'mensagem' : 'mensagens'}
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Clean List of Sermon Cards (Grouped by theme in Pregação overview, or filtered when inside a theme) */}
+        {visibleSermons.length === 0 ? (
+          <div className="rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-10 text-center space-y-2">
+            <FolderOpen className="w-7 h-7 text-[#D99B00] mx-auto" />
+            <p className="text-sm font-semibold text-stone-800 dark:text-white">
+              {isPreachingFolder && selectedPreachingTheme
+                ? `Nenhuma mensagem na pasta "${selectedPreachingTheme}"`
+                : 'Nenhuma mensagem encontrada aqui'}
+            </p>
+            <p className="text-xs text-stone-500 dark:text-slate-400">
+              Clique em <strong>+ Adicionar mensagem</strong> para criar ou importar um esboço.
+            </p>
+          </div>
+        ) : isPreachingFolder && !selectedPreachingTheme ? (
+          <div className="space-y-6 pt-1">
+            {groupedByTheme.map((group) => (
+              <section key={group.themeName} className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <button
+                    type="button"
+                    onClick={() => onSelectPreachingTheme(group.themeName)}
+                    className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-stone-700 dark:text-slate-200 hover:text-[#B8860B] dark:hover:text-[#F5B700] transition-colors"
+                  >
+                    <Folder className="w-3.5 h-3.5 text-[#D99B00]" />
+                    <span>{group.themeName}</span>
+                    <span className="font-mono text-[11px] font-medium text-stone-400 dark:text-slate-500 tabular-nums">
+                      ({group.items.length})
+                    </span>
+                  </button>
+                </div>
+                <div className="space-y-3">{group.items.map(renderSermonRow)}</div>
+              </section>
+            ))}
+          </div>
+        ) : (
+          <div className="space-y-3">{visibleSermons.map(renderSermonRow)}</div>
+        )}
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // VIEW 3: FULL TOPIC & AI SLIDE EDITOR (Dual-Theme Retrofitted)
+  // =========================================================================
+  if (!activeSermon) {
+    return (
+      <div className="p-8 text-center text-stone-500 dark:text-slate-400">
+        Nenhuma mensagem cadastrada.
+        <button
+          onClick={() => onCreateSermon(selectedFolder)}
+          className="mt-4 rounded-xl bg-[#F5B700] px-4 py-2 text-stone-950 font-bold"
+        >
+          Criar Nova Mensagem
+        </button>
+      </div>
+    );
+  }
+
+  const handleUpdateTopic = (updatedTopic: SermonTopic) => {
+    const updatedTopics = activeSermon.topics.map((t) =>
+      t.id === updatedTopic.id ? updatedTopic : t
+    );
+    onUpdateSermon({
+      ...activeSermon,
+      topics: updatedTopics,
+      updatedAt: new Date().toISOString().split('T')[0],
+    });
+  };
+
+  const handleLookupScriptureForTopic = async (topic: SermonTopic, index: number) => {
+    const rawRef = (topic.scriptureReference || '').trim();
+    if (!rawRef) {
+      setScriptureLookupError('Digite uma referência bíblica (ex: João 3:16) para buscar.');
+      return;
+    }
+    const parsed = parseScriptureReference(rawRef);
+    if (!parsed) {
+      setScriptureLookupError(
+        'Referência não reconhecida. Use o formato "Livro capítulo:versículo" (ex: João 3:16 ou Romanos 8:28-30).'
+      );
+      return;
+    }
+
+    setResolvingScriptureTopicId(topic.id);
+    setScriptureLookupError(null);
+    try {
+      const chapterData = await fetchBibleChapter(
+        bibleVersion,
+        parsed.book.number,
+        parsed.chapter
+      );
+      const startVerse = parsed.verseStart;
+      const endVerse = parsed.verseEnd ?? startVerse;
+      const selectedVerses =
+        startVerse !== undefined
+          ? chapterData.verses.filter(
+              (v) => v.verse >= startVerse && v.verse <= (endVerse ?? startVerse)
+            )
+          : chapterData.verses.slice(0, 5);
+
+      if (selectedVerses.length === 0) {
+        setScriptureLookupError(
+          `Versículo não encontrado em ${parsed.book.name} ${parsed.chapter} (${bibleVersion}).`
+        );
+        return;
+      }
+
+      const formattedRef = `${parsed.book.name} ${parsed.chapter}${
+        startVerse !== undefined
+          ? `:${startVerse}${endVerse && endVerse !== startVerse ? `-${endVerse}` : ''}`
+          : ''
+      }`;
+      const formattedText =
+        selectedVerses.length === 1
+          ? selectedVerses[0].text
+          : selectedVerses.map((v) => `${v.verse} ${v.text}`).join('\n');
+
+      const resolved = resolveTopicSlide(topic, index, slideTheme);
+      handleUpdateTopic({
+        ...topic,
+        scriptureReference: formattedRef,
+        scriptureText: formattedText,
+        slide: {
+          ...resolved,
+          scriptureReference: formattedRef,
+          scriptureText: formattedText,
+        },
+      });
+    } catch {
+      setScriptureLookupError('Não foi possível buscar o texto bíblico agora.');
+    } finally {
+      setResolvingScriptureTopicId(null);
+    }
+  };
+
+  const isOriginalDeckSermon =
+    activeSermon.topics.length > 0 &&
+    activeSermon.topics.every((t) => Boolean(t.slide?.preserveOriginalVisual));
+
+  const handleShiftNoteLine = (topicId: string, noteIndex: number, direction: 'prev' | 'next') => {
+    const updatedTopics = shiftTopicNoteLine(activeSermon.topics, topicId, noteIndex, direction);
+    onUpdateSermon({
+      ...activeSermon,
+      topics: updatedTopics,
+      updatedAt: new Date().toISOString().split('T')[0],
+    });
+  };
+
+  const handleShiftPrimaryScripture = (topicId: string, direction: 'prev' | 'next') => {
+    const updatedTopics = shiftTopicPrimaryScripture(activeSermon.topics, topicId, direction);
+    onUpdateSermon({
+      ...activeSermon,
+      topics: updatedTopics,
+      updatedAt: new Date().toISOString().split('T')[0],
+    });
+  };
+
+  const handleShiftSupportingScripture = (
+    topicId: string,
+    supIndex: number,
+    direction: 'prev' | 'next'
+  ) => {
+    const updatedTopics = shiftTopicSupportingScripture(
+      activeSermon.topics,
+      topicId,
+      supIndex,
+      direction
+    );
+    onUpdateSermon({
+      ...activeSermon,
+      topics: updatedTopics,
+      updatedAt: new Date().toISOString().split('T')[0],
+    });
+  };
+
+  const handleAddTopic = () => {
+    const newTopic: SermonTopic = {
+      id: `top-${Date.now()}`,
+      order: activeSermon.topics.length + 1,
+      title: `Novo Tópico ${activeSermon.topics.length + 1}`,
+      scriptureReference: activeSermon.mainPassage,
+      targetMinutes: 8,
+      notes: ['Adicione os pontos principais a compartilhar com a congregação.'],
+      slideHeadline: `Novo Tópico ${activeSermon.topics.length + 1}`,
+      slideVerse: activeSermon.mainPassage,
+      slideTheme: 'noir',
+    };
+    onUpdateSermon({
+      ...activeSermon,
+      topics: [...activeSermon.topics, newTopic],
+    });
+  };
+
+  const handleDeleteTopic = (id: string) => {
+    if (activeSermon.topics.length <= 1) return;
+    const remaining = activeSermon.topics.filter((t) => t.id !== id);
+    onUpdateSermon({
+      ...activeSermon,
+      topics: remaining.map((t, idx) => ({ ...t, order: idx + 1 })),
+    });
+  };
+
+  const moveTopic = (index: number, direction: 'up' | 'down') => {
+    const targetIndex = direction === 'up' ? index - 1 : index + 1;
+    if (targetIndex < 0 || targetIndex >= activeSermon.topics.length) return;
+    const newTopics = [...activeSermon.topics];
+    const temp = newTopics[index];
+    newTopics[index] = newTopics[targetIndex];
+    newTopics[targetIndex] = temp;
+    onUpdateSermon({
+      ...activeSermon,
+      topics: newTopics.map((t, idx) => ({ ...t, order: idx + 1 })),
+    });
+  };
+
+  const totalCalculatedMinutes = activeSermon.topics.reduce(
+    (acc, t) => acc + (t.targetMinutes || 0),
+    0
+  );
+
+  const handleToggleSlidePreview = (topicId: string) => {
+    setExpandedSlideTopicIds((prev) => ({ ...prev, [topicId]: !prev[topicId] }));
+  };
+
+  const handleAudioFileUpload = async (file: File | null | undefined) => {
+    if (!file || !activeSermon) return;
+    setAudioUploadError(null);
+    if (!isValidMp3FileMeta(file.name, file.type)) {
+      setAudioUploadError('Envie um arquivo de áudio no formato .mp3 válido.');
+      return;
+    }
+    if (file.size > MAX_MP3_UPLOAD_BYTES) {
+      setAudioUploadError('O arquivo MP3 deve ter no máximo 35 MB.');
+      return;
+    }
+
+    setIsUploadingAudio(true);
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      const res = await fetch('/api/audio/upload', {
+        method: 'POST',
+        body: formData,
+      });
+      const data = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        url?: string;
+        fileName?: string;
+        error?: string;
+      } | null;
+
+      if (!res.ok || !data?.ok || !data.url) {
+        throw new Error(data?.error || 'Não foi possível enviar o áudio MP3.');
+      }
+
+      if (audioPreviewRef.current) {
+        audioPreviewRef.current.pause();
+        audioPreviewRef.current = null;
+        setIsPreviewPlayingAudio(false);
+      }
+
+      // Cache MP3 locally in IndexedDB so it never disappears on app close / offline / restart
+      await saveAudioBlobLocally({
+        key: data.url,
+        blob: file,
+        fileName: data.fileName || file.name,
+        mimeType: file.type || 'audio/mpeg',
+        updatedAt: Date.now(),
+      });
+
+      onUpdateSermon({
+        ...activeSermon,
+        audioTrack: {
+          url: data.url,
+          fileName: data.fileName || file.name,
+          defaultVolume: activeSermon.audioTrack?.defaultVolume ?? DEFAULT_AUDIO_VOLUME,
+          loop: activeSermon.audioTrack?.loop ?? true,
+        },
+        updatedAt: new Date().toISOString().split('T')[0],
+      });
+    } catch (err: unknown) {
+      setAudioUploadError(
+        err instanceof Error ? err.message : 'Erro ao enviar o arquivo MP3.'
+      );
+    } finally {
+      setIsUploadingAudio(false);
+      if (audioInputRef.current) {
+        audioInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleToggleAudioPreview = async () => {
+    const track = activeSermon?.audioTrack;
+    if (!track || !activeSermon) return;
+
+    if (isPreviewPlayingAudio && audioPreviewRef.current) {
+      audioPreviewRef.current.pause();
+      setIsPreviewPlayingAudio(false);
+      return;
+    }
+
+    let playableSrc = track.url;
+    try {
+      const localCached = await loadAudioBlobLocally(track.url);
+      if (localCached?.blob) {
+        playableSrc = URL.createObjectURL(localCached.blob);
+      } else if (onEnsurePlayableAudioUrl) {
+        playableSrc = await onEnsurePlayableAudioUrl(track, activeSermon.id);
+      }
+    } catch {}
+
+    if (!audioPreviewRef.current || audioPreviewRef.current.dataset.trackUrl !== track.url) {
+      if (audioPreviewRef.current) {
+        audioPreviewRef.current.pause();
+      }
+      const audio = new Audio(playableSrc);
+      audio.dataset.trackUrl = track.url;
+      audio.onended = () => setIsPreviewPlayingAudio(false);
+      audioPreviewRef.current = audio;
+    }
+
+    const audio = audioPreviewRef.current;
+    audio.volume = clampAudioVolume(track.defaultVolume);
+    audio.loop = Boolean(track.loop);
+    audio
+      .play()
+      .then(() => setIsPreviewPlayingAudio(true))
+      .catch(() =>
+        setAudioUploadError('Não foi possível reproduzir a prévia deste MP3 neste navegador.')
+      );
+  };
+
+  const handleUpdateAudioVolume = (nextVolume: number) => {
+    if (!activeSermon?.audioTrack) return;
+    const clamped = clampAudioVolume(nextVolume);
+    if (audioPreviewRef.current) {
+      audioPreviewRef.current.volume = clamped;
+    }
+    onUpdateSermon({
+      ...activeSermon,
+      audioTrack: {
+        ...activeSermon.audioTrack,
+        defaultVolume: clamped,
+      },
+      updatedAt: new Date().toISOString().split('T')[0],
+    });
+  };
+
+  const handleToggleAudioTrackLoop = () => {
+    if (!activeSermon?.audioTrack) return;
+    const nextLoop = !activeSermon.audioTrack.loop;
+    if (audioPreviewRef.current) {
+      audioPreviewRef.current.loop = nextLoop;
+    }
+    onUpdateSermon({
+      ...activeSermon,
+      audioTrack: {
+        ...activeSermon.audioTrack,
+        loop: nextLoop,
+      },
+      updatedAt: new Date().toISOString().split('T')[0],
+    });
+  };
+
+  const handleRemoveAudioTrack = () => {
+    if (!activeSermon) return;
+    if (audioPreviewRef.current) {
+      audioPreviewRef.current.pause();
+      audioPreviewRef.current = null;
+    }
+    setIsPreviewPlayingAudio(false);
+    setAudioUploadError(null);
+    onUpdateSermon({
+      ...activeSermon,
+      audioTrack: undefined,
+      updatedAt: new Date().toISOString().split('T')[0],
+    });
+  };
+
+  const handleGenerateAISlides = async () => {
+    if (!activeSermon || activeSermon.topics.length === 0 || isGeneratingSlides) return;
+
+    setIsGeneratingSlides(true);
+    setSlideGenError(null);
+    setSlideGenSuccess(null);
+
+    try {
+      const response = await fetch('/api/slides/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sermonTitle: activeSermon.title,
+          theme: activeSermon.theme,
+          mainPassage: activeSermon.mainPassage,
+          bibleVersion,
+          preferredTheme: slideTheme,
+          topics: activeSermon.topics.map((t, idx) => ({
+            id: t.id,
+            order: t.order || idx + 1,
+            title: t.title,
+            scriptureReference: t.scriptureReference,
+            scriptureText: t.scriptureText,
+            supportingScriptures: t.supportingScriptures,
+            notes: t.notes,
+          })),
+        }),
+      });
+
+      const data = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        slides?: SermonSlide[];
+        error?: string;
+      } | null;
+
+      if (!response.ok || !data?.ok || !Array.isArray(data.slides)) {
+        throw new Error(
+          data?.error || 'Não foi possível gerar os slides PowerPoint com IA.'
+        );
+      }
+
+      const mergedTopics = mergeSlidesIntoTopics(activeSermon.topics, data.slides);
+      onUpdateSermon({
+        ...activeSermon,
+        topics: mergedTopics,
+        updatedAt: new Date().toISOString().split('T')[0],
+      });
+
+      const expandedMap: Record<string, boolean> = {};
+      for (const t of mergedTopics) {
+        expandedMap[t.id] = true;
+      }
+      setExpandedSlideTopicIds((prev) => ({ ...prev, ...expandedMap }));
+      setSlideGenSuccess(
+        `${data.slides.length} slides PowerPoint de alta legibilidade gerados para "${activeSermon.title}".`
+      );
+    } catch (err: unknown) {
+      setSlideGenError(
+        err instanceof Error
+          ? err.message
+          : 'Erro de comunicação ao gerar os slides com IA.'
+      );
+    } finally {
+      setIsGeneratingSlides(false);
+    }
+  };
+
+  return (
+    <div className="mx-auto max-w-6xl px-4 sm:px-6 py-6 space-y-5">
+      {/* Top Action Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E5E0D5] dark:border-slate-800 pb-5">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={() => onChangeScreenView('folder')}
+            className="flex h-9 w-9 items-center justify-center rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors shrink-0"
+            aria-label="Voltar para lista da pasta"
+          >
+            <ArrowLeft className="w-4 h-4" />
+          </button>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-[#B8860B] dark:text-[#F5B700]">
+              <span>
+                {(activeSermon.folder || selectedFolder) === 'Pregação'
+                  ? `Pregação · ${getSermonThemeFolder(activeSermon)}`
+                  : activeSermon.folder || selectedFolder}
+              </span>
+            </div>
+            <h2 className="font-display text-xl sm:text-2xl font-extrabold text-stone-900 dark:text-white truncate">
+              {activeSermon.title}
+            </h2>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenImport}
+            className="flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] px-3.5 py-2 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors whitespace-nowrap shrink-0"
+          >
+            <FileUp className="w-4 h-4 text-[#D99B00] shrink-0" />
+            <span>Importar Word / PDF</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenFlourish}
+            className="flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] px-3.5 py-2 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors whitespace-nowrap shrink-0"
+          >
+            <Sparkles className="w-4 h-4 text-[#D99B00] shrink-0" />
+            <span>Florescer (IA)</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="open-ai-presentation-wizard-btn"
+            onClick={() =>
+              onOpenAiPresentationWizard
+                ? onOpenAiPresentationWizard('active-sermon')
+                : void handleGenerateAISlides()
+            }
+            disabled={isGeneratingSlides || activeSermon.topics.length === 0}
+            className="flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 px-3.5 py-2 text-xs font-bold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            {isGeneratingSlides ? (
+              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+            ) : (
+              <Presentation className="w-4 h-4 shrink-0" />
+            )}
+            <span>{isGeneratingSlides ? 'Gerando Slides IA...' : 'Gerar Slides IA'}</span>
+          </button>
+
+          {!isOriginalDeckSermon && (
+            <button
+              type="button"
+              onClick={() => setStyleModalTopicIndex(0)}
+              disabled={activeSermon.topics.length === 0}
+              className="flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] px-3.5 py-2 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Palette className="w-4 h-4 text-[#D99B00] shrink-0" />
+              <span>Fundos &amp; Texto</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onEnterPulpitWithSermon(activeSermon)}
+            className="flex items-center gap-2 rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-5 py-2 text-xs font-bold text-stone-950 shadow-sm active:scale-[0.98] transition-all whitespace-nowrap shrink-0"
+          >
+            <Play className="w-4 h-4 fill-current shrink-0" />
+            <span>Iniciar Pregação</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Feedback banners for AI Slide Generation */}
+      {slideGenError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs text-rose-800 dark:text-rose-200"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
+            <span>{slideGenError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSlideGenError(null)}
+            className="text-xs font-semibold underline shrink-0"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
+
+      {slideGenSuccess && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/35 px-4 py-3 text-xs text-emerald-900 dark:text-emerald-200"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span>{slideGenSuccess}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenProjection}
+              className="flex items-center gap-1.5 rounded-lg bg-[#F5B700] px-3 py-1.5 text-xs font-bold text-stone-950 hover:bg-[#E5A900] transition-colors"
+            >
+              <Tv className="w-3.5 h-3.5" />
+              <span>Abrir no Telão</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSlideGenSuccess(null)}
+              className="text-xs font-semibold px-2 py-1"
+            >
+              Fechar
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Sermon Metadata Card */}
+      <div className="rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-5 shadow-sm space-y-4">
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-4">
+          <div className={(activeSermon.folder || 'Pregação') === 'Pregação' ? 'sm:col-span-5' : 'sm:col-span-6'}>
+            <label className="block text-[11px] font-semibold text-stone-500 dark:text-slate-400 uppercase tracking-wider mb-1">
+              Título da Mensagem
+            </label>
+            <input
+              type="text"
+              value={activeSermon.title}
+              onChange={(e) => onUpdateSermon({ ...activeSermon, title: e.target.value })}
+              className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 px-3.5 py-2 text-sm sm:text-base font-bold text-stone-900 dark:text-white focus:border-[#F5B700] focus:outline-none"
+            />
+          </div>
+
+          <div className={(activeSermon.folder || 'Pregação') === 'Pregação' ? 'sm:col-span-3' : 'sm:col-span-3'}>
+            <label className="block text-[11px] font-semibold text-stone-500 dark:text-slate-400 uppercase tracking-wider mb-1">
+              Pasta
+            </label>
+            <select
+              value={activeSermon.folder || 'Pregação'}
+              onChange={(e) => onMoveSermonToFolder(activeSermon.id, e.target.value)}
+              className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-stone-800 dark:text-white focus:border-[#F5B700] focus:outline-none"
+            >
+              {folders.map((f) => (
+                <option key={f} value={f}>
+                  {f}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {(activeSermon.folder || 'Pregação') === 'Pregação' && (
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-semibold text-stone-500 dark:text-slate-400 uppercase tracking-wider mb-1">
+                Tema
+              </label>
+              <select
+                aria-label="Tema de Pregação"
+                value={getSermonThemeFolder(activeSermon)}
+                onChange={(e) => onMoveSermonToSubFolder(activeSermon.id, e.target.value)}
+                className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-stone-800 dark:text-white focus:border-[#F5B700] focus:outline-none"
+              >
+                {Array.from(new Set([...preachingThemes, getSermonThemeFolder(activeSermon)])).map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className={(activeSermon.folder || 'Pregação') === 'Pregação' ? 'sm:col-span-2' : 'sm:col-span-3'}>
+            <label className="block text-[11px] font-semibold text-stone-500 dark:text-slate-400 uppercase tracking-wider mb-1">
+              Tempo Total (min)
+            </label>
+            <input
+              type="number"
+              min={5}
+              max={180}
+              value={activeSermon.targetTotalMinutes}
+              onChange={(e) =>
+                onUpdateSermon({
+                  ...activeSermon,
+                  targetTotalMinutes: parseInt(e.target.value, 10) || 30,
+                })
+              }
+              className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 px-3 py-2 text-sm font-mono font-bold text-[#9C6F00] dark:text-[#F5B700] focus:border-[#F5B700] focus:outline-none tabular-nums"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-[11px] font-semibold text-stone-500 dark:text-slate-400 uppercase tracking-wider mb-1">
+              Passagem Base
+            </label>
+            <input
+              type="text"
+              value={activeSermon.mainPassage}
+              onChange={(e) =>
+                onUpdateSermon({ ...activeSermon, mainPassage: e.target.value })
+              }
+              className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 px-3 py-2 text-xs text-stone-900 dark:text-white focus:border-[#F5B700] focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-semibold text-stone-500 dark:text-slate-400 uppercase tracking-wider mb-1">
+              Tema Central / Resumo
+            </label>
+            <input
+              type="text"
+              value={activeSermon.theme}
+              onChange={(e) => onUpdateSermon({ ...activeSermon, theme: e.target.value })}
+              className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 px-3 py-2 text-xs text-stone-900 dark:text-white focus:border-[#F5B700] focus:outline-none"
+            />
+          </div>
+        </div>
+
+        {/* Time budget summary */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-stone-600 dark:text-slate-400 bg-[#FAF8F4] dark:bg-slate-900/50 p-3 rounded-xl border border-[#EFECE4] dark:border-slate-800">
+          <span className="flex items-center gap-1.5 tabular-nums">
+            <Clock className="w-3.5 h-3.5 text-[#D99B00]" />
+            <span>
+              Soma dos tópicos: {totalCalculatedMinutes} min / Meta: {activeSermon.targetTotalMinutes} min
+            </span>
+          </span>
+          <span
+            className={
+              totalCalculatedMinutes === activeSermon.targetTotalMinutes
+                ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                : 'text-[#B8860B] dark:text-[#F5B700] font-semibold'
+            }
+          >
+            {totalCalculatedMinutes === activeSermon.targetTotalMinutes
+              ? 'Ritmo perfeito'
+              : `Diferença: ${totalCalculatedMinutes - activeSermon.targetTotalMinutes}m`}
+          </span>
+        </div>
+
+        {/* MP3 Audio Track for Final da Palavra / Background Music on Telão */}
+        <div
+          data-testid="sermon-audio-card"
+          className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 p-3.5 space-y-3"
+        >
+          <input
+            ref={audioInputRef}
+            type="file"
+            accept=".mp3,audio/mpeg,audio/mp3"
+            data-testid="sermon-audio-upload-input"
+            className="hidden"
+            onChange={(e) => void handleAudioFileUpload(e.target.files?.[0])}
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#FDF8EC] dark:bg-amber-500/15 text-[#D99B00] shrink-0">
+                <Music className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-xs font-bold text-stone-900 dark:text-white">
+                  Áudio MP3 da Mensagem (Final da Palavra / Plano de Fundo)
+                </h3>
+                <p className="text-[11px] text-stone-500 dark:text-slate-400">
+                  Ao dar play no púlpito, toca só o som MP3 no Telão mantendo o último slide visível.
+                </p>
+              </div>
+            </div>
+
+            {!activeSermon.audioTrack && (
+              <button
+                type="button"
+                data-testid="sermon-audio-attach-btn"
+                disabled={isUploadingAudio}
+                onClick={() => audioInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-3.5 py-2 text-xs font-bold text-stone-950 shadow-2xs disabled:opacity-50 transition-colors shrink-0"
+              >
+                {isUploadingAudio ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FileUp className="w-3.5 h-3.5" />
+                )}
+                <span>{isUploadingAudio ? 'Enviando MP3...' : 'Anexar MP3'}</span>
+              </button>
+            )}
+          </div>
+
+          {audioUploadError && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-2 rounded-lg border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-700 dark:text-rose-200"
+            >
+              <span>{audioUploadError}</span>
+              <button
+                type="button"
+                onClick={() => setAudioUploadError(null)}
+                className="font-semibold underline shrink-0"
+              >
+                Fechar
+              </button>
+            </div>
+          )}
+
+          {activeSermon.audioTrack && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] dark:border-slate-700/80 bg-white dark:bg-[#0D131D] px-3 py-2.5">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  data-testid="editor-audio-preview-toggle"
+                  onClick={handleToggleAudioPreview}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${
+                    isPreviewPlayingAudio
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-[#F5B700] hover:bg-[#E5A900] text-stone-950'
+                  }`}
+                >
+                  {isPreviewPlayingAudio ? (
+                    <Pause className="w-3.5 h-3.5 fill-current" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                  )}
+                  <span>{isPreviewPlayingAudio ? 'Pausar Prévia' : 'Testar MP3'}</span>
+                </button>
+
+                <span
+                  data-testid="editor-audio-filename"
+                  className="text-xs font-semibold text-stone-800 dark:text-slate-100 truncate max-w-[200px]"
+                  title={activeSermon.audioTrack.fileName}
+                >
+                  {activeSermon.audioTrack.fileName}
+                </span>
+
+                <button
+                  type="button"
+                  data-testid="editor-audio-loop-toggle"
+                  onClick={handleToggleAudioTrackLoop}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    activeSermon.audioTrack.loop
+                      ? 'border-amber-500/60 bg-amber-50 dark:bg-amber-500/15 text-[#9C6F00] dark:text-amber-300'
+                      : 'border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 text-stone-600 dark:text-slate-300'
+                  }`}
+                  title="Alternar entre repetir continuamente (plano de fundo) ou tocar 1 vez ao final"
+                >
+                  <Repeat className="w-3 h-3" />
+                  <span>
+                    {activeSermon.audioTrack.loop
+                      ? 'Plano de fundo (loop)'
+                      : 'Tocar 1x no final'}
+                  </span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 px-2 py-1 text-xs">
+                  {activeSermon.audioTrack.defaultVolume <= 0 ? (
+                    <VolumeX className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                  ) : (
+                    <Volume2 className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
+                  )}
+                  <button
+                    type="button"
+                    data-testid="editor-audio-vol-down"
+                    onClick={() =>
+                      handleUpdateAudioVolume(
+                        adjustAudioVolume(activeSermon.audioTrack!.defaultVolume, -0.1)
+                      )
+                    }
+                    className="p-0.5 rounded hover:bg-stone-200 dark:hover:bg-slate-700 text-stone-700 dark:text-slate-200"
+                    aria-label="Diminuir volume padrão"
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    aria-label="Volume do MP3"
+                    value={Math.round(clampAudioVolume(activeSermon.audioTrack.defaultVolume) * 100)}
+                    onChange={(e) =>
+                      handleUpdateAudioVolume(Number(e.target.value) / 100)
+                    }
+                    className="w-20 accent-[#F5B700] cursor-pointer"
+                  />
+                  <button
+                    type="button"
+                    data-testid="editor-audio-vol-up"
+                    onClick={() =>
+                      handleUpdateAudioVolume(
+                        adjustAudioVolume(activeSermon.audioTrack!.defaultVolume, 0.1)
+                      )
+                    }
+                    className="p-0.5 rounded hover:bg-stone-200 dark:hover:bg-slate-700 text-stone-700 dark:text-slate-200"
+                    aria-label="Aumentar volume padrão"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                  <span
+                    data-testid="editor-audio-vol-pct"
+                    className="font-mono text-[11px] font-bold text-[#9C6F00] dark:text-[#F5B700] min-w-[34px] text-right tabular-nums"
+                  >
+                    {formatAudioVolumePercent(activeSermon.audioTrack.defaultVolume)}
+                  </span>
+                </div>
+
+                {activeSermon.audioTrack.driveFileId ? (
+                  <span
+                    data-testid="editor-audio-drive-saved"
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
+                    title="Este MP3 já está salvo na pasta YESHUA do Google Drive"
+                  >
+                    <Cloud className="w-3 h-3" />
+                    <span>No Drive</span>
+                  </span>
+                ) : (
+                  hasDriveToken &&
+                  onRequestUploadAudioToDrive && (
+                    <button
+                      type="button"
+                      data-testid="editor-audio-upload-drive-btn"
+                      onClick={() => onRequestUploadAudioToDrive(activeSermon)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#F5B700]/50 bg-[#FDF8EC] dark:bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-[#9C6F00] dark:text-[#F5B700] hover:bg-[#F5B700]/20 transition-colors"
+                      title="Salvar este MP3 na sua pasta do Google Drive"
+                    >
+                      <Cloud className="w-3 h-3" />
+                      <span>Salvar no Drive</span>
+                    </button>
+                  )
+                )}
+
+                <button
+                  type="button"
+                  disabled={isUploadingAudio}
+                  onClick={() => audioInputRef.current?.click()}
+                  className="rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700]"
+                >
+                  {isUploadingAudio ? 'Enviando...' : 'Trocar'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="editor-audio-remove-btn"
+                  onClick={handleRemoveAudioTrack}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-rose-600 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-500/20"
+                  title="Remover áudio MP3 desta mensagem"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Remover</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {activeSermon.importAudit && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#EFECE4] dark:border-slate-800 pt-3 text-xs text-stone-700 dark:text-slate-300">
+            <span className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300 font-medium">
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+              <span>Importado de {activeSermon.importAudit.fileName}</span>
+            </span>
+            <span className="font-mono text-[#B8860B] dark:text-[#F5B700] tabular-nums">
+              {activeSermon.importAudit.totalBibleVersesPreserved}/
+              {activeSermon.importAudit.totalBibleVersesDetected} versículos bíblicos preservados
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Topics List */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-mono uppercase tracking-wider text-stone-500 dark:text-slate-400">
+            Tópicos da Pregação ({activeSermon.topics.length})
+          </span>
+          <button
+            type="button"
+            onClick={handleAddTopic}
+            className="flex items-center gap-1 text-xs font-bold text-[#B8860B] dark:text-[#F5B700] hover:underline"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Adicionar Tópico</span>
+          </button>
+        </div>
+
+        {activeSermon.topics.map((topic, index) => {
+          const isEditing = editingTopicId === topic.id;
+          const resolvedTopicSlide = resolveTopicSlide(topic, index, slideTheme);
+          const isOriginalPreservedTopic = Boolean(resolvedTopicSlide.preserveOriginalVisual);
+          const nonEmptyNotes = (topic.notes || []).filter((n) => n.trim().length > 0);
+
+          return (
+            <div
+              key={topic.id}
+              className="rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-4 sm:p-5 transition-all shadow-2xs"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3 flex-1 min-w-0">
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#FDF8EC] dark:bg-slate-800 font-mono text-xs font-bold text-[#B8860B] dark:text-[#F5B700] mt-0.5 tabular-nums">
+                    {index + 1}
+                  </div>
+
+                  <div className="flex-1 min-w-0">
+                    {isEditing ? (
+                      <div className="space-y-3">
+                        <input
+                          type="text"
+                          aria-label="Título do tópico"
+                          value={topic.title}
+                          onChange={(e) =>
+                            handleUpdateTopic({ ...topic, title: e.target.value })
+                          }
+                          className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 p-2.5 text-sm font-bold text-stone-900 dark:text-white focus:border-[#F5B700] focus:outline-none"
+                        />
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <div className="sm:col-span-2 flex gap-2">
+                            <input
+                              type="text"
+                              aria-label="Referência Bíblica"
+                              placeholder="Referência Bíblica (ex: João 3:16)"
+                              value={topic.scriptureReference || ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setScriptureLookupError(null);
+                                handleUpdateTopic({
+                                  ...topic,
+                                  scriptureReference: val,
+                                  ...(topic.slide
+                                    ? { slide: { ...topic.slide, scriptureReference: val || undefined } }
+                                    : {}),
+                                });
+                              }}
+                              className="flex-1 min-w-0 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 p-2 text-xs text-stone-900 dark:text-white focus:border-[#F5B700] focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void handleLookupScriptureForTopic(topic, index)}
+                              disabled={resolvingScriptureTopicId === topic.id}
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-[#F5B700]/60 bg-[#FDF8EC] dark:bg-amber-500/10 px-3 py-2 text-xs font-bold text-[#9C6F00] dark:text-[#F5B700] hover:bg-[#F5B700]/20 disabled:opacity-50 whitespace-nowrap shrink-0"
+                            >
+                              {resolvingScriptureTopicId === topic.id ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <BookOpen className="w-3.5 h-3.5" />
+                              )}
+                              <span>Buscar texto</span>
+                            </button>
+                            {topic.scriptureReference && (
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={index === 0}
+                                  onClick={() => handleShiftPrimaryScripture(topic.id, 'prev')}
+                                  className="px-2 py-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[10px] font-semibold text-stone-600 dark:text-slate-300 hover:border-[#F5B700] disabled:opacity-30"
+                                  title="Mover esta passagem bíblica para o slide anterior"
+                                >
+                                  ◀ Slide Ant.
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={index === activeSermon.topics.length - 1}
+                                  onClick={() => handleShiftPrimaryScripture(topic.id, 'next')}
+                                  className="px-2 py-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[10px] font-semibold text-stone-600 dark:text-slate-300 hover:border-[#F5B700] disabled:opacity-30"
+                                  title="Mover esta passagem bíblica para o próximo slide"
+                                >
+                                  Slide Próx. ▶
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                          <input
+                            type="number"
+                            aria-label="Minutos do tópico"
+                            placeholder="Minutos"
+                            value={topic.targetMinutes}
+                            onChange={(e) =>
+                              handleUpdateTopic({
+                                ...topic,
+                                targetMinutes: parseInt(e.target.value, 10) || 5,
+                              })
+                            }
+                            className="rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 p-2 text-xs text-[#9C6F00] dark:text-[#F5B700] font-mono focus:border-[#F5B700] focus:outline-none"
+                          />
+                        </div>
+
+                        {scriptureLookupError && (
+                          <p className="text-[11px] text-rose-600 dark:text-rose-400">
+                            {scriptureLookupError}
+                          </p>
+                        )}
+
+                        <textarea
+                          rows={2}
+                          aria-label="Texto da passagem bíblica"
+                          value={topic.scriptureText || ''}
+                          onChange={(e) => {
+                            const text = e.target.value;
+                            handleUpdateTopic({
+                              ...topic,
+                              scriptureText: text,
+                              ...(topic.slide
+                                ? { slide: { ...topic.slide, scriptureText: text || undefined } }
+                                : {}),
+                            });
+                          }}
+                          placeholder={`Texto bíblico (${bibleVersion}) — clique em "Buscar texto" ou cole o versículo...`}
+                          className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 p-2 text-xs italic text-stone-700 dark:text-slate-200 focus:border-[#F5B700] focus:outline-none"
+                        />
+
+                        {isOriginalPreservedTopic ? (
+                          <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 px-3 py-2 text-[11px] font-medium text-emerald-800 dark:text-emerald-200">
+                            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              Slide PowerPoint original 100% preservado (visual protegido — adicione suas notas e passagens abaixo).
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input
+                              type="text"
+                              placeholder="Título do Slide (PowerPoint)"
+                              value={topic.slide?.headline || topic.slideHeadline || ''}
+                              onChange={(e) => {
+                                const headline = e.target.value;
+                                const resolved = resolveTopicSlide(topic, index, slideTheme);
+                                handleUpdateTopic({
+                                  ...topic,
+                                  slideHeadline: headline,
+                                  slide: { ...resolved, headline },
+                                });
+                              }}
+                              className="rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 p-2 text-xs text-stone-900 dark:text-white focus:border-[#F5B700] focus:outline-none"
+                            />
+                            <select
+                              aria-label="Layout do slide"
+                              value={topic.slide?.layout || topic.slideLayout || 'points'}
+                              onChange={(e) => {
+                                const layout = e.target.value as SlideLayoutType;
+                                const resolved = resolveTopicSlide(topic, index, slideTheme);
+                                handleUpdateTopic({
+                                  ...topic,
+                                  slideLayout: layout,
+                                  slide: { ...resolved, layout },
+                                });
+                              }}
+                              className="rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 p-2 text-xs text-[#9C6F00] dark:text-[#F5B700] focus:border-[#F5B700] focus:outline-none"
+                            >
+                              <option value="hero">Layout: Abertura (Hero)</option>
+                              <option value="points">Layout: Tópicos Visuais</option>
+                              <option value="scripture">Layout: Destaque Bíblico</option>
+                              <option value="appeal">Layout: Aplicação & Apelo</option>
+                            </select>
+                          </div>
+                        )}
+                        <textarea
+                          rows={4}
+                          aria-label="Notas do tópico"
+                          value={(topic.notes || []).join('\n')}
+                          onChange={(e) =>
+                            handleUpdateTopic({
+                              ...topic,
+                              notes: e.target.value.split('\n'),
+                            })
+                          }
+                          placeholder="Escreva suas notas de púlpito (uma linha por ponto)..."
+                          className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 p-2.5 text-xs text-stone-800 dark:text-slate-200 focus:border-[#F5B700] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setScriptureLookupError(null);
+                            setEditingTopicId(null);
+                          }}
+                          className="rounded-xl bg-[#F5B700] px-4 py-1.5 text-xs font-bold text-stone-950"
+                        >
+                          Salvar Alterações
+                        </button>
+                      </div>
+                    ) : (
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h4 className="font-display text-sm font-bold text-stone-900 dark:text-white">
+                            {topic.title}
+                          </h4>
+                          <span className="font-mono text-xs text-stone-500 dark:text-slate-400 shrink-0 tabular-nums">
+                            {topic.targetMinutes} min
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleSlidePreview(topic.id)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 px-2 py-0.5 text-[11px] font-mono font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 transition-colors shrink-0"
+                          >
+                            <Presentation className="w-3 h-3" />
+                            <span>
+                              {expandedSlideTopicIds[topic.id]
+                                ? 'Ocultar Slide'
+                                : isOriginalPreservedTopic
+                                ? 'Slide · Original 100%'
+                                : `Slide · ${getSlideLayoutLabel(resolvedTopicSlide.layout)}`}
+                            </span>
+                          </button>
+
+                          {!isOriginalPreservedTopic && (
+                            <button
+                              type="button"
+                              onClick={() => setStyleModalTopicIndex(index)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800/80 px-2 py-0.5 text-[11px] font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors shrink-0"
+                              title="Trocar fundo deste slide individual ou escolher do banco de fundos"
+                            >
+                              <Palette className="w-3 h-3 text-[#D99B00]" />
+                              <span>Fundo</span>
+                            </button>
+                          )}
+
+                          {(() => {
+                            const resolved = resolvedTopicSlide;
+                            const currentScale = clampSlideFontScale(
+                              topic.fontScale ?? resolved.fontScale ?? 1.0
+                            );
+                            const updateScale = (delta: number) => {
+                              const nextScale = clampSlideFontScale(currentScale + delta);
+                              handleUpdateTopic({
+                                ...topic,
+                                fontScale: nextScale,
+                                slide: { ...resolved, fontScale: nextScale },
+                              });
+                            };
+                            return (
+                              <div
+                                className="inline-flex items-center rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800/80 text-[11px] font-mono font-bold tabular-nums shrink-0"
+                                title="Aumentar ou diminuir o tamanho do texto neste slide"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => updateScale(-0.05)}
+                                  disabled={currentScale <= 0.75}
+                                  className="px-1.5 py-0.5 text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white disabled:opacity-35"
+                                  aria-label={`Diminuir texto do slide ${index + 1}`}
+                                >
+                                  <Minus className="w-3 h-3" />
+                                </button>
+                                <span className="px-1 text-[#9C6F00] dark:text-[#F5B700]">
+                                  {Math.round(currentScale * 100)}%
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => updateScale(0.05)}
+                                  disabled={currentScale >= 1.5}
+                                  className="px-1.5 py-0.5 text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white disabled:opacity-35"
+                                  aria-label={`Aumentar texto do slide ${index + 1}`}
+                                >
+                                  <Plus className="w-3 h-3" />
+                                </button>
+                              </div>
+                            );
+                          })()}
+                        </div>
+
+                        {topic.scriptureReference && (
+                          <div className="mt-1 space-y-1 group/scripture">
+                            <div className="flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => onOpenBibleForTopic(topic)}
+                                className="flex items-center gap-1.5 text-xs text-[#9C6F00] dark:text-[#F5B700] hover:underline cursor-pointer font-semibold"
+                              >
+                                <BookOpen className="w-3.5 h-3.5" />
+                                <span>{topic.scriptureReference}</span>
+                                <span className="text-[10px] text-stone-400 dark:text-slate-500 font-normal">
+                                  (Ver na Bíblia)
+                                </span>
+                              </button>
+                              <div className="flex items-center gap-1 opacity-90 sm:opacity-0 group-hover/scripture:opacity-100 transition-opacity shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={index === 0}
+                                  onClick={() => handleShiftPrimaryScripture(topic.id, 'prev')}
+                                  className="px-1.5 py-0.5 rounded border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[10px] font-semibold text-stone-600 dark:text-slate-300 hover:border-[#F5B700] disabled:opacity-30"
+                                  title="Mover esta passagem bíblica para o slide anterior"
+                                >
+                                  ◀ Slide Ant.
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={index === activeSermon.topics.length - 1}
+                                  onClick={() => handleShiftPrimaryScripture(topic.id, 'next')}
+                                  className="px-1.5 py-0.5 rounded border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[10px] font-semibold text-stone-600 dark:text-slate-300 hover:border-[#F5B700] disabled:opacity-30"
+                                  title="Mover esta passagem bíblica para o próximo slide"
+                                >
+                                  Slide Próx. ▶
+                                </button>
+                              </div>
+                            </div>
+                            {topic.scriptureText && (
+                              <p className="text-xs italic text-stone-600 dark:text-slate-300 border-l-2 border-[#F5B700]/60 pl-2.5 whitespace-pre-line">
+                                “{topic.scriptureText}”
+                              </p>
+                            )}
+                          </div>
+                        )}
+
+                        {topic.supportingScriptures && topic.supportingScriptures.length > 0 && (
+                          <div className="mt-2 space-y-1.5 border-t border-[#EFECE4] dark:border-slate-800/80 pt-2">
+                            <span className="text-[11px] font-mono uppercase tracking-wider text-stone-400 block font-semibold">
+                              Versículos complementares ({topic.supportingScriptures.length}):
+                            </span>
+                            <div className="space-y-1">
+                              {topic.supportingScriptures.map((sup, supIdx) => (
+                                <div
+                                  key={`${sup.reference}-${supIdx}`}
+                                  className="flex items-center justify-between gap-2 group/sup rounded-lg hover:bg-stone-50 dark:hover:bg-slate-900/60 px-2 py-0.5"
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenBibleForTopic({
+                                        ...topic,
+                                        scriptureReference: sup.reference,
+                                        scriptureText: sup.text,
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 text-xs text-[#9C6F00] dark:text-amber-300 hover:underline text-left font-medium"
+                                    title={sup.text}
+                                  >
+                                    <BookOpen className="w-3 h-3 shrink-0" />
+                                    <span>{sup.reference}</span>
+                                  </button>
+                                  <div className="flex items-center gap-1 opacity-90 sm:opacity-0 group-hover/sup:opacity-100 transition-opacity shrink-0">
+                                    <button
+                                      type="button"
+                                      disabled={index === 0}
+                                      onClick={() => handleShiftSupportingScripture(topic.id, supIdx, 'prev')}
+                                      className="px-1.5 py-0.5 rounded border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[10px] font-semibold text-stone-600 dark:text-slate-300 hover:border-[#F5B700] disabled:opacity-30"
+                                      title="Mover este versículo para o slide anterior"
+                                    >
+                                      ◀ Slide Ant.
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={index === activeSermon.topics.length - 1}
+                                      onClick={() => handleShiftSupportingScripture(topic.id, supIdx, 'next')}
+                                      className="px-1.5 py-0.5 rounded border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[10px] font-semibold text-stone-600 dark:text-slate-300 hover:border-[#F5B700] disabled:opacity-30"
+                                      title="Mover este versículo para o próximo slide"
+                                    >
+                                      Slide Próx. ▶
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {nonEmptyNotes.length > 0 ? (
+                          <ul className="mt-2 space-y-1.5 text-xs text-stone-600 dark:text-slate-300">
+                            {nonEmptyNotes.map((n, i) => (
+                              <li
+                                key={i}
+                                className="flex items-center justify-between gap-2 group/note rounded-lg hover:bg-stone-50 dark:hover:bg-slate-900/60 px-2 py-1"
+                              >
+                                <div className="flex items-start gap-2 min-w-0">
+                                  <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-stone-400 dark:bg-slate-500 shrink-0" />
+                                  <span className="break-words">{stripFormattingMarkers(n)}</span>
+                                </div>
+                                <div className="flex items-center gap-1 opacity-90 sm:opacity-0 group-hover/note:opacity-100 transition-opacity shrink-0">
+                                  <button
+                                    type="button"
+                                    disabled={index === 0}
+                                    onClick={() => handleShiftNoteLine(topic.id, i, 'prev')}
+                                    className="px-1.5 py-0.5 rounded border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[10px] font-semibold text-stone-600 dark:text-slate-300 hover:border-[#F5B700] disabled:opacity-30"
+                                    title="Deslocar parágrafo para o slide anterior"
+                                  >
+                                    ◀ Slide Ant.
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={index === activeSermon.topics.length - 1}
+                                    onClick={() => handleShiftNoteLine(topic.id, i, 'next')}
+                                    className="px-1.5 py-0.5 rounded border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-[10px] font-semibold text-stone-600 dark:text-slate-300 hover:border-[#F5B700] disabled:opacity-30"
+                                    title="Deslocar parágrafo para o próximo slide"
+                                  >
+                                    Slide Próx. ▶
+                                  </button>
+                                </div>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <div className="mt-2.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setScriptureLookupError(null);
+                                setEditingTopicId(topic.id);
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-xl border border-dashed border-[#F5B700]/70 bg-[#FDF8EC]/70 dark:bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-[#9C6F00] dark:text-[#F5B700] hover:bg-[#F5B700]/20 transition-colors"
+                            >
+                              <Edit2 className="w-3 h-3" />
+                              <span>Escrever notas / Adicionar passagem</span>
+                            </button>
+                          </div>
+                        )}
+
+                        {expandedSlideTopicIds[topic.id] && (
+                          <div className="mt-3 pt-3 border-t border-[#EFECE4] dark:border-slate-800 grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+                            <div className="md:col-span-6">
+                              <SlideCanvas
+                                compact
+                                respectSlideTheme
+                                aspectRatio={activeSermon.presentationAspect}
+                                sermonTitle={activeSermon.title}
+                                mainPassage={activeSermon.mainPassage}
+                                topics={activeSermon.topics}
+                                currentTopicIndex={index}
+                                isBlackout={false}
+                                slideTheme={slideTheme}
+                              />
+                            </div>
+                            <div className="md:col-span-6 space-y-1.5 text-xs">
+                              {(() => {
+                                const s = resolvedTopicSlide;
+                                return (
+                                  <>
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <span className="font-mono text-[10px] uppercase tracking-wider text-[#B8860B] dark:text-[#F5B700] font-bold">
+                                        {s.preserveOriginalVisual
+                                          ? 'SLIDE ORIGINAL 100% PRESERVADO'
+                                          : `${s.eyebrow} · ${getSlideLayoutLabel(s.layout)}`}
+                                      </span>
+                                      <div className="flex items-center gap-2.5">
+                                        {!s.preserveOriginalVisual && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setStyleModalTopicIndex(index)}
+                                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#9C6F00] dark:text-amber-300 underline"
+                                          >
+                                            <Palette className="w-3 h-3" />
+                                            <span>Trocar Fundo</span>
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={onOpenProjection}
+                                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#9C6F00] dark:text-amber-300 underline"
+                                        >
+                                          <Tv className="w-3 h-3" />
+                                          <span>Telão</span>
+                                        </button>
+                                      </div>
+                                    </div>
+                                    {s.headline ? (
+                                      <p className="font-display font-bold text-stone-900 dark:text-white text-sm leading-snug">
+                                        {s.headline}
+                                      </p>
+                                    ) : s.preserveOriginalVisual ? (
+                                      <p className="text-xs text-stone-500 dark:text-slate-400 leading-snug">
+                                        Imagem original do slide preservada sem alterações. Use “Editar tópico” para escrever suas notas e adicionar passagens bíblicas.
+                                      </p>
+                                    ) : null}
+                                    {s.subtitle && (
+                                      <p className="text-stone-600 dark:text-slate-300 text-xs leading-snug">
+                                        {s.subtitle}
+                                      </p>
+                                    )}
+                                    {s.keyPoints.length > 0 && (
+                                      <ul className="space-y-0.5 text-[11px] text-stone-600 dark:text-slate-300 pt-1">
+                                        {s.keyPoints.map((kp, kpIdx) => (
+                                          <li key={kpIdx} className="flex items-start gap-1.5">
+                                            <span className="font-mono text-[#B8860B] dark:text-[#F5B700] font-bold tabular-nums">
+                                              0{kpIdx + 1}
+                                            </span>
+                                            <span>{kp}</span>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    )}
+                                    {s.footerCallout && (
+                                      <p className="text-[11px] italic text-[#9C6F00] dark:text-amber-300 pt-1">
+                                        “{s.footerCallout}”
+                                      </p>
+                                    )}
+                                  </>
+                                );
+                              })()}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Actions */}
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => moveTopic(index, 'up')}
+                    disabled={index === 0}
+                    className="p-1 text-stone-400 hover:text-stone-900 dark:hover:text-white disabled:opacity-30"
+                    title="Subir"
+                  >
+                    <ChevronUp className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => moveTopic(index, 'down')}
+                    disabled={index === activeSermon.topics.length - 1}
+                    className="p-1 text-stone-400 hover:text-stone-900 dark:hover:text-white disabled:opacity-30"
+                    title="Descer"
+                  >
+                    <ChevronDown className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingTopicId(isEditing ? null : topic.id)}
+                    className="p-1 text-stone-400 hover:text-[#D99B00]"
+                    title="Editar tópico"
+                  >
+                    <Edit2 className="w-3.5 h-3.5" />
+                  </button>
+                  {activeSermon.topics.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteTopic(topic.id)}
+                      className="p-1 text-stone-400 hover:text-rose-500"
+                      title="Excluir tópico"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <SlideStyleModal
+        isOpen={styleModalTopicIndex !== null}
+        onClose={() => setStyleModalTopicIndex(null)}
+        sermon={activeSermon}
+        initialTopicIndex={styleModalTopicIndex ?? 0}
+        slideTheme={slideTheme}
+        onUpdateSermon={onUpdateSermon}
+        backgroundAssets={backgroundAssets}
+        onAddBackgroundAssets={onAddBackgroundAssets || (() => {})}
+        onRenameBackgroundAsset={onRenameBackgroundAsset || (() => {})}
+        onDeleteBackgroundAsset={onDeleteBackgroundAsset || (() => {})}
+      />
+    </div>
+  );
+};

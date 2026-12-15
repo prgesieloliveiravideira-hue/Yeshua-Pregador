@@ -1,0 +1,652 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildSermonBackupBundle,
+  estimateUtf8Bytes,
+  extractMutableBackgroundUpdateFields,
+  extractMutableEventUpdateFields,
+  extractMutablePreferenceUpdateFields,
+  extractMutableSermonUpdateFields,
+  firestoreDocToSermon,
+  fitSermonPayloadToFirestoreLimit,
+  isLegacyOrInvalidFirestoreEventDoc,
+  isLegacyOrInvalidFirestorePrefDoc,
+  isLegacyOrInvalidFirestoreSermonDoc,
+  isLegacyOrInvalidPrivateProfileDoc,
+  isLegacyOrInvalidUserRootDoc,
+  mergeCloudAndLocalSermons,
+  parseSermonBackupBundle,
+  parseStoredSermons,
+  sanitizeId,
+  sanitizePreferencesForFirestore,
+  sanitizeScheduleEventForFirestore,
+  sanitizeSermonForFirestore,
+  selectLocalSermonsToMigrate,
+  selectUnsyncedLocalSermons,
+  shouldMigrateLocalSermonsForAccount,
+} from './sermonSync.ts';
+import { DEFAULT_SERMONS } from '../data/defaultSermons.ts';
+import { Sermon, SermonSlide } from '../types/index.ts';
+
+describe('sermonSync payload sanitization and multi-device merge', () => {
+  const ts = { createdAt: 'SERVER_TS', updatedAt: 'SERVER_TS' };
+
+  it('sanitizes Sermon fields to blueprint limits and strips undefined keys', () => {
+    const dirtySermon: Sermon = {
+      id: 'sermon / custom #1',
+      title: 'A'.repeat(250),
+      theme: 'Tema '.repeat(120),
+      mainPassage: 'Romanos 8:28',
+      folder: 'Pregação',
+      subFolder: 'Oferta',
+      presentationAspect: '4:3',
+      presentationBackgroundMode: 'per-topic',
+      presentationVisualStyle: 'airy',
+      targetTotalMinutes: 999,
+      createdAt: '2026-11-30',
+      updatedAt: '2026-11-30',
+      speakerNotes: undefined,
+      tags: Array.from({ length: 20 }, (_, i) => `Tag${i}`),
+      topics: [
+        {
+          id: 'top-1',
+          order: 1,
+          title: 'Tópico 1',
+          targetMinutes: 10,
+          notes: ['Nota 1'],
+          scriptureReference: undefined,
+          slide: {
+            topicId: 'top-1',
+            layout: 'hero',
+            theme: 'noir',
+            visualStyle: 'airy',
+            backgroundPreset: 'airy',
+            headline: 'H'.repeat(250),
+            keyPoints: Array.from({ length: 14 }, (_, i) => `Ponto ${i}`),
+            subtitle: undefined,
+          },
+        },
+      ],
+    };
+
+    const payload = sanitizeSermonForFirestore(dirtySermon, 'user_123', ts);
+    assert.match(payload.id as string, /^[a-zA-Z0-9_\-]+$/);
+    assert.equal((payload.title as string).length, 200);
+    assert.equal((payload.theme as string).length, 400);
+    assert.equal(payload.subFolder, 'Oferta');
+    assert.equal(payload.presentationAspect, '4:3');
+    assert.equal(payload.presentationBackgroundMode, 'per-topic');
+    assert.equal(payload.presentationVisualStyle, 'airy');
+    assert.equal(payload.targetTotalMinutes, 600);
+    assert.equal('speakerNotes' in payload, false);
+    assert.equal((payload.tags as string[]).length, 15);
+    const firstTopic = (payload.topics as Record<string, unknown>[])[0];
+    assert.equal('scriptureReference' in firstTopic, false);
+    const slide = firstTopic.slide as Record<string, unknown>;
+    assert.equal((slide.headline as string).length, 200);
+    assert.equal((slide.keyPoints as string[]).length, 10);
+    assert.equal(slide.visualStyle, 'airy');
+    assert.equal(slide.backgroundPreset, 'airy');
+    assert.equal('subtitle' in slide, false);
+
+    const restored = firestoreDocToSermon(payload);
+    assert.ok(restored);
+    assert.equal(restored.title.length, 200);
+    assert.equal(restored.subFolder, 'Oferta');
+    assert.equal(restored.presentationAspect, '4:3');
+    assert.equal(restored.presentationBackgroundMode, 'per-topic');
+    assert.equal(restored.presentationVisualStyle, 'airy');
+    assert.equal(restored.topics[0].slide?.visualStyle, 'airy');
+    assert.equal(restored.topics[0].slide?.backgroundPreset, 'airy');
+    assert.equal(restored.topics.length, 1);
+  });
+
+  it('migrates defaults only on empty cloud account and preserves custom local drafts on second device', () => {
+    const defaultIds = new Set(DEFAULT_SERMONS.map((s) => s.id));
+    const customLocal: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-1760000001',
+      title: 'Mensagem criada offline no celular',
+    };
+
+    // First ever login (cloud is empty): migrate everything local
+    const firstLogin = selectLocalSermonsToMigrate([], [...DEFAULT_SERMONS, customLocal], defaultIds);
+    assert.equal(firstLogin.length, DEFAULT_SERMONS.length + 1);
+
+    // Second device login (cloud already has sermon-1): ignore untouched default sermon-2, migrate customLocal
+    const secondDevice = selectLocalSermonsToMigrate(
+      [DEFAULT_SERMONS[0]],
+      [...DEFAULT_SERMONS, customLocal],
+      defaultIds
+    );
+    assert.deepEqual(
+      secondDevice.map((s) => s.id),
+      ['sermon-1760000001']
+    );
+  });
+
+  it('sanitizes preferences, schedule events, and IDs safely', () => {
+    assert.equal(sanitizeId('../../bad/id!'), 'bad-id');
+    const prefs = sanitizePreferencesForFirestore(
+      {
+        bibleVersion: 'NVT',
+        slideTheme: 'gold',
+        activeSermonId: 'sermon-1',
+        savedHighlights: [],
+        preachingThemes: ['Oferta', 'Culto', 'Encontro', 'Imersão', 'Jovens'],
+      },
+      'uid-1',
+      ts
+    );
+    assert.equal(prefs.bibleVersion, 'NVT');
+    assert.equal(prefs.slideTheme, 'gold');
+    assert.deepEqual(prefs.preachingThemes, ['Oferta', 'Culto', 'Encontro', 'Imersão', 'Jovens']);
+
+    const ev = sanitizeScheduleEventForFirestore(
+      {
+        id: 'ev-1',
+        title: 'Culto de Domingo',
+        churchOrLocation: 'Igreja Central',
+        date: '2026-12-06',
+        time: '19:00',
+        durationMinutes: 40,
+        status: 'scheduled',
+      },
+      'uid-1',
+      ts
+    );
+    assert.equal(ev.status, 'scheduled');
+    assert.equal('notes' in ev, false);
+  });
+
+  it('recovers safely when localStorage sermons are empty, corrupted, or missing topics', () => {
+    assert.deepEqual(parseStoredSermons(null, DEFAULT_SERMONS), DEFAULT_SERMONS);
+    assert.deepEqual(parseStoredSermons('[]', DEFAULT_SERMONS), DEFAULT_SERMONS);
+    assert.deepEqual(parseStoredSermons('{bad-json', DEFAULT_SERMONS), DEFAULT_SERMONS);
+
+    const parsed = parseStoredSermons(
+      JSON.stringify([{ id: 's-empty', title: 'Sem tópicos', topics: [] }]),
+      DEFAULT_SERMONS
+    );
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].topics.length, 1);
+    assert.equal(parsed[0].topics[0].title, '1. INTRODUÇÃO');
+  });
+
+  it('prevents cross-account sermon leaks while allowing anonymous-to-cloud and same-account migration', () => {
+    assert.equal(shouldMigrateLocalSermonsForAccount(null, 'uid-a'), true);
+    assert.equal(shouldMigrateLocalSermonsForAccount('uid-a', 'uid-a'), true);
+    assert.equal(shouldMigrateLocalSermonsForAccount('uid-a', 'uid-b'), false);
+    assert.equal(shouldMigrateLocalSermonsForAccount('uid-a', ''), false);
+
+    const payload = sanitizeSermonForFirestore(
+      { ...DEFAULT_SERMONS[0], id: '' },
+      'uid-a',
+      ts,
+      'forced-id-123'
+    );
+    assert.equal(payload.id, 'forced-id-123');
+  });
+
+  it('normalizes legacy ai-8k background mode to per-topic and strips customImageUrl', () => {
+    const legacySermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-legacy-8k',
+      presentationBackgroundMode: 'ai-8k' as unknown as Sermon['presentationBackgroundMode'],
+      topics: [
+        {
+          ...DEFAULT_SERMONS[0].topics[0],
+          slide: {
+            topicId: DEFAULT_SERMONS[0].topics[0].id,
+            layout: 'hero',
+            theme: 'noir',
+            headline: 'Esperança Viva',
+            keyPoints: ['Firmeza em Cristo'],
+            customImageUrl: '/api/slides/images/slide-8k-1234.png',
+          } as SermonSlide & { customImageUrl?: string },
+        },
+      ],
+    } as Sermon;
+
+    const payload = sanitizeSermonForFirestore(legacySermon, 'uid-a', ts);
+    assert.equal(payload.presentationBackgroundMode, 'per-topic');
+    const topics = payload.topics as Array<Record<string, unknown>>;
+    const sanitizedSlide = topics[0].slide as Record<string, unknown>;
+    assert.equal('customImageUrl' in sanitizedSlide, false);
+
+    const restored = firestoreDocToSermon(payload);
+    assert.equal(restored?.presentationBackgroundMode, 'per-topic');
+    assert.equal(
+      'customImageUrl' in ((restored?.topics[0].slide as unknown as Record<string, unknown>) || {}),
+      false
+    );
+  });
+
+
+  it('compacts oversized Word/PDF sermon payloads safely below Firestore 850 KB threshold', () => {
+    const hugeNote = 'Palavra detalhada '.repeat(180); // ~3,200 chars
+    const hugeSermon: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-huge-import',
+      speakerNotes: 'Anotação extensa '.repeat(500),
+      importAudit: {
+        fileName: 'esboco-gigante.pdf',
+        fileFormat: 'pdf',
+        extractedCharacters: 400000,
+        totalBibleVersesDetected: 100,
+        totalBibleVersesPreserved: 100,
+        reconciledCount: 0,
+        verses: Array.from({ length: 100 }, (_, i) => ({
+          reference: `Salmos ${i + 1}:1`,
+          text: 'Texto bíblico completo '.repeat(40),
+        })),
+      },
+      topics: Array.from({ length: 40 }, (_, i) => ({
+        id: `top-${i + 1}`,
+        order: i + 1,
+        title: `Tópico ${i + 1}`,
+        targetMinutes: 5,
+        notes: Array.from({ length: 10 }, () => hugeNote),
+      })),
+    };
+
+    const sentinelCreated = { _sentinel: 'createdAt' };
+    const sentinelUpdated = { _sentinel: 'updatedAt' };
+    const raw = sanitizeSermonForFirestore(hugeSermon, 'uid-1', {
+      createdAt: sentinelCreated,
+      updatedAt: sentinelUpdated,
+    });
+    assert.ok(estimateUtf8Bytes(raw) > 850_000, 'Expected raw sermon fixture to exceed 850KB');
+    const compacted = fitSermonPayloadToFirestoreLimit(raw, 850_000);
+    assert.ok(estimateUtf8Bytes(compacted) <= 850_000, 'Compacted payload must stay <= 850KB');
+    assert.ok(Array.isArray(compacted.topics) && (compacted.topics as unknown[]).length === 40);
+    assert.equal(compacted.createdAt, sentinelCreated);
+    assert.equal(compacted.updatedAt, sentinelUpdated);
+  });
+
+  it('reconciles 19 local sermons against partial 8-sermon cloud state without resurrecting deletions', () => {
+    const defaultIds = new Set(DEFAULT_SERMONS.map((s) => s.id));
+    const local19: Sermon[] = Array.from({ length: 19 }, (_, idx) => ({
+      ...DEFAULT_SERMONS[0],
+      id: `sermon-msg-${idx + 1}`,
+      title: `Mensagem ${idx + 1}`,
+      updatedAt: '2026-12-10',
+    }));
+
+    // Cloud only has first 8 sermons; sermons 9..18 never uploaded; sermon-msg-19 was previously synced then deleted on tablet
+    const cloud8 = local19.slice(0, 8).map((s) =>
+      s.id === 'sermon-msg-3' ? { ...s, updatedAt: '2026-12-09' } : s
+    );
+    const previouslySyncedIds = new Set([...cloud8.map((s) => s.id), 'sermon-msg-19']);
+
+    const toUpload = selectUnsyncedLocalSermons({
+      cloudSermons: cloud8,
+      localSermons: local19,
+      defaultSermons: DEFAULT_SERMONS,
+      defaultSermonIds: defaultIds,
+      previouslySyncedIds,
+      canMigrateLocalDrafts: true,
+    });
+
+    const uploadIds = toUpload.map((s) => s.id);
+    // Should upload sermon-msg-3 (newer locally) + sermon-msg-9..18, and NOT resurrect sermon-msg-19
+    assert.equal(uploadIds.includes('sermon-msg-3'), true);
+    assert.equal(uploadIds.includes('sermon-msg-9'), true);
+    assert.equal(uploadIds.includes('sermon-msg-18'), true);
+    assert.equal(uploadIds.includes('sermon-msg-19'), false);
+    assert.equal(uploadIds.length, 11);
+
+    // Merging incoming server snapshot keeps unsynced 9..18 while removing deleted 19
+    const merged = mergeCloudAndLocalSermons({
+      cloudSermons: cloud8,
+      localSermons: local19,
+      previouslySyncedIds,
+      defaultSermonIds: defaultIds,
+      fromCache: false,
+      allowKeepUnsyncedLocal: true,
+    });
+    assert.equal(merged.length, 18);
+    assert.equal(merged.some((s) => s.id === 'sermon-msg-19'), false);
+    assert.equal(merged.some((s) => s.id === 'sermon-msg-18'), true);
+  });
+
+  it('builds and parses portable YESHUA .json backup bundles accurately', () => {
+    const bundle = buildSermonBackupBundle({
+      sermons: DEFAULT_SERMONS,
+      folders: ['Pregação', 'Jovens'],
+      preachingThemes: ['Oferta', 'Culto'],
+      quickNotes: [{ id: 'n-1', title: 'Ideia', content: 'Texto', updatedAt: '2026-12-10' }],
+      events: [
+        {
+          id: 'ev-99',
+          title: 'Culto de Domingo',
+          churchOrLocation: 'Sede',
+          date: '2026-12-20',
+          time: '19:30',
+          durationMinutes: 40,
+          status: 'scheduled',
+        },
+      ],
+      backgroundAssets: [
+        {
+          id: 'bg-99',
+          name: 'Céu Dourado',
+          dataUrl: 'https://example.com/bg.jpg',
+          mimeType: 'text/uri-list',
+          createdAt: '2026-12-10T00:00:00.000Z',
+          updatedAt: '2026-12-10T00:00:00.000Z',
+        },
+      ],
+      savedHighlights: [
+        {
+          key: 'Salmos_23_1',
+          book: 'Salmos',
+          chapter: 23,
+          verse: 1,
+          text: 'O Senhor é o meu pastor.',
+          version: 'NVI',
+        },
+      ],
+      preacherName: 'Pastor Gesiel',
+    });
+
+    const parsed = parseSermonBackupBundle(JSON.stringify(bundle));
+    assert.ok(parsed);
+    assert.equal(parsed.sermons.length, DEFAULT_SERMONS.length);
+    assert.deepEqual(parsed.folders, ['Pregação', 'Jovens']);
+    assert.deepEqual(parsed.preachingThemes, ['Oferta', 'Culto']);
+    assert.equal(parsed.quickNotes.length, 1);
+    assert.equal(parsed.events.length, 1);
+    assert.equal(parsed.backgroundAssets.length, 1);
+    assert.equal(parsed.savedHighlights.length, 1);
+    assert.equal(parsed.preacherName, 'Pastor Gesiel');
+    assert.equal(parseSermonBackupBundle('{invalid'), null);
+  });
+
+  it('detects legacy or malformed user, private profile, sermon, preference, and event docs for safe self-healing', () => {
+    const validTs = { toMillis: () => 1700000000000 };
+    const uid = 'oyyIGhRVgDOwIwgnbcRPWRp0km22';
+
+    assert.equal(
+      isLegacyOrInvalidUserRootDoc({ ownerId: uid, displayName: 'Gesiel', createdAt: validTs, updatedAt: validTs }, uid),
+      false
+    );
+    assert.equal(isLegacyOrInvalidUserRootDoc({ displayName: 'Gesiel', createdAt: validTs }, uid), true);
+    assert.equal(
+      isLegacyOrInvalidUserRootDoc({ ownerId: uid, displayName: 'Gesiel', createdAt: '2026-12-10' }, uid),
+      true
+    );
+    assert.equal(
+      isLegacyOrInvalidUserRootDoc({ ownerId: uid, displayName: 'Gesiel', createdAt: validTs, email: 'leak@x.com' }, uid),
+      true
+    );
+
+    assert.equal(
+      isLegacyOrInvalidPrivateProfileDoc(
+        { ownerId: uid, email: 'p@x.com', displayName: 'Gesiel', createdAt: validTs, updatedAt: validTs },
+        uid
+      ),
+      false
+    );
+    assert.equal(isLegacyOrInvalidPrivateProfileDoc({ ownerId: uid, email: 'p@x.com', displayName: 'Gesiel' }, uid), true);
+
+    assert.equal(
+      isLegacyOrInvalidFirestoreSermonDoc(
+        { id: 'sermon-doc-1796932299478', ownerId: uid, dateCreated: '2026-12-10', createdAt: validTs },
+        uid,
+        'sermon-doc-1796932299478'
+      ),
+      false
+    );
+    assert.equal(
+      isLegacyOrInvalidFirestoreSermonDoc(
+        {
+          id: 'sermon-doc-1796932299478',
+          ownerId: uid,
+          dateCreated: '2026-12-10',
+          createdAt: validTs,
+          customImageUrl: 'legacy-top-level-field',
+        },
+        uid,
+        'sermon-doc-1796932299478'
+      ),
+      true
+    );
+
+    assert.equal(
+      isLegacyOrInvalidFirestorePrefDoc({ ownerId: uid, createdAt: validTs, bibleVersion: 'NVI' }, uid),
+      false
+    );
+    assert.equal(isLegacyOrInvalidFirestorePrefDoc({ ownerId: uid, legacyKey: 1, createdAt: validTs }, uid), true);
+
+    assert.equal(
+      isLegacyOrInvalidFirestoreEventDoc({ id: 'ev-1', ownerId: uid, createdAt: validTs }, uid, 'ev-1'),
+      false
+    );
+    assert.equal(isLegacyOrInvalidFirestoreEventDoc({ id: 'ev-1', ownerId: uid }, uid, 'ev-1'), true);
+  });
+
+  it('sanitizes imported Word/PDF sermon-doc payloads cleanly without disallowed keys', () => {
+    const uid = 'oyyIGhRVgDOwIwgnbcRPWRp0km22';
+    const importedDocSermon: Sermon = {
+      id: 'sermon-doc-1796932299478',
+      title: 'A Fé que Vence o Mundo',
+      theme: 'Importado de sermao.docx (NVI)',
+      mainPassage: '1 João 5:4',
+      targetTotalMinutes: 35,
+      createdAt: '2026-12-10',
+      updatedAt: '2026-12-10',
+      folder: 'Pregação',
+      subFolder: 'Culto',
+      presentationAspect: '16:9',
+      presentationBackgroundMode: 'per-topic',
+      presentationVisualStyle: 'cinematic',
+      importAudit: {
+        fileName: 'sermao.docx',
+        fileFormat: 'docx',
+        extractedCharacters: 4200,
+        totalBibleVersesDetected: 3,
+        totalBibleVersesPreserved: 3,
+        reconciledCount: 3,
+        verses: [{ reference: '1 João 5:4', text: 'Todo o que é nascido de Deus vence o mundo.' }],
+      },
+      topics: [
+        {
+          id: 'top-man-1796932299478-1',
+          order: 1,
+          title: '1. O Novo Nascimento',
+          scriptureReference: '1 João 5:4',
+          scriptureText: 'Todo o que é nascido de Deus vence o mundo.',
+          supportingScriptures: [{ reference: 'Romanos 8:37', text: 'Mais que vencedores.' }],
+          targetMinutes: 12,
+          notes: ['Introdução do esboço importado.'],
+          slide: {
+            topicId: 'top-man-1796932299478-1',
+            layout: 'hero',
+            theme: 'noir',
+            eyebrow: 'ABERTURA',
+            headline: 'O Novo Nascimento',
+            keyPoints: ['Nascidos de Deus', 'Vitória pela fé'],
+            scriptureReference: '1 João 5:4',
+            scriptureText: 'Todo o que é nascido de Deus vence o mundo.',
+            visualStyle: 'cinematic',
+            backgroundPreset: 'horizon',
+          },
+          slideHeadline: 'O Novo Nascimento',
+          slideKeyPoints: ['Nascidos de Deus', 'Vitória pela fé'],
+          slideVerse: '',
+          slideLayout: 'hero',
+          slideTheme: 'noir',
+          completed: false,
+        },
+      ],
+    };
+
+    const payload = sanitizeSermonForFirestore(importedDocSermon, uid, ts);
+    assert.equal(payload.id, 'sermon-doc-1796932299478');
+    assert.equal(payload.ownerId, uid);
+    assert.equal(payload.subFolder, 'Culto');
+    assert.equal(payload.presentationAspect, '16:9');
+    const firstTopic = (payload.topics as Array<Record<string, unknown>>)[0];
+    assert.equal('slideVerse' in firstTopic, false);
+    assert.equal((firstTopic.slide as Record<string, unknown>).backgroundPreset, 'horizon');
+  });
+
+  it('sanitizes and restores sermon audioTrack while stripping invalid/blob URLs', () => {
+    const withAudio: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-mp3-1',
+      audioTrack: {
+        url: '/api/audio/aud-12345.mp3',
+        fileName: 'fundo-oracao.mp3',
+        defaultVolume: 0.55,
+        loop: true,
+      },
+    };
+    const payload = sanitizeSermonForFirestore(withAudio, 'uid-1', ts);
+    assert.deepEqual(payload.audioTrack, {
+      url: '/api/audio/aud-12345.mp3',
+      fileName: 'fundo-oracao.mp3',
+      defaultVolume: 0.55,
+      loop: true,
+    });
+    const restored = firestoreDocToSermon(payload);
+    assert.deepEqual(restored?.audioTrack, payload.audioTrack);
+
+    const blobPayload = sanitizeSermonForFirestore(
+      {
+        ...DEFAULT_SERMONS[0],
+        id: 'sermon-mp3-2',
+        audioTrack: {
+          url: 'blob:http://localhost:3000/bad',
+          fileName: 'bad.mp3',
+          defaultVolume: 0.7,
+          loop: false,
+        },
+      },
+      'uid-1',
+      ts
+    );
+    assert.equal('audioTrack' in blobPayload, false);
+  });
+
+  it('omits oversized customBackgroundUrl cleanly instead of truncating data URIs and preserves local slide visuals on cloud merge', () => {
+    const oversizedDataUrl = `data:image/jpeg;base64,${'A'.repeat(220_000)}`;
+    const validLocalDataUrl = 'data:image/jpeg;base64,VALID_SLIDE_IMAGE';
+    const sermonWithOversizedBg: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-bg-check',
+      updatedAt: '2026-12-15',
+      audioTrack: {
+        url: 'data:audio/mp3;base64,LOCALAUDIO',
+        fileName: 'fundo.mp3',
+        defaultVolume: 0.6,
+        loop: true,
+      },
+      topics: [
+        {
+          ...DEFAULT_SERMONS[0].topics[0],
+          id: 'top-bg-1',
+          customBackgroundUrl: oversizedDataUrl,
+          slide: {
+            topicId: 'top-bg-1',
+            layout: 'hero',
+            theme: 'noir',
+            headline: 'Slide Visual',
+            keyPoints: ['Ponto 1'],
+            customBackgroundUrl: oversizedDataUrl,
+          },
+        },
+      ],
+    };
+
+    const payload = sanitizeSermonForFirestore(sermonWithOversizedBg, 'uid-1', ts);
+    const sanitizedTopic = (payload.topics as Array<Record<string, unknown>>)[0];
+    const sanitizedSlide = sanitizedTopic.slide as Record<string, unknown>;
+    assert.equal('customBackgroundUrl' in sanitizedTopic, false);
+    assert.equal('customBackgroundUrl' in sanitizedSlide, false);
+
+    // Simulate cloud copy stripped of inline data: media merging back on reload with same updatedAt
+    const cloudStripped: Sermon = {
+      ...sermonWithOversizedBg,
+      audioTrack: undefined,
+      topics: [
+        {
+          ...sermonWithOversizedBg.topics[0],
+          customBackgroundUrl: undefined,
+          slide: {
+            ...sermonWithOversizedBg.topics[0].slide!,
+            customBackgroundUrl: undefined,
+          },
+        },
+      ],
+    };
+    const localWithCompactSlide: Sermon = {
+      ...sermonWithOversizedBg,
+      topics: [
+        {
+          ...sermonWithOversizedBg.topics[0],
+          customBackgroundUrl: validLocalDataUrl,
+          slide: {
+            ...sermonWithOversizedBg.topics[0].slide!,
+            customBackgroundUrl: validLocalDataUrl,
+          },
+        },
+      ],
+    };
+
+    const merged = mergeCloudAndLocalSermons({
+      cloudSermons: [cloudStripped],
+      localSermons: [localWithCompactSlide],
+      fromCache: false,
+      allowKeepUnsyncedLocal: true,
+    });
+
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].topics[0].customBackgroundUrl, validLocalDataUrl);
+    assert.equal(merged[0].topics[0].slide?.customBackgroundUrl, validLocalDataUrl);
+    assert.equal(merged[0].audioTrack?.fileName, 'fundo.mp3');
+  });
+
+  it('extractMutable* helpers strip immutable keys while preserving updatable fields', () => {
+    const sermonUpdate = extractMutableSermonUpdateFields({
+      id: 's1',
+      ownerId: 'uid-1',
+      dateCreated: '2026-12-01',
+      createdAt: 'CREATED',
+      updatedAt: 'UPDATED',
+      title: 'Nova Mensagem',
+    });
+    assert.deepEqual(sermonUpdate, { updatedAt: 'UPDATED', title: 'Nova Mensagem' });
+
+    const prefUpdate = extractMutablePreferenceUpdateFields({
+      ownerId: 'uid-1',
+      createdAt: 'CREATED',
+      updatedAt: 'UPDATED',
+      bibleVersion: 'ARA',
+    });
+    assert.deepEqual(prefUpdate, { updatedAt: 'UPDATED', bibleVersion: 'ARA' });
+
+    const eventUpdate = extractMutableEventUpdateFields({
+      id: 'ev-1',
+      ownerId: 'uid-1',
+      createdAt: 'CREATED',
+      updatedAt: 'UPDATED',
+      title: 'Culto',
+    });
+    assert.deepEqual(eventUpdate, { updatedAt: 'UPDATED', title: 'Culto' });
+
+    const bgUpdate = extractMutableBackgroundUpdateFields({
+      id: 'bg-1',
+      ownerId: 'uid-1',
+      createdAt: 'CREATED',
+      updatedAt: 'UPDATED',
+      name: 'Fundo Ouro',
+    });
+    assert.deepEqual(bgUpdate, { updatedAt: 'UPDATED', name: 'Fundo Ouro' });
+  });
+});
+
+
+
+

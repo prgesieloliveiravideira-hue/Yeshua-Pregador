@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#221F1A" />
+      <stop offset="100%" stop-color="#12100D" />
+    </linearGradient>
+    <linearGradient id="goldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFD147" />
+      <stop offset="55%" stop-color="#F5B700" />
+      <stop offset="100%" stop-color="#D49500" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bgGrad)" />
+  <rect x="24" y="24" width="464" height="464" rx="92" fill="none" stroke="url(#goldGrad)" stroke-opacity="0.28" stroke-width="6" />
+  <!-- Geometric YESHUA "Y" Monogram + Open Pulpit Book Accent -->
+  <path
+    d="M150 132 L222 132 L256 206 L290 132 L362 132 L288 274 L288 354 L224 354 L224 274 Z"
+    fill="url(#goldGrad)"
+  />
+  <path
+    d="M168 386 Q256 362 344 386"
+    fill="none"
+    stroke="url(#goldGrad)"
+    stroke-width="16"
+    stroke-linecap="round"
+    stroke-opacity="0.88"
+  />
+</svg>
