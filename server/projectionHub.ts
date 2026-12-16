@@ -8,6 +8,7 @@ import type {
 } from '../src/types';
 import { normalizeSlideAspectRatio } from '../src/utils/slideUtils';
 import { sanitizeProjectionAudioState } from '../src/utils/audioSync';
+import { computeProjectedTopicsSignature } from '../src/utils/projectionDelta';
 
 export interface ProjectionSocketLike {
   readyState: number;
@@ -16,6 +17,11 @@ export interface ProjectionSocketLike {
 
 export type ClientRole = 'controller' | 'display';
 
+interface SocketCapability {
+  supportsDelta: boolean;
+  lastSentTopicsSig: string;
+}
+
 interface RoomEntry {
   snapshot: ProjectionRoomSnapshot;
   controllers: Set<ProjectionSocketLike>;
@@ -23,6 +29,8 @@ interface RoomEntry {
   lastHttpHostAt?: number;
   httpDisplays: Map<string, number>;
   fixedAliasCode?: string;
+  topicsSignature: string;
+  syncSeq: number;
 }
 
 export interface HostPayload {
@@ -38,6 +46,9 @@ export interface HostPayload {
   presentationAspect?: SlideAspectRatio;
   customVerseSlide?: CustomVerseSlide | null;
   audioState?: ProjectionAudioState | null;
+  supportsDelta?: boolean;
+  syncSeq?: number;
+  topicsSignature?: string;
 }
 
 const VALID_THEMES = new Set<SlideTheme>(['noir', 'gold', 'minimal', 'warm']);
@@ -87,6 +98,7 @@ function clampTopicIndex(index: number, topics: SermonTopic[]): number {
 export class ProjectionHub {
   private rooms = new Map<string, RoomEntry>();
   private socketMembership = new Map<ProjectionSocketLike, { code: string; role: ClientRole }>();
+  private socketCapabilities = new WeakMap<ProjectionSocketLike, SocketCapability>();
 
   public pruneExpiredRooms(now = Date.now()): void {
     for (const [code, room] of this.rooms.entries()) {
@@ -109,8 +121,8 @@ export class ProjectionHub {
 
   public getRoomSnapshot(
     rawCode: string,
-    options?: { displayClientId?: string }
-  ): ProjectionRoomSnapshot | null {
+    options?: { displayClientId?: string; knownSig?: string }
+  ): (ProjectionRoomSnapshot & { topicsOmitted?: boolean }) | null {
     this.pruneExpiredRooms();
     const code = normalizePairingCode(rawCode);
     if (!isValidPairingCode(code)) return null;
@@ -134,11 +146,15 @@ export class ProjectionHub {
           connectedDisplays: 0,
           controllerOnline: false,
           updatedAt: now,
+          syncSeq: 0,
+          topicsSignature: '',
         },
         controllers: new Set(),
         displays: new Set(),
         httpDisplays: new Map(),
         fixedAliasCode: code,
+        topicsSignature: '',
+        syncSeq: 0,
       };
       this.rooms.set(code, room);
     }
@@ -152,7 +168,20 @@ export class ProjectionHub {
       }
     }
 
-    return this.buildPublicSnapshot(room);
+    const publicSnapshot = this.buildPublicSnapshot(room);
+    if (
+      options?.knownSig &&
+      room.topicsSignature &&
+      options.knownSig === room.topicsSignature
+    ) {
+      return {
+        ...publicSnapshot,
+        topics: [],
+        topicsOmitted: true,
+      };
+    }
+
+    return publicSnapshot;
   }
 
   private countActiveHttpDisplays(room: RoomEntry, now = Date.now()): number {
@@ -190,6 +219,8 @@ export class ProjectionHub {
       connectedDisplays: totalDisplays,
       controllerOnline:
         room.controllers.size > 0 || hasHttpController || room.snapshot.controllerOnline,
+      syncSeq: room.syncSeq,
+      topicsSignature: room.topicsSignature,
     };
   }
 
@@ -202,30 +233,79 @@ export class ProjectionHub {
     }
   }
 
+  private sendToSocketSet(
+    sockets: Set<ProjectionSocketLike>,
+    room: RoomEntry,
+    snapshot: ProjectionRoomSnapshot,
+    getFullMessage: () => string,
+    getDeltaMessage: () => string
+  ): void {
+    for (const sock of sockets) {
+      if (sock.readyState !== 1) continue;
+      try {
+        const caps = this.socketCapabilities.get(sock);
+        if (
+          caps?.supportsDelta &&
+          room.topicsSignature &&
+          caps.lastSentTopicsSig === room.topicsSignature
+        ) {
+          sock.send(getDeltaMessage());
+        } else {
+          sock.send(getFullMessage());
+          if (caps) {
+            caps.lastSentTopicsSig = room.topicsSignature;
+          }
+        }
+      } catch {
+        // Ignore broken socket write errors
+      }
+    }
+  }
+
   private broadcastRoom(room: RoomEntry): void {
     const snapshot = this.buildPublicSnapshot(room);
     room.snapshot.connectedDisplays = snapshot.connectedDisplays;
     room.snapshot.controllerOnline = snapshot.controllerOnline;
 
-    const message = JSON.stringify({
-      type: 'session:state',
-      state: snapshot,
-    });
+    let cachedFullMessage: string | null = null;
+    let cachedDeltaMessage: string | null = null;
 
-    for (const sock of room.controllers) {
-      if (sock.readyState === 1) {
-        try {
-          sock.send(message);
-        } catch {}
+    const getFullMessage = () => {
+      if (cachedFullMessage === null) {
+        cachedFullMessage = JSON.stringify({
+          type: 'session:state',
+          state: snapshot,
+        });
       }
-    }
-    for (const sock of room.displays) {
-      if (sock.readyState === 1) {
-        try {
-          sock.send(message);
-        } catch {}
+      return cachedFullMessage;
+    };
+
+    const getDeltaMessage = () => {
+      if (cachedDeltaMessage === null) {
+        cachedDeltaMessage = JSON.stringify({
+          type: 'session:delta',
+          code: snapshot.code,
+          delta: {
+            code: snapshot.code,
+            currentTopicIndex: snapshot.currentTopicIndex,
+            isBlackout: snapshot.isBlackout,
+            slideTheme: snapshot.slideTheme,
+            presentationAspect: snapshot.presentationAspect,
+            customVerseSlide: snapshot.customVerseSlide,
+            audioState: snapshot.audioState,
+            connectedDisplays: snapshot.connectedDisplays,
+            controllerOnline: snapshot.controllerOnline,
+            updatedAt: snapshot.updatedAt,
+            syncSeq: room.syncSeq,
+            topicsSignature: room.topicsSignature,
+          },
+        });
       }
-    }
+      return cachedDeltaMessage;
+    };
+
+    this.sendToSocketSet(room.controllers, room, snapshot, getFullMessage, getDeltaMessage);
+    this.sendToSocketSet(room.displays, room, snapshot, getFullMessage, getDeltaMessage);
   }
 
   private mirrorToFixedTargets(
@@ -254,16 +334,22 @@ export class ProjectionHub {
           (viaHttp && sourceRoom.lastHttpHostAt !== undefined) ||
           sourceRoom.snapshot.controllerOnline,
         updatedAt: now,
+        syncSeq: sourceRoom.syncSeq,
+        topicsSignature: sourceRoom.topicsSignature,
       };
       const targetRoom: RoomEntry = existing || {
         snapshot: mirroredSnapshot,
         controllers: new Set(),
         displays: new Set(),
         httpDisplays: new Map(),
+        topicsSignature: sourceRoom.topicsSignature,
+        syncSeq: sourceRoom.syncSeq,
       };
       if (viaHttp) {
         targetRoom.lastHttpHostAt = now;
       }
+      targetRoom.topicsSignature = sourceRoom.topicsSignature;
+      targetRoom.syncSeq = sourceRoom.syncSeq;
       targetRoom.snapshot = mirroredSnapshot;
       this.rooms.set(targetCode, targetRoom);
       this.broadcastRoom(targetRoom);
@@ -306,12 +392,25 @@ export class ProjectionHub {
 
     const safeTopics = Array.isArray(payload.topics) ? payload.topics.slice(0, 60) : [];
     const existing = this.rooms.get(code);
+    const sermonId = String(payload.sermonId || 'sermon-live');
+    const sermonTitle = String(payload.sermonTitle || 'Mensagem no Púlpito');
+    const mainPassage = String(payload.mainPassage || '');
+    const topicsSignature =
+      typeof payload.topicsSignature === 'string' && payload.topicsSignature
+        ? payload.topicsSignature
+        : computeProjectedTopicsSignature({
+            sermonId,
+            sermonTitle,
+            mainPassage,
+            topics: safeTopics,
+          });
+    const nextSeq = Math.max((existing?.syncSeq || 0) + 1, Number(payload.syncSeq) || 0);
 
     const snapshot: ProjectionRoomSnapshot = {
       code,
-      sermonId: String(payload.sermonId || 'sermon-live'),
-      sermonTitle: String(payload.sermonTitle || 'Mensagem no Púlpito'),
-      mainPassage: String(payload.mainPassage || ''),
+      sermonId,
+      sermonTitle,
+      mainPassage,
       topics: safeTopics,
       currentTopicIndex: clampTopicIndex(payload.currentTopicIndex, safeTopics),
       isBlackout: Boolean(payload.isBlackout),
@@ -322,6 +421,8 @@ export class ProjectionHub {
       connectedDisplays: existing ? existing.displays.size : 0,
       controllerOnline: true,
       updatedAt: Date.now(),
+      syncSeq: nextSeq,
+      topicsSignature,
     };
 
     const room: RoomEntry = existing || {
@@ -329,13 +430,27 @@ export class ProjectionHub {
       controllers: new Set(),
       displays: new Set(),
       httpDisplays: new Map(),
+      topicsSignature,
+      syncSeq: nextSeq,
     };
 
     room.fixedAliasCode = fixedAliasCode || room.fixedAliasCode;
+    room.topicsSignature = topicsSignature;
+    room.syncSeq = nextSeq;
     room.snapshot = snapshot;
     room.controllers.add(socket);
     this.rooms.set(code, room);
     this.socketMembership.set(socket, { code, role: 'controller' });
+
+    // Controller already holds its own topics locally, so mark signature synced immediately to prevent echoing megabytes back
+    if (payload.supportsDelta) {
+      this.socketCapabilities.set(socket, {
+        supportsDelta: true,
+        lastSentTopicsSig: topicsSignature,
+      });
+    } else {
+      this.socketCapabilities.delete(socket);
+    }
 
     this.mirrorToFixedTargets(room, false, room.fixedAliasCode);
     this.broadcastRoom(room);
@@ -355,16 +470,36 @@ export class ProjectionHub {
       : '';
     const fixedAliasCode = isFixedChurchCode(normalizedFixed) ? normalizedFixed : undefined;
 
-    const safeTopics = Array.isArray(payload.topics) ? payload.topics.slice(0, 60) : [];
     const existing = this.rooms.get(code);
+    const safeTopics = Array.isArray(payload.topics)
+      ? payload.topics.slice(0, 60)
+      : existing?.snapshot.topics || [];
     const now = Date.now();
     const activeHttpDisplays = existing ? this.countActiveHttpDisplays(existing, now) : 0;
+    const sermonId = String(payload.sermonId || existing?.snapshot.sermonId || 'sermon-live');
+    const sermonTitle = String(
+      payload.sermonTitle || existing?.snapshot.sermonTitle || 'Mensagem no Púlpito'
+    );
+    const mainPassage =
+      payload.mainPassage !== undefined
+        ? String(payload.mainPassage || '')
+        : existing?.snapshot.mainPassage || '';
+    const topicsSignature =
+      typeof payload.topicsSignature === 'string' && payload.topicsSignature
+        ? payload.topicsSignature
+        : computeProjectedTopicsSignature({
+            sermonId,
+            sermonTitle,
+            mainPassage,
+            topics: safeTopics,
+          });
+    const nextSeq = Math.max((existing?.syncSeq || 0) + 1, Number(payload.syncSeq) || 0);
 
     const snapshot: ProjectionRoomSnapshot = {
       code,
-      sermonId: String(payload.sermonId || 'sermon-live'),
-      sermonTitle: String(payload.sermonTitle || 'Mensagem no Púlpito'),
-      mainPassage: String(payload.mainPassage || ''),
+      sermonId,
+      sermonTitle,
+      mainPassage,
       topics: safeTopics,
       currentTopicIndex: clampTopicIndex(payload.currentTopicIndex, safeTopics),
       isBlackout: Boolean(payload.isBlackout),
@@ -375,6 +510,8 @@ export class ProjectionHub {
       connectedDisplays: existing ? Math.max(existing.displays.size, activeHttpDisplays) : 0,
       controllerOnline: true,
       updatedAt: now,
+      syncSeq: nextSeq,
+      topicsSignature,
     };
 
     const room: RoomEntry = existing || {
@@ -382,9 +519,13 @@ export class ProjectionHub {
       controllers: new Set(),
       displays: new Set(),
       httpDisplays: new Map(),
+      topicsSignature,
+      syncSeq: nextSeq,
     };
     room.fixedAliasCode = fixedAliasCode || room.fixedAliasCode;
     room.lastHttpHostAt = now;
+    room.topicsSignature = topicsSignature;
+    room.syncSeq = nextSeq;
     room.snapshot = snapshot;
     this.rooms.set(code, room);
     this.mirrorToFixedTargets(room, true, room.fixedAliasCode);
@@ -394,7 +535,8 @@ export class ProjectionHub {
 
   public joinRoom(
     socket: ProjectionSocketLike,
-    rawCode: string
+    rawCode: string,
+    options?: { supportsDelta?: boolean }
   ): { ok: true; state: ProjectionRoomSnapshot } | { ok: false; error: string } {
     this.pruneExpiredRooms();
     const code = normalizePairingCode(rawCode);
@@ -427,12 +569,16 @@ export class ProjectionHub {
           connectedDisplays: 1,
           controllerOnline: false,
           updatedAt: Date.now(),
+          syncSeq: 0,
+          topicsSignature: '',
         };
         room = {
           snapshot: waitingSnapshot,
           controllers: new Set(),
           displays: new Set(),
           httpDisplays: new Map(),
+          topicsSignature: '',
+          syncSeq: 0,
         };
         this.rooms.set(code, room);
       } else {
@@ -450,14 +596,21 @@ export class ProjectionHub {
     this.detachSocket(socket);
     room.displays.add(socket);
     this.socketMembership.set(socket, { code, role: 'display' });
+    if (options?.supportsDelta) {
+      this.socketCapabilities.set(socket, {
+        supportsDelta: true,
+        lastSentTopicsSig: '',
+      });
+    } else {
+      this.socketCapabilities.delete(socket);
+    }
     this.broadcastRoom(room);
 
     return { ok: true, state: this.buildPublicSnapshot(room) };
   }
 
-  public updateRoom(
-    socket: ProjectionSocketLike,
-    rawCode: string,
+  private applyPatchToRoom(
+    room: RoomEntry,
     patch: Partial<
       Pick<
         ProjectionRoomSnapshot,
@@ -471,14 +624,12 @@ export class ProjectionHub {
         | 'presentationAspect'
         | 'customVerseSlide'
         | 'audioState'
+        | 'syncSeq'
+        | 'topicsSignature'
       >
-    > & { fixedCode?: string }
-  ): ProjectionRoomSnapshot | null {
-    const membership = this.socketMembership.get(socket);
-    const code = normalizePairingCode(rawCode || membership?.code || '');
-    const room = this.rooms.get(code);
-    if (!room) return null;
-
+    > & { fixedCode?: string },
+    viaHttp: boolean
+  ): ProjectionRoomSnapshot {
     if (patch.fixedCode) {
       const normalizedFixed = normalizePairingCode(patch.fixedCode);
       if (isFixedChurchCode(normalizedFixed)) {
@@ -486,21 +637,46 @@ export class ProjectionHub {
       }
     }
 
-    // Displays may only advance slides/blackout if no dedicated check blocks it,
-    // or we restrict full content mutation to controllers while allowing slide nav safely.
-    const nextTopics = Array.isArray(patch.topics) ? patch.topics.slice(0, 60) : room.snapshot.topics;
+    const topicsChanged = Array.isArray(patch.topics);
+    const nextSermonId =
+      patch.sermonId !== undefined ? String(patch.sermonId) : room.snapshot.sermonId;
+    const nextSermonTitle =
+      patch.sermonTitle !== undefined ? String(patch.sermonTitle) : room.snapshot.sermonTitle;
+    const nextMainPassage =
+      patch.mainPassage !== undefined ? String(patch.mainPassage) : room.snapshot.mainPassage;
+    const nextTopics = topicsChanged ? patch.topics!.slice(0, 60) : room.snapshot.topics;
     const nextIndex =
       patch.currentTopicIndex !== undefined
         ? clampTopicIndex(patch.currentTopicIndex, nextTopics)
         : clampTopicIndex(room.snapshot.currentTopicIndex, nextTopics);
 
+    const nextTopicsSig =
+      typeof patch.topicsSignature === 'string' && patch.topicsSignature
+        ? patch.topicsSignature
+        : topicsChanged ||
+          patch.sermonId !== undefined ||
+          patch.sermonTitle !== undefined ||
+          patch.mainPassage !== undefined
+        ? computeProjectedTopicsSignature({
+            sermonId: nextSermonId,
+            sermonTitle: nextSermonTitle,
+            mainPassage: nextMainPassage,
+            topics: nextTopics,
+          })
+        : room.topicsSignature;
+
+    const nextSeq = Math.max(room.syncSeq + 1, Number(patch.syncSeq) || 0);
+    const now = Date.now();
+    if (viaHttp) {
+      room.lastHttpHostAt = now;
+    }
+    room.topicsSignature = nextTopicsSig;
+    room.syncSeq = nextSeq;
     room.snapshot = {
       ...room.snapshot,
-      sermonId: patch.sermonId !== undefined ? String(patch.sermonId) : room.snapshot.sermonId,
-      sermonTitle:
-        patch.sermonTitle !== undefined ? String(patch.sermonTitle) : room.snapshot.sermonTitle,
-      mainPassage:
-        patch.mainPassage !== undefined ? String(patch.mainPassage) : room.snapshot.mainPassage,
+      sermonId: nextSermonId,
+      sermonTitle: nextSermonTitle,
+      mainPassage: nextMainPassage,
       topics: nextTopics,
       currentTopicIndex: nextIndex,
       isBlackout:
@@ -520,12 +696,68 @@ export class ProjectionHub {
           ? sanitizeProjectionAudioState(patch.audioState)
           : room.snapshot.audioState ?? null,
       controllerOnline: true,
-      updatedAt: Date.now(),
+      updatedAt: now,
+      syncSeq: nextSeq,
+      topicsSignature: nextTopicsSig,
     };
 
-    this.mirrorToFixedTargets(room, false, room.fixedAliasCode);
+    this.mirrorToFixedTargets(room, viaHttp, room.fixedAliasCode);
     this.broadcastRoom(room);
     return this.buildPublicSnapshot(room);
+  }
+
+  public updateRoom(
+    socket: ProjectionSocketLike,
+    rawCode: string,
+    patch: Partial<
+      Pick<
+        ProjectionRoomSnapshot,
+        | 'sermonId'
+        | 'sermonTitle'
+        | 'mainPassage'
+        | 'topics'
+        | 'currentTopicIndex'
+        | 'isBlackout'
+        | 'slideTheme'
+        | 'presentationAspect'
+        | 'customVerseSlide'
+        | 'audioState'
+        | 'syncSeq'
+        | 'topicsSignature'
+      >
+    > & { fixedCode?: string }
+  ): ProjectionRoomSnapshot | null {
+    const membership = this.socketMembership.get(socket);
+    const code = normalizePairingCode(rawCode || membership?.code || '');
+    const room = this.rooms.get(code);
+    if (!room) return null;
+    return this.applyPatchToRoom(room, patch, false);
+  }
+
+  public updateRestRoom(
+    rawCode: string,
+    patch: Partial<
+      Pick<
+        ProjectionRoomSnapshot,
+        | 'sermonId'
+        | 'sermonTitle'
+        | 'mainPassage'
+        | 'topics'
+        | 'currentTopicIndex'
+        | 'isBlackout'
+        | 'slideTheme'
+        | 'presentationAspect'
+        | 'customVerseSlide'
+        | 'audioState'
+        | 'syncSeq'
+        | 'topicsSignature'
+      >
+    > & { fixedCode?: string }
+  ): ProjectionRoomSnapshot | null {
+    const code = normalizePairingCode(rawCode);
+    const room = this.rooms.get(code);
+    if (!room) return null;
+    return this.applyPatchToRoom(room, patch, true);
   }
 
   public regenerateCode(
@@ -579,7 +811,9 @@ export class ProjectionHub {
         break;
       }
       case 'session:join': {
-        this.joinRoom(socket, String(msg.code || ''));
+        this.joinRoom(socket, String(msg.code || ''), {
+          supportsDelta: Boolean(msg.supportsDelta),
+        });
         break;
       }
       case 'session:update': {

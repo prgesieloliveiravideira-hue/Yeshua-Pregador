@@ -339,4 +339,91 @@ test('fixed church room accepts waiting display before host starts, mirrors 6-di
   assert.equal(httpStandby?.connectedDisplays, 1);
 });
 
+test('supportsDelta clients receive tiny session:delta packets without re-sending topics, and controller receives zero echo bloat', () => {
+  const hub = new ProjectionHub();
+  const tablet = new MockSocket();
+  const pc = new MockSocket();
+
+  const hosted = hub.hostRoom(tablet, {
+    preferredCode: '314159',
+    fixedCode: 'FIXO_DeltaChurch1',
+    sermonId: 'sermon-delta',
+    sermonTitle: 'Velocidade Máxima',
+    mainPassage: 'Hebreus 4:12',
+    topics: sampleTopics,
+    currentTopicIndex: 0,
+    supportsDelta: true,
+    syncSeq: 1,
+  });
+
+  // Controller initial ack must be delta-only (no topics echoed back to tablet)
+  assert.equal(tablet.lastMessage().type, 'session:delta');
+  assert.equal(tablet.lastMessage().delta.code, '314159');
+
+  // Display joins with supportsDelta: true -> gets initial full session:state once
+  hub.joinRoom(pc, hosted.code, { supportsDelta: true });
+  assert.equal(pc.lastMessage().type, 'session:state');
+  assert.equal(pc.lastMessage().state.topics.length, 2);
+  const sig = pc.lastMessage().state.topicsSignature;
+  assert.ok(sig);
+
+  // Slide advance with delta-only patch -> PC receives tiny session:delta (< 400 bytes)
+  hub.handleMessage(
+    tablet,
+    JSON.stringify({
+      type: 'session:update',
+      code: hosted.code,
+      patch: { currentTopicIndex: 1, slideTheme: 'warm', syncSeq: 2 },
+    })
+  );
+
+  const pcDelta = pc.lastMessage();
+  assert.equal(pcDelta.type, 'session:delta');
+  assert.equal(pcDelta.delta.currentTopicIndex, 1);
+  assert.equal(pcDelta.delta.slideTheme, 'warm');
+  assert.equal(pcDelta.delta.syncSeq, 2);
+  assert.equal('topics' in pcDelta.delta, false);
+
+  // HTTP PATCH + knownSig polling also omits topics when signature matches
+  const restPatched = hub.updateRestRoom('314159', {
+    currentTopicIndex: 0,
+    isBlackout: true,
+    syncSeq: 3,
+  });
+  assert.ok(restPatched);
+  assert.equal(restPatched?.currentTopicIndex, 0);
+  assert.equal(restPatched?.isBlackout, true);
+
+  const polledOmitted = hub.getRoomSnapshot('314159', {
+    displayClientId: 'disp-delta-http',
+    knownSig: sig,
+  });
+  assert.ok(polledOmitted);
+  assert.equal(polledOmitted?.topicsOmitted, true);
+  assert.equal(polledOmitted?.topics.length, 0);
+  assert.equal(polledOmitted?.currentTopicIndex, 0);
+  assert.equal(polledOmitted?.isBlackout, true);
+
+  // If topics change, hub automatically upgrades back to full session:state once
+  hub.handleMessage(
+    tablet,
+    JSON.stringify({
+      type: 'session:update',
+      code: hosted.code,
+      patch: {
+        topics: [
+          ...sampleTopics,
+          { id: 't3', order: 3, title: 'Apelo', targetMinutes: 5, notes: [] },
+        ],
+        currentTopicIndex: 2,
+        syncSeq: 4,
+      },
+    })
+  );
+  assert.equal(pc.lastMessage().type, 'session:state');
+  assert.equal(pc.lastMessage().state.topics.length, 3);
+  assert.equal(pc.lastMessage().state.currentTopicIndex, 2);
+});
+
+
 

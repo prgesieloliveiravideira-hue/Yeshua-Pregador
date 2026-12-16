@@ -193,16 +193,34 @@ async function startServer() {
     return res.sendFile(targetPath);
   });
 
-  // Projection Session REST Endpoints (Lookup & HTTP fallback creation)
+  // Projection Session REST Endpoints (Lookup & HTTP fallback creation + lightweight delta updates)
   app.options('/api/projection/session/:code', (_req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, PATCH, OPTIONS');
     res.sendStatus(204);
   });
 
   app.post('/api/projection/session', (req, res) => {
-    const snapshot = projectionHub.createRestRoom(req.body || {});
-    res.json({ ok: true, state: snapshot });
+    const body = (req.body || {}) as Record<string, unknown>;
+    const snapshot = projectionHub.createRestRoom(body as any);
+    const { topics: _omittedTopics, ...lightState } = snapshot;
+    res.json({
+      ok: true,
+      state: body.lightweightAck ? lightState : snapshot,
+    });
+  });
+
+  app.patch('/api/projection/session/:code', (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    const updated = projectionHub.updateRestRoom(req.params.code, req.body || {});
+    if (!updated) {
+      return res.status(404).json({
+        ok: false,
+        error: 'Sala não encontrada para atualização incremental.',
+      });
+    }
+    const { topics: _omittedTopics, ...lightState } = updated;
+    return res.json({ ok: true, state: lightState });
   });
 
   app.delete('/api/projection/session/:code', (req, res) => {
@@ -215,8 +233,13 @@ async function startServer() {
       typeof req.query.clientId === 'string' && req.query.clientId.trim()
         ? req.query.clientId.trim().slice(0, 64)
         : undefined;
+    const knownSig =
+      typeof req.query.knownSig === 'string' && req.query.knownSig.trim()
+        ? req.query.knownSig.trim().slice(0, 128)
+        : undefined;
     const snapshot = projectionHub.getRoomSnapshot(req.params.code, {
       displayClientId,
+      knownSig,
     });
     if (!snapshot) {
       return res.status(404).json({
@@ -1434,7 +1457,10 @@ DIRETRIZES DE EXCELÊNCIA:
   }
 
   // Real-time WebSocket server for Tablet -> PC Telão pairing (/ws/projection)
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+  });
   httpServer.on('upgrade', (request, socket, head) => {
     const reqUrl = request.url || '';
     if (reqUrl.startsWith('/ws/projection')) {
@@ -1444,8 +1470,35 @@ DIRETRIZES DE EXCELÊNCIA:
     }
   });
 
+  const wsAliveMap = new WeakMap<object, boolean>();
+  const wsKeepaliveInterval = setInterval(() => {
+    for (const client of wss.clients) {
+      if (wsAliveMap.get(client) === false) {
+        try {
+          client.terminate();
+        } catch {}
+        projectionHub.disconnect(client);
+        continue;
+      }
+      wsAliveMap.set(client, false);
+      try {
+        client.ping();
+      } catch {}
+    }
+  }, 15_000);
+  wsKeepaliveInterval.unref?.();
+
+  wss.on('close', () => {
+    clearInterval(wsKeepaliveInterval);
+  });
+
   wss.on('connection', (ws) => {
+    wsAliveMap.set(ws, true);
+    ws.on('pong', () => {
+      wsAliveMap.set(ws, true);
+    });
     ws.on('message', (data) => {
+      wsAliveMap.set(ws, true);
       projectionHub.handleMessage(ws, data.toString());
     });
     ws.on('close', () => {

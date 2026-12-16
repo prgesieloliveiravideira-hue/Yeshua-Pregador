@@ -30,9 +30,18 @@ import {
   isValidProjectionRoomCode,
   normalizeProjectionCode,
   pickFreshRoomCode,
-  sanitizeProjectionRoomForFirestore,
+  sanitizeCustomVerseSlide,
+  sanitizeProjectionRoomForFirestoreDetailed,
 } from './projectionSync';
+import { normalizeSlideAspectRatio } from './slideUtils';
 import { resolveAudioPlaybackUrl, sanitizeProjectionAudioState } from './audioSync';
+import {
+  applyProjectionDelta,
+  buildFirestoreDeltaFields,
+  buildServerSyncPatch,
+  computeProjectedTopicsSignature,
+  shouldAcceptIncomingRoomState,
+} from './projectionDelta';
 import { buildStandaloneTelaoHtml } from './standaloneTelaoHtml';
 
 export function getProjectionWsUrl(): string {
@@ -125,6 +134,12 @@ interface UseProjectionHostOptions {
   hostIdentityUid?: string | null;
 }
 
+interface SyncedCloudRoomState {
+  sig: string;
+  hadIndexTrim: boolean;
+  lastTrimmedTopicIdx: number;
+}
+
 export function useProjectionHost({
   sermon,
   currentTopicIndex,
@@ -154,6 +169,7 @@ export function useProjectionHost({
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const pingTimerRef = useRef<number | null>(null);
+  const pongWatchdogRef = useRef<number | null>(null);
   const httpHeartbeatTimerRef = useRef<number | null>(null);
   const cloudRetryTimerRef = useRef<number | null>(null);
   const cloudDebounceTimerRef = useRef<number | null>(null);
@@ -168,6 +184,9 @@ export function useProjectionHost({
   fixedHostUidRef.current = fixedHostUid;
   const knownCreatedCodesRef = useRef<Set<string>>(new Set());
   const rotatedRejectedCodesRef = useRef<Set<string>>(new Set());
+  const syncedCloudTopicsMapRef = useRef<Map<string, SyncedCloudRoomState>>(new Map());
+  const lastServerTopicsSigRef = useRef<string>('');
+  const syncSeqRef = useRef<number>(1);
   const isWritingCloudRef = useRef(false);
   const pendingCloudSyncRef = useRef(false);
   const prevFastCloudSigRef = useRef<string>('');
@@ -209,55 +228,112 @@ export function useProjectionHost({
     return false;
   }, []);
 
-  const syncRoomViaHttp = useCallback(async (preferredCodeOverride?: string) => {
-    const snap = latestStateRef.current;
-    const preferred = preferredCodeOverride || codeRef.current || undefined;
-    try {
-      const res = await fetch('/api/projection/session', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          preferredCode: preferred,
-          fixedCode: fixedChurchCodeRef.current,
-          sermonId: snap.sermon.id,
-          sermonTitle: snap.sermon.title,
-          mainPassage: snap.sermon.mainPassage,
-          topics: snap.sermon.topics,
-          currentTopicIndex: snap.currentTopicIndex,
-          isBlackout: snap.isBlackout,
-          slideTheme: snap.slideTheme,
-          presentationAspect: snap.sermon.presentationAspect || '16:9',
-          customVerseSlide: snap.customVerseSlide,
-          audioState: snap.audioState,
-        }),
+  const syncRoomViaHttp = useCallback(
+    async (preferredCodeOverride?: string, forceFull = false) => {
+      const snap = latestStateRef.current;
+      const preferred = preferredCodeOverride || codeRef.current || undefined;
+      const topicsSignature = computeProjectedTopicsSignature({
+        sermonId: snap.sermon.id,
+        sermonTitle: snap.sermon.title,
+        mainPassage: snap.sermon.mainPassage,
+        topics: snap.sermon.topics,
       });
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        ok?: boolean;
-        state?: ProjectionRoomSnapshot;
-      };
-      if (data?.ok && data.state) {
-        setIsHttpFallbackActive(true);
-        const nextCode = String(data.state.code || '');
-        if (nextCode && (!codeRef.current || preferredCodeOverride)) {
-          setPairingCode(nextCode);
-          codeRef.current = nextCode;
-          try {
-            sessionStorage.setItem('ide_app_host_code', nextCode);
-          } catch {}
+      const nextSeq = ++syncSeqRef.current;
+
+      const tryDeltaPatch =
+        !forceFull &&
+        !preferredCodeOverride &&
+        Boolean(preferred) &&
+        lastServerTopicsSigRef.current === topicsSignature;
+
+      try {
+        let res: Response | null = null;
+        if (tryDeltaPatch && preferred) {
+          const { patch } = buildServerSyncPatch({
+            fixedCode: fixedChurchCodeRef.current,
+            sermon: snap.sermon,
+            currentTopicIndex: snap.currentTopicIndex,
+            isBlackout: snap.isBlackout,
+            slideTheme: snap.slideTheme,
+            customVerseSlide: snap.customVerseSlide,
+            audioState: snap.audioState,
+            topicsSignature,
+            lastSentTopicsSignature: lastServerTopicsSigRef.current,
+            syncSeq: nextSeq,
+          });
+          res = await fetch(`/api/projection/session/${encodeURIComponent(preferred)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(patch),
+          });
+          if (res.status === 404) {
+            lastServerTopicsSigRef.current = '';
+            res = null;
+          }
         }
-        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-          setConnectedDisplays(Number(data.state.connectedDisplays || 0));
+
+        if (!res) {
+          res = await fetch('/api/projection/session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              preferredCode: preferred,
+              fixedCode: fixedChurchCodeRef.current,
+              sermonId: snap.sermon.id,
+              sermonTitle: snap.sermon.title,
+              mainPassage: snap.sermon.mainPassage,
+              topics: snap.sermon.topics,
+              currentTopicIndex: snap.currentTopicIndex,
+              isBlackout: snap.isBlackout,
+              slideTheme: snap.slideTheme,
+              presentationAspect: snap.sermon.presentationAspect || '16:9',
+              customVerseSlide: snap.customVerseSlide,
+              audioState: snap.audioState,
+              topicsSignature,
+              syncSeq: nextSeq,
+              lightweightAck: true,
+            }),
+          });
         }
+
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          state?: ProjectionRoomSnapshot;
+        };
+        if (data?.ok && data.state) {
+          lastServerTopicsSigRef.current = topicsSignature;
+          setIsHttpFallbackActive(true);
+          const nextCode = String(data.state.code || '');
+          if (nextCode && (!codeRef.current || preferredCodeOverride)) {
+            setPairingCode(nextCode);
+            codeRef.current = nextCode;
+            try {
+              sessionStorage.setItem('ide_app_host_code', nextCode);
+            } catch {}
+          }
+          if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+            setConnectedDisplays(Number(data.state.connectedDisplays || 0));
+          }
+        }
+      } catch {
+        // Ignore transient HTTP fallback errors
       }
-    } catch {
-      // Ignore transient HTTP fallback errors
-    }
-  }, []);
+    },
+    []
+  );
 
   const applyRotatedRoomCode = useCallback(
     (freshCode: string) => {
       const snap = latestStateRef.current;
+      lastServerTopicsSigRef.current = '';
+      const topicsSignature = computeProjectedTopicsSignature({
+        sermonId: snap.sermon.id,
+        sermonTitle: snap.sermon.title,
+        mainPassage: snap.sermon.mainPassage,
+        topics: snap.sermon.topics,
+      });
+      const nextSeq = ++syncSeqRef.current;
       setPairingCode(freshCode);
       codeRef.current = freshCode;
       try {
@@ -279,10 +355,15 @@ export function useProjectionHost({
           presentationAspect: snap.sermon.presentationAspect || '16:9',
           customVerseSlide: snap.customVerseSlide,
           audioState: snap.audioState,
+          supportsDelta: true,
+          topicsSignature,
+          syncSeq: nextSeq,
         },
       });
-      if (!sent) {
-        void syncRoomViaHttp(freshCode);
+      if (sent) {
+        lastServerTopicsSigRef.current = topicsSignature;
+      } else {
+        void syncRoomViaHttp(freshCode, true);
       }
     },
     [sendMessage, syncRoomViaHttp]
@@ -293,6 +374,7 @@ export function useProjectionHost({
     if (oldCode && /^\d{6}$/.test(oldCode)) {
       rotatedRejectedCodesRef.current.add(oldCode);
       knownCreatedCodesRef.current.delete(oldCode);
+      syncedCloudTopicsMapRef.current.delete(oldCode);
     }
 
     const freshCode = pickFreshRoomCode(rotatedRejectedCodesRef.current);
@@ -327,6 +409,12 @@ export function useProjectionHost({
     pendingCloudSyncRef.current = false;
 
     const roomPath = `projectionRooms/${activeCode}`;
+    const topicsSig = computeProjectedTopicsSignature({
+      sermonId: snap.sermon.id,
+      sermonTitle: snap.sermon.title,
+      mainPassage: snap.sermon.mainPassage,
+      topics: snap.sermon.topics,
+    });
 
     const syncTargetRoom = async (
       targetCode: string,
@@ -334,7 +422,43 @@ export function useProjectionHost({
       allowRotation: boolean
     ): Promise<'ok' | 'rotated'> => {
       const roomRef = doc(db, 'projectionRooms', targetCode);
-      const payload = sanitizeProjectionRoomForFirestore(
+      const prevSynced = syncedCloudTopicsMapRef.current.get(targetCode);
+      const canUseDeltaOnly =
+        knownCreatedCodesRef.current.has(targetCode) &&
+        Boolean(prevSynced) &&
+        prevSynced!.sig === topicsSig &&
+        (!prevSynced!.hadIndexTrim || prevSynced!.lastTrimmedTopicIdx === snap.currentTopicIndex);
+
+      if (canUseDeltaOnly) {
+        const deltaPatch = buildFirestoreDeltaFields({
+          currentTopicIndex: snap.currentTopicIndex,
+          isBlackout: snap.isBlackout,
+          slideTheme: snap.slideTheme,
+          presentationAspect: normalizeSlideAspectRatio(snap.sermon.presentationAspect),
+          customVerseSlide: sanitizeCustomVerseSlide(snap.customVerseSlide),
+          audioState: snap.audioState,
+          updatedAt: serverTimestamp(),
+        });
+        try {
+          await updateDoc(roomRef, deltaPatch);
+          return 'ok';
+        } catch (deltaErr) {
+          const dCode = (deltaErr as { code?: string })?.code || '';
+          const dMsg = (deltaErr instanceof Error ? deltaErr.message : String(deltaErr || '')).toLowerCase();
+          if (
+            dCode !== 'permission-denied' &&
+            dCode !== 'not-found' &&
+            !dMsg.includes('permission') &&
+            !dMsg.includes('not-found')
+          ) {
+            throw deltaErr;
+          }
+          knownCreatedCodesRef.current.delete(targetCode);
+          syncedCloudTopicsMapRef.current.delete(targetCode);
+        }
+      }
+
+      const { payload, hadIndexDependentTrim } = sanitizeProjectionRoomForFirestoreDetailed(
         {
           code: targetCode,
           hostUid: targetHostUid,
@@ -368,6 +492,11 @@ export function useProjectionHost({
           if (!existingSnap.exists()) {
             await setDoc(roomRef, payload);
             knownCreatedCodesRef.current.add(targetCode);
+            syncedCloudTopicsMapRef.current.set(targetCode, {
+              sig: topicsSig,
+              hadIndexTrim: hadIndexDependentTrim,
+              lastTrimmedTopicIdx: snap.currentTopicIndex,
+            });
             return 'ok';
           }
 
@@ -391,6 +520,11 @@ export function useProjectionHost({
                 updatedAt: serverTimestamp(),
               });
               knownCreatedCodesRef.current.add(targetCode);
+              syncedCloudTopicsMapRef.current.set(targetCode, {
+                sig: topicsSig,
+                hadIndexTrim: hadIndexDependentTrim,
+                lastTrimmedTopicIdx: snap.currentTopicIndex,
+              });
               return 'ok';
             } catch (updateErr) {
               const uCode = (updateErr as { code?: string })?.code || '';
@@ -405,6 +539,7 @@ export function useProjectionHost({
                   rotatedRejectedCodesRef.current.add(targetCode);
                 }
                 knownCreatedCodesRef.current.delete(targetCode);
+                syncedCloudTopicsMapRef.current.delete(targetCode);
                 return 'rotated';
               }
               throw updateErr;
@@ -416,6 +551,7 @@ export function useProjectionHost({
             rotatedRejectedCodesRef.current.add(targetCode);
           }
           knownCreatedCodesRef.current.delete(targetCode);
+          syncedCloudTopicsMapRef.current.delete(targetCode);
           return 'rotated';
         }
 
@@ -431,6 +567,11 @@ export function useProjectionHost({
           customVerseSlide: payload.customVerseSlide,
           audioState: payload.audioState,
           updatedAt: serverTimestamp(),
+        });
+        syncedCloudTopicsMapRef.current.set(targetCode, {
+          sig: topicsSig,
+          hadIndexTrim: hadIndexDependentTrim,
+          lastTrimmedTopicIdx: snap.currentTopicIndex,
         });
         return 'ok';
       };
@@ -449,30 +590,30 @@ export function useProjectionHost({
           throw firstErr;
         }
         knownCreatedCodesRef.current.delete(targetCode);
+        syncedCloudTopicsMapRef.current.delete(targetCode);
         return await writeRoomDoc(true);
       }
     };
 
     try {
-      const outcome = await syncTargetRoom(activeCode, hostUidStr, true);
+      // Run active temporary room and permanent local-church fixed room IN PARALLEL to halve cloud latency
+      const hasFixedTarget = isFixedChurchCode(fixedCode);
+      const [activeResult] = await Promise.all([
+        syncTargetRoom(activeCode, hostUidStr, true),
+        hasFixedTarget
+          ? syncTargetRoom(fixedCode, fixedHost, false).catch(() => 'ok' as const)
+          : Promise.resolve('ok' as const),
+      ]);
 
-      if (outcome === 'rotated') {
+      if (activeResult === 'rotated') {
         const excluded = new Set(rotatedRejectedCodesRef.current);
         excluded.add(activeCode);
         const freshCode = pickFreshRoomCode(excluded);
         knownCreatedCodesRef.current.delete(activeCode);
+        syncedCloudTopicsMapRef.current.delete(activeCode);
         applyRotatedRoomCode(freshCode);
         pendingCloudSyncRef.current = true;
         return;
-      }
-
-      // Mirror live sermon state to the pastor's permanent local-church fixed room
-      if (isFixedChurchCode(fixedCode)) {
-        try {
-          await syncTargetRoom(fixedCode, fixedHost, false);
-        } catch {
-          // Non-fatal: LAN WebSocket/REST fixed channel and temporary 6-digit cloud room remain active
-        }
       }
 
       if (cloudRetryTimerRef.current) {
@@ -483,6 +624,7 @@ export function useProjectionHost({
       setCloudRelayError(null);
     } catch (err) {
       knownCreatedCodesRef.current.delete(activeCode);
+      syncedCloudTopicsMapRef.current.delete(activeCode);
       setCloudRelayActive(false);
       setCloudRelayError(describeCloudRelayError(err));
       try {
@@ -498,7 +640,7 @@ export function useProjectionHost({
         cloudRetryTimerRef.current = window.setTimeout(() => {
           cloudRetryTimerRef.current = null;
           void flushCloudSync();
-        }, 4000);
+        }, 3000);
       }
     } finally {
       isWritingCloudRef.current = false;
@@ -511,11 +653,11 @@ export function useProjectionHost({
 
   useEffect(() => {
     let unmounted = false;
-    let retryDelay = 800;
+    let retryDelay = 400;
 
     // Immediately register via HTTP if we already restored a 6-digit code from sessionStorage
     if (codeRef.current && /^\d{6}$/.test(codeRef.current)) {
-      void syncRoomViaHttp(codeRef.current);
+      void syncRoomViaHttp(codeRef.current, true);
     }
 
     // Ensure a 6-digit code is ready quickly even if WS takes longer or is blocked
@@ -527,9 +669,9 @@ export function useProjectionHost({
         try {
           sessionStorage.setItem('ide_app_host_code', fallbackCode);
         } catch {}
-        void syncRoomViaHttp(fallbackCode);
+        void syncRoomViaHttp(fallbackCode, true);
       }
-    }, 600);
+    }, 250);
 
     const startHttpHeartbeat = () => {
       if (httpHeartbeatTimerRef.current) return;
@@ -537,13 +679,20 @@ export function useProjectionHost({
         if (!unmounted && codeRef.current) {
           void syncRoomViaHttp(codeRef.current);
         }
-      }, 10000);
+      }, 6000);
     };
 
     const stopHttpHeartbeat = () => {
       if (httpHeartbeatTimerRef.current) {
         window.clearInterval(httpHeartbeatTimerRef.current);
         httpHeartbeatTimerRef.current = null;
+      }
+    };
+
+    const clearPongWatchdog = () => {
+      if (pongWatchdogRef.current) {
+        window.clearTimeout(pongWatchdogRef.current);
+        pongWatchdogRef.current = null;
       }
     };
 
@@ -557,10 +706,17 @@ export function useProjectionHost({
           ws.close();
           return;
         }
-        retryDelay = 800;
+        retryDelay = 400;
         setIsSocketConnected(true);
         stopHttpHeartbeat();
         const snap = latestStateRef.current;
+        const topicsSignature = computeProjectedTopicsSignature({
+          sermonId: snap.sermon.id,
+          sermonTitle: snap.sermon.title,
+          mainPassage: snap.sermon.mainPassage,
+          topics: snap.sermon.topics,
+        });
+        const nextSeq = ++syncSeqRef.current;
         ws.send(
           JSON.stringify({
             type: 'session:host',
@@ -577,19 +733,31 @@ export function useProjectionHost({
               presentationAspect: snap.sermon.presentationAspect || '16:9',
               customVerseSlide: snap.customVerseSlide,
               audioState: snap.audioState,
+              supportsDelta: true,
+              topicsSignature,
+              syncSeq: nextSeq,
             },
           })
         );
+        lastServerTopicsSigRef.current = topicsSignature;
 
         if (pingTimerRef.current) window.clearInterval(pingTimerRef.current);
         pingTimerRef.current = window.setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
+            clearPongWatchdog();
             ws.send(JSON.stringify({ type: 'ping' }));
+            pongWatchdogRef.current = window.setTimeout(() => {
+              // Half-open zombie socket detected: drop immediately and fall back to HTTP + fast reconnect
+              try {
+                ws.close();
+              } catch {}
+            }, 3500);
           }
-        }, 20000);
+        }, 10000);
       };
 
       ws.onmessage = (event) => {
+        clearPongWatchdog();
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === 'session:state' && msg.state) {
@@ -602,12 +770,26 @@ export function useProjectionHost({
               } catch {}
             }
             setConnectedDisplays(Number(msg.state.connectedDisplays || 0));
+          } else if (msg.type === 'session:delta' && msg.delta) {
+            const nextCode = String(msg.delta.code || msg.code || '');
+            if (nextCode && !rotatedRejectedCodesRef.current.has(nextCode)) {
+              setPairingCode(nextCode);
+              codeRef.current = nextCode;
+              try {
+                sessionStorage.setItem('ide_app_host_code', nextCode);
+              } catch {}
+            }
+            if (typeof msg.delta.connectedDisplays === 'number') {
+              setConnectedDisplays(Number(msg.delta.connectedDisplays));
+            }
           }
         } catch {}
       };
 
       ws.onclose = () => {
         setIsSocketConnected(false);
+        clearPongWatchdog();
+        lastServerTopicsSigRef.current = '';
         if (pingTimerRef.current) {
           window.clearInterval(pingTimerRef.current);
           pingTimerRef.current = null;
@@ -615,7 +797,7 @@ export function useProjectionHost({
         if (!unmounted) {
           startHttpHeartbeat();
           reconnectTimerRef.current = window.setTimeout(connect, retryDelay);
-          retryDelay = Math.min(retryDelay * 1.5, 5000);
+          retryDelay = Math.min(retryDelay * 1.5, 4000);
         }
       };
 
@@ -630,6 +812,7 @@ export function useProjectionHost({
       unmounted = true;
       window.clearTimeout(fallbackTimer);
       stopHttpHeartbeat();
+      clearPongWatchdog();
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
       if (pingTimerRef.current) window.clearInterval(pingTimerRef.current);
       if (cloudRetryTimerRef.current) window.clearTimeout(cloudRetryTimerRef.current);
@@ -641,30 +824,41 @@ export function useProjectionHost({
     };
   }, [syncRoomViaHttp]);
 
-  // Push live state deltas over WebSocket (or HTTP REST fallback) AND Firestore (cross-email/cross-origin)
+  // Push ultra-fast delta state over WebSocket (or HTTP PATCH fallback) AND Firestore delta (cross-origin / standalone)
   useEffect(() => {
     if (!pairingCode) return;
+
+    const topicsSignature = computeProjectedTopicsSignature({
+      sermonId: sermon.id,
+      sermonTitle: sermon.title,
+      mainPassage: sermon.mainPassage,
+      topics: sermon.topics,
+    });
+    const nextSeq = ++syncSeqRef.current;
+
+    const { patch } = buildServerSyncPatch({
+      fixedCode: fixedChurchCode,
+      sermon,
+      currentTopicIndex,
+      isBlackout,
+      slideTheme,
+      customVerseSlide,
+      audioState: resolvedAudioState,
+      topicsSignature,
+      lastSentTopicsSignature: lastServerTopicsSigRef.current,
+      syncSeq: nextSeq,
+    });
 
     const wsSent = sendMessage({
       type: 'session:update',
       code: pairingCode,
-      patch: {
-        fixedCode: fixedChurchCode,
-        sermonId: sermon.id,
-        sermonTitle: sermon.title,
-        mainPassage: sermon.mainPassage,
-        topics: sermon.topics,
-        currentTopicIndex,
-        isBlackout,
-        slideTheme,
-        presentationAspect: sermon.presentationAspect || '16:9',
-        customVerseSlide,
-        audioState: resolvedAudioState,
-      },
+      patch,
     });
 
-    if (!wsSent) {
-      void syncRoomViaHttp(pairingCode);
+    if (wsSent) {
+      lastServerTopicsSigRef.current = topicsSignature;
+    } else {
+      void syncRoomViaHttp(undefined, false);
     }
 
     const fastSig = JSON.stringify([
@@ -677,7 +871,9 @@ export function useProjectionHost({
       isBlackout,
       slideTheme,
       sermon.presentationAspect || '16:9',
-      customVerseSlide ? `${customVerseSlide.reference}:${customVerseSlide.version}` : '',
+      customVerseSlide
+        ? `${customVerseSlide.reference}:${customVerseSlide.version}:${customVerseSlide.text.length}:${customVerseSlide.fontScale ?? 1}`
+        : '',
       resolvedAudioState
         ? `${resolvedAudioState.url}:${resolvedAudioState.isPlaying}:${resolvedAudioState.volume}:${resolvedAudioState.loop}:${resolvedAudioState.commandSeq ?? 0}`
         : '',
@@ -696,7 +892,7 @@ export function useProjectionHost({
       cloudDebounceTimerRef.current = window.setTimeout(() => {
         cloudDebounceTimerRef.current = null;
         void flushCloudSync();
-      }, 500);
+      }, 300);
     }
   }, [
     pairingCode,
@@ -849,10 +1045,13 @@ export function useProjectionDisplay(initialCode = '') {
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const pingTimerRef = useRef<number | null>(null);
+  const pongWatchdogRef = useRef<number | null>(null);
   const httpPollTimerRef = useRef<number | null>(null);
   const unsubFirestoreRef = useRef<(() => void) | null>(null);
   const activeCodeRef = useRef<string>(initialValid ? cleanInitial : '');
   const manualDisconnectRef = useRef(false);
+  const roomStateRef = useRef<ProjectionRoomSnapshot | null>(null);
+  const lastFastTransportAtRef = useRef<number>(0);
   const displayClientIdRef = useRef<string>(
     `disp-${Math.random().toString(36).slice(2, 10)}`
   );
@@ -865,6 +1064,10 @@ export function useProjectionDisplay(initialCode = '') {
     if (pingTimerRef.current) {
       window.clearInterval(pingTimerRef.current);
       pingTimerRef.current = null;
+    }
+    if (pongWatchdogRef.current) {
+      window.clearTimeout(pongWatchdogRef.current);
+      pongWatchdogRef.current = null;
     }
     if (httpPollTimerRef.current) {
       window.clearInterval(httpPollTimerRef.current);
@@ -894,6 +1097,8 @@ export function useProjectionDisplay(initialCode = '') {
       cleanupTransports();
       manualDisconnectRef.current = false;
       activeCodeRef.current = code;
+      roomStateRef.current = null;
+      lastFastTransportAtRef.current = 0;
       setConnectedCode(code);
       setConnectionStatus(isFixedTarget ? 'waiting' : 'connecting');
       setErrorMessage(null);
@@ -928,22 +1133,58 @@ export function useProjectionDisplay(initialCode = '') {
         }
       };
 
-      const applyRoomState = (nextState: ProjectionRoomSnapshot) => {
+      const applyRoomState = (
+        nextState: ProjectionRoomSnapshot,
+        transport: 'ws' | 'http' | 'firestore'
+      ) => {
         if (
           isFixedTarget &&
           nextState.sermonId === 'waiting-fixed' &&
           nextState.topics.length === 0 &&
           !nextState.customVerseSlide
         ) {
-          setRoomState(nextState);
-          setConnectionStatus('waiting');
-          setErrorMessage(null);
+          if (!roomStateRef.current || roomStateRef.current.sermonId === 'waiting-fixed') {
+            roomStateRef.current = nextState;
+            setRoomState(nextState);
+            setConnectionStatus('waiting');
+            setErrorMessage(null);
+          }
           return;
         }
+
+        const nowMs = Date.now();
+        if (transport === 'ws' || transport === 'http') {
+          lastFastTransportAtRef.current = nowMs;
+        }
+
+        const accepted = shouldAcceptIncomingRoomState(
+          roomStateRef.current,
+          nextState,
+          { transport, syncSeq: nextState.syncSeq },
+          lastFastTransportAtRef.current,
+          nowMs
+        );
+        if (!accepted) {
+          if (!hasAnyState) {
+            hasAnyState = true;
+            setConnectionStatus('connected');
+            setErrorMessage(null);
+          }
+          return;
+        }
+
         hasAnyState = true;
+        roomStateRef.current = nextState;
         setRoomState(nextState);
         setConnectionStatus('connected');
         setErrorMessage(null);
+      };
+
+      const clearDisplayPongWatchdog = () => {
+        if (pongWatchdogRef.current) {
+          window.clearTimeout(pongWatchdogRef.current);
+          pongWatchdogRef.current = null;
+        }
       };
 
       // 1. Cross-email & cross-origin real-time listener via Firestore (skip bare local 'FIXO')
@@ -962,7 +1203,7 @@ export function useProjectionDisplay(initialCode = '') {
               if (parsed) {
                 firestoreNotFound = false;
                 hasFirestoreState = true;
-                applyRoomState(parsed);
+                applyRoomState(parsed, 'firestore');
                 return;
               }
             }
@@ -984,8 +1225,8 @@ export function useProjectionDisplay(initialCode = '') {
         firestoreNotFound = true;
       }
 
-      // 2. Same-origin / LAN / Bluetooth PAN low-latency WebSocket transport
-      const openWs = (retryDelay = 1200) => {
+      // 2. Same-origin / LAN / Bluetooth PAN low-latency WebSocket transport with delta streaming
+      const openWs = (retryDelay = 400) => {
         if (manualDisconnectRef.current || activeCodeRef.current !== code) return;
 
         const ws = new WebSocket(getProjectionWsUrl());
@@ -996,21 +1237,37 @@ export function useProjectionDisplay(initialCode = '') {
             ws.close();
             return;
           }
-          ws.send(JSON.stringify({ type: 'session:join', code }));
+          ws.send(JSON.stringify({ type: 'session:join', code, supportsDelta: true }));
           if (pingTimerRef.current) window.clearInterval(pingTimerRef.current);
           pingTimerRef.current = window.setInterval(() => {
             if (ws.readyState === WebSocket.OPEN) {
+              clearDisplayPongWatchdog();
               ws.send(JSON.stringify({ type: 'ping' }));
+              pongWatchdogRef.current = window.setTimeout(() => {
+                try {
+                  ws.close();
+                } catch {}
+              }, 3500);
             }
-          }, 20000);
+          }, 10000);
         };
 
         ws.onmessage = (event) => {
+          clearDisplayPongWatchdog();
           try {
             const msg = JSON.parse(event.data);
             if (msg.type === 'session:state' && msg.state) {
               wsResolvedNotFound = false;
-              applyRoomState(msg.state);
+              applyRoomState(msg.state, 'ws');
+            } else if (msg.type === 'session:delta' && msg.delta) {
+              wsResolvedNotFound = false;
+              if (roomStateRef.current) {
+                const merged = applyProjectionDelta(roomStateRef.current, msg.delta);
+                applyRoomState(merged, 'ws');
+              } else {
+                // Edge case: received delta before initial full snapshot — request full snapshot once
+                ws.send(JSON.stringify({ type: 'session:join', code, supportsDelta: true }));
+              }
             } else if (msg.type === 'session:error') {
               wsResolvedNotFound = true;
               if (wsRef.current) {
@@ -1020,13 +1277,14 @@ export function useProjectionDisplay(initialCode = '') {
               }
               maybeShowNotFoundError();
               if (!manualDisconnectRef.current && activeCodeRef.current === code && !hasAnyState) {
-                reconnectTimerRef.current = window.setTimeout(() => openWs(3000), 3000);
+                reconnectTimerRef.current = window.setTimeout(() => openWs(2500), 2500);
               }
             }
           } catch {}
         };
 
         ws.onclose = () => {
+          clearDisplayPongWatchdog();
           if (pingTimerRef.current) {
             window.clearInterval(pingTimerRef.current);
             pingTimerRef.current = null;
@@ -1036,7 +1294,7 @@ export function useProjectionDisplay(initialCode = '') {
               setConnectionStatus('reconnecting');
             }
             reconnectTimerRef.current = window.setTimeout(
-              () => openWs(Math.min(retryDelay * 1.5, 5000)),
+              () => openWs(Math.min(retryDelay * 1.5, 4000)),
               retryDelay
             );
           }
@@ -1047,17 +1305,22 @@ export function useProjectionDisplay(initialCode = '') {
         };
       };
 
-      // 3. Same-origin HTTP lookup & automatic fallback polling (works even if WS is blocked)
+      // 3. Same-origin HTTP lookup & lightweight knownSig fallback polling whenever WS is not OPEN
       const pollSessionHttp = async () => {
         if (manualDisconnectRef.current || activeCodeRef.current !== code) return;
         const wsOpen = wsRef.current?.readyState === WebSocket.OPEN;
-        if (hasAnyState && (wsOpen || hasFirestoreState)) return;
+        if (hasAnyState && wsOpen) return;
 
         try {
+          const cachedSig = roomStateRef.current?.topicsSignature || '';
+          const qs = new URLSearchParams({
+            clientId: displayClientIdRef.current,
+          });
+          if (cachedSig && roomStateRef.current && roomStateRef.current.topics.length > 0) {
+            qs.set('knownSig', cachedSig);
+          }
           const res = await fetch(
-            `/api/projection/session/${encodeURIComponent(code)}?clientId=${encodeURIComponent(
-              displayClientIdRef.current
-            )}`
+            `/api/projection/session/${encodeURIComponent(code)}?${qs.toString()}`
           );
           if (manualDisconnectRef.current || activeCodeRef.current !== code) return;
 
@@ -1067,13 +1330,20 @@ export function useProjectionDisplay(initialCode = '') {
             return;
           }
 
-          const json = (await res.json()) as { ok?: boolean; state?: ProjectionRoomSnapshot };
+          const json = (await res.json()) as {
+            ok?: boolean;
+            state?: ProjectionRoomSnapshot & { topicsOmitted?: boolean };
+          };
           if (json?.state) {
             httpResolvedNotFound = false;
             const nextUpdated = Number(json.state.updatedAt || Date.now());
+            const resolvedState =
+              json.state.topicsOmitted && roomStateRef.current
+                ? applyProjectionDelta(roomStateRef.current, json.state)
+                : json.state;
             if (!hasAnyState || nextUpdated !== lastHttpUpdatedAt) {
               lastHttpUpdatedAt = nextUpdated;
-              applyRoomState(json.state);
+              applyRoomState(resolvedState, 'http');
             }
           }
         } catch {
@@ -1086,7 +1356,7 @@ export function useProjectionDisplay(initialCode = '') {
       void pollSessionHttp();
       httpPollTimerRef.current = window.setInterval(() => {
         void pollSessionHttp();
-      }, 2000);
+      }, 900);
     },
     [cleanupTransports]
   );
@@ -1106,6 +1376,7 @@ export function useProjectionDisplay(initialCode = '') {
   const disconnectDisplay = useCallback(() => {
     manualDisconnectRef.current = true;
     activeCodeRef.current = '';
+    roomStateRef.current = null;
     setInputCode('');
     setConnectedCode('');
     setRoomState(null);

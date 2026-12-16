@@ -186,7 +186,7 @@ export function buildStandaloneTelaoHtml(options: {
         flex-direction: column;
         justify-content: space-between;
         padding: clamp(24px, 4.2vh, 58px) clamp(24px, 4.8vw, 68px);
-        transition: background 0.3s ease;
+        transition: background 0.12s ease;
         overflow: hidden;
       }
       .stage-root.ratio-4-3 { aspect-ratio: 4 / 3; width: auto; height: 100vh; max-width: 100vw; }
@@ -543,6 +543,25 @@ export function buildStandaloneTelaoHtml(options: {
 
       let unsub = null;
       let loadedAudioUrl = '';
+      let lastBgSrc = '';
+      const preloadedBgUrls = new Set();
+
+      function preloadAdjacentSlideImages(topics, activeIdx) {
+        if (!Array.isArray(topics)) return;
+        const candidates = [activeIdx + 1, activeIdx + 2, activeIdx - 1];
+        for (const cIdx of candidates) {
+          if (cIdx < 0 || cIdx >= topics.length || cIdx === activeIdx) continue;
+          const t = topics[cIdx];
+          const emb = (t && t.slide) || {};
+          const bg = String(emb.customBackgroundUrl || (t && t.customBackgroundUrl) || '').trim();
+          if (bg && bg !== 'none' && bg !== 'solid' && !preloadedBgUrls.has(bg)) {
+            preloadedBgUrls.add(bg);
+            const preImg = new Image();
+            preImg.referrerPolicy = 'no-referrer';
+            preImg.src = bg;
+          }
+        }
+      }
 
       function normalizeCode(raw) {
         const trimmed = String(raw || '').trim();
@@ -720,17 +739,26 @@ export function buildStandaloneTelaoHtml(options: {
         const customBg = String(embedded.customBackgroundUrl || (topic && topic.customBackgroundUrl) || '').trim();
         const hasImageBg = Boolean(!isBlackout && (hasCustomVerse || (customBg && customBg !== 'none' && customBg !== 'solid')));
         if (hasImageBg) {
-          slideBgImg.referrerPolicy = 'no-referrer';
-          slideBgImg.src = hasCustomVerse ? '/assets/aistudio/Gemini_Generated_Image_7l3dsm7l3dsm7l3d_2058cbf8.jpeg' : customBg;
+          const nextBgSrc = hasCustomVerse ? '/assets/aistudio/Gemini_Generated_Image_7l3dsm7l3dsm7l3d_2058cbf8.jpeg' : customBg;
+          if (lastBgSrc !== nextBgSrc) {
+            lastBgSrc = nextBgSrc;
+            slideBgImg.referrerPolicy = 'no-referrer';
+            slideBgImg.decoding = 'sync';
+            slideBgImg.src = nextBgSrc;
+          }
           slideBgImg.style.objectFit = isOriginalSlide ? 'contain' : 'cover';
           slideBgImg.style.background = isOriginalSlide ? '#000' : hasCustomVerse ? '#fff' : '';
           slideBgImg.classList.remove('hidden');
           slideBgScrim.classList.toggle('hidden', isOriginalSlide || hasCustomVerse);
         } else {
-          slideBgImg.removeAttribute('src');
+          if (lastBgSrc) {
+            lastBgSrc = '';
+            slideBgImg.removeAttribute('src');
+          }
           slideBgImg.classList.add('hidden');
           slideBgScrim.classList.add('hidden');
         }
+        preloadAdjacentSlideImages(topics, idx);
 
         if (isBlackout) return;
 

@@ -22,6 +22,7 @@ import {
   clampVersesPerScreen,
   paginateRawScriptureText,
 } from '../utils/versePagination';
+import { getAdjacentSlideImageUrls } from '../utils/projectionDelta';
 
 export const DEFAULT_BIBLE_BACKGROUND_IMAGE =
   '/assets/aistudio/Gemini_Generated_Image_7l3dsm7l3dsm7l3d_2058cbf8.jpeg';
@@ -178,6 +179,24 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     setInternalVersePage(0);
   }, [safeIndex, resolvedSlide?.scriptureReference, versesPerScreen]);
 
+  useEffect(() => {
+    if (compact || typeof Image === 'undefined') return;
+    const urls = getAdjacentSlideImageUrls(topics, safeIndex);
+    if (fullscreenLayout) {
+      urls.push(DEFAULT_BIBLE_BACKGROUND_IMAGE);
+    }
+    const preloaded: HTMLImageElement[] = [];
+    for (const url of urls) {
+      const img = new Image();
+      img.referrerPolicy = 'no-referrer';
+      img.src = url;
+      preloaded.push(img);
+    }
+    return () => {
+      preloaded.length = 0;
+    };
+  }, [topics, safeIndex, compact, fullscreenLayout]);
+
   const activeTheme: SlideTheme =
     respectSlideTheme && resolvedSlide ? resolvedSlide.theme : slideTheme;
 
@@ -204,6 +223,10 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     ? (activeCustomBg && activeCustomBg.trim()) ||
       (isOriginalSlide ? null : resolveBackgroundImageSrc(activePreset, activeVisualStyle))
     : null;
+
+  useEffect(() => {
+    setFailedBgSrc(null);
+  }, [rawBgImageSrc]);
 
   const bgImageSrc =
     rawBgImageSrc && rawBgImageSrc !== failedBgSrc ? rawBgImageSrc : null;
@@ -934,7 +957,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
 
   return (
     <div
-      className={`relative overflow-hidden flex flex-col justify-between transition-all duration-300 ${containerPadding} ${surfaceClasses}`}
+      className={`relative overflow-hidden flex flex-col justify-between transition-colors duration-150 ${containerPadding} ${surfaceClasses}`}
     >
       {/* Background artwork photo + visual style scrim when present */}
       {!isBlackout && bgImageSrc && (
@@ -950,6 +973,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
             }
             aria-hidden={!isOriginalSlide && !customVerseSlide}
             referrerPolicy="no-referrer"
+            decoding={fullscreenLayout ? 'sync' : 'async'}
             onError={() => setFailedBgSrc(rawBgImageSrc)}
             className={`pointer-events-none absolute inset-0 h-full w-full ${
               isOriginalSlide

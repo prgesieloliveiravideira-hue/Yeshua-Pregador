@@ -136,7 +136,7 @@ export function buildReceiverLink(
   return trimmedCode ? `${base}&codigo=${encodeURIComponent(trimmedCode)}` : base;
 }
 
-function sanitizeCustomVerseSlide(
+export function sanitizeCustomVerseSlide(
   verse: CustomVerseSlide | null | undefined
 ): CustomVerseSlide | null {
   if (!verse || typeof verse !== 'object') return null;
@@ -164,7 +164,7 @@ export function generateLocalHostId(): string {
   return `host_${randomPart}`.slice(0, 48);
 }
 
-export function sanitizeProjectionRoomForFirestore(
+export function sanitizeProjectionRoomForFirestoreDetailed(
   input: {
     code: string;
     hostUid: string;
@@ -176,7 +176,7 @@ export function sanitizeProjectionRoomForFirestore(
     audioState?: ProjectionAudioState | null;
   },
   timestamps: { createdAt: unknown; updatedAt: unknown }
-): Record<string, unknown> {
+): { payload: Record<string, unknown>; hadIndexDependentTrim: boolean } {
   const code = String(input.code || '').trim();
   if (!ROOM_CODE_PATTERN.test(code)) {
     throw new Error(`Código de sala inválido para Firestore: ${code}`);
@@ -218,6 +218,7 @@ export function sanitizeProjectionRoomForFirestore(
   // Ensure inline custom backgrounds never cause Firestore's 1 MiB document limit to fail
   const workingTopics = sanitizedTopics;
   const maxRoomBytes = 820_000;
+  let hadIndexDependentTrim = false;
   if (estimateUtf8Bytes(workingTopics) > maxRoomBytes) {
     // 1. Deduplicate identical topic/slide inline dataUrls and strip non-active dataUrl backgrounds
     for (let i = 0; i < workingTopics.length; i++) {
@@ -230,16 +231,37 @@ export function sanitizeProjectionRoomForFirestore(
       if (i !== safeCurrentIdx) {
         if (typeof t.customBackgroundUrl === 'string' && t.customBackgroundUrl.startsWith('data:')) {
           delete t.customBackgroundUrl;
+          hadIndexDependentTrim = true;
         }
         if (slideObj && typeof slideObj.customBackgroundUrl === 'string' && slideObj.customBackgroundUrl.startsWith('data:')) {
           delete slideObj.customBackgroundUrl;
+          hadIndexDependentTrim = true;
         }
       }
       if (estimateUtf8Bytes(workingTopics) <= maxRoomBytes) break;
     }
   }
 
-  return buildPayload(workingTopics);
+  return {
+    payload: buildPayload(workingTopics),
+    hadIndexDependentTrim,
+  };
+}
+
+export function sanitizeProjectionRoomForFirestore(
+  input: {
+    code: string;
+    hostUid: string;
+    sermon: Sermon;
+    currentTopicIndex: number;
+    isBlackout: boolean;
+    slideTheme: SlideTheme;
+    customVerseSlide: CustomVerseSlide | null;
+    audioState?: ProjectionAudioState | null;
+  },
+  timestamps: { createdAt: unknown; updatedAt: unknown }
+): Record<string, unknown> {
+  return sanitizeProjectionRoomForFirestoreDetailed(input, timestamps).payload;
 }
 
 function extractTimestampMs(val: unknown): number {
