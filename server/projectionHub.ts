@@ -48,6 +48,7 @@ export interface HostPayload {
   audioState?: ProjectionAudioState | null;
   activeDeviceId?: string;
   controllerOnline?: boolean;
+  waitingBackgroundUrl?: string;
   supportsDelta?: boolean;
   syncSeq?: number;
   topicsSignature?: string;
@@ -448,6 +449,11 @@ export class ProjectionHub {
       connectedDisplays: existing ? existing.displays.size : 0,
       controllerOnline: payload.controllerOnline ?? true,
       ...(activeDeviceId ? { activeDeviceId } : {}),
+      ...(typeof payload.waitingBackgroundUrl === 'string' && payload.waitingBackgroundUrl.trim()
+        ? { waitingBackgroundUrl: payload.waitingBackgroundUrl.trim() }
+        : existing?.snapshot.waitingBackgroundUrl
+        ? { waitingBackgroundUrl: existing.snapshot.waitingBackgroundUrl }
+        : {}),
       updatedAt: Date.now(),
       syncSeq: nextSeq,
       topicsSignature,
@@ -543,6 +549,11 @@ export class ProjectionHub {
       connectedDisplays: existing ? Math.max(existing.displays.size, activeHttpDisplays) : 0,
       controllerOnline: payload.controllerOnline ?? true,
       ...(activeDeviceId ? { activeDeviceId } : {}),
+      ...(typeof payload.waitingBackgroundUrl === 'string' && payload.waitingBackgroundUrl.trim()
+        ? { waitingBackgroundUrl: payload.waitingBackgroundUrl.trim() }
+        : existing?.snapshot.waitingBackgroundUrl
+        ? { waitingBackgroundUrl: existing.snapshot.waitingBackgroundUrl }
+        : {}),
       updatedAt: now,
       syncSeq: nextSeq,
       topicsSignature,
@@ -660,6 +671,7 @@ export class ProjectionHub {
         | 'audioState'
         | 'activeDeviceId'
         | 'controllerOnline'
+        | 'waitingBackgroundUrl'
         | 'syncSeq'
         | 'topicsSignature'
       >
@@ -710,6 +722,10 @@ export class ProjectionHub {
       typeof patch.activeDeviceId === 'string' && patch.activeDeviceId.trim()
         ? patch.activeDeviceId.trim().slice(0, 64)
         : room.snapshot.activeDeviceId;
+    const nextWaitingBg =
+      typeof patch.waitingBackgroundUrl === 'string' && patch.waitingBackgroundUrl.trim()
+        ? patch.waitingBackgroundUrl.trim()
+        : room.snapshot.waitingBackgroundUrl;
     room.topicsSignature = nextTopicsSig;
     room.syncSeq = nextSeq;
     room.snapshot = {
@@ -736,6 +752,7 @@ export class ProjectionHub {
           ? sanitizeProjectionAudioState(patch.audioState)
           : room.snapshot.audioState ?? null,
       ...(nextDeviceId ? { activeDeviceId: nextDeviceId } : {}),
+      ...(nextWaitingBg ? { waitingBackgroundUrl: nextWaitingBg } : {}),
       controllerOnline:
         patch.controllerOnline !== undefined ? Boolean(patch.controllerOnline) : true,
       updatedAt: now,
@@ -766,6 +783,7 @@ export class ProjectionHub {
         | 'audioState'
         | 'activeDeviceId'
         | 'controllerOnline'
+        | 'waitingBackgroundUrl'
         | 'syncSeq'
         | 'topicsSignature'
       >
@@ -795,6 +813,7 @@ export class ProjectionHub {
         | 'audioState'
         | 'activeDeviceId'
         | 'controllerOnline'
+        | 'waitingBackgroundUrl'
         | 'syncSeq'
         | 'topicsSignature'
       >

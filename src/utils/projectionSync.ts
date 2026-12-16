@@ -176,6 +176,7 @@ export function sanitizeProjectionRoomForFirestoreDetailed(
     audioState?: ProjectionAudioState | null;
     activeDeviceId?: string;
     controllerOnline?: boolean;
+    waitingBackgroundUrl?: string;
   },
   timestamps: { createdAt: unknown; updatedAt: unknown }
 ): { payload: Record<string, unknown>; hadIndexDependentTrim: boolean } {
@@ -218,6 +219,9 @@ export function sanitizeProjectionRoomForFirestoreDetailed(
       : {}),
     ...(typeof input.controllerOnline === 'boolean'
       ? { controllerOnline: input.controllerOnline }
+      : {}),
+    ...(typeof input.waitingBackgroundUrl === 'string' && input.waitingBackgroundUrl.trim()
+      ? { waitingBackgroundUrl: clampString(input.waitingBackgroundUrl.trim(), 500, '') }
       : {}),
     createdAt: timestamps.createdAt,
     updatedAt: timestamps.updatedAt,
@@ -268,6 +272,7 @@ export function sanitizeProjectionRoomForFirestore(
     audioState?: ProjectionAudioState | null;
     activeDeviceId?: string;
     controllerOnline?: boolean;
+    waitingBackgroundUrl?: string;
   },
   timestamps: { createdAt: unknown; updatedAt: unknown }
 ): Record<string, unknown> {
@@ -336,6 +341,9 @@ export function firestoreDocToProjectionRoom(
     ...(typeof data.activeDeviceId === 'string' && data.activeDeviceId.trim()
       ? { activeDeviceId: data.activeDeviceId.trim() }
       : {}),
+    ...(typeof data.waitingBackgroundUrl === 'string' && data.waitingBackgroundUrl.trim()
+      ? { waitingBackgroundUrl: data.waitingBackgroundUrl.trim() }
+      : {}),
     updatedAt: extractTimestampMs(data.updatedAt),
   };
 }
@@ -355,6 +363,7 @@ const PROJECTION_ROOM_ALLOWED_KEYS = new Set([
   'audioState',
   'activeDeviceId',
   'controllerOnline',
+  'waitingBackgroundUrl',
   'createdAt',
   'updatedAt',
 ]);

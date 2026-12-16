@@ -184,6 +184,7 @@ export interface ProjectionRoomSnapshot {
   connectedDisplays: number;
   controllerOnline: boolean;
   activeDeviceId?: string;
+  waitingBackgroundUrl?: string | null;
   updatedAt: number;
   syncSeq?: number;
   topicsSignature?: string;

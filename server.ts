@@ -99,6 +99,58 @@ async function startServer() {
   const audioStorageDir = path.resolve(__dirname, '.data', 'audio');
   fs.mkdirSync(audioStorageDir, { recursive: true });
 
+  const waitingPhotoStorageDir = path.resolve(__dirname, '.data', 'waiting-photos');
+  fs.mkdirSync(waitingPhotoStorageDir, { recursive: true });
+  const uploadWaitingImage = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: 15 * 1024 * 1024,
+      files: 1,
+    },
+  });
+
+  app.post('/api/projection/waiting-photo/upload', uploadWaitingImage.single('file'), (req, res) => {
+    if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+      return res.status(400).json({ ok: false, error: 'Selecione uma imagem válida (.jpg, .png, .webp).' });
+    }
+    const ext = path.extname(req.file.originalname || '.jpg').toLowerCase();
+    if (!['.jpg', '.jpeg', '.png', '.webp'].includes(ext)) {
+      return res.status(400).json({ ok: false, error: 'Formato de imagem não suportado. Use JPG, PNG ou WebP.' });
+    }
+    const fileId = `wait-${Date.now()}-${crypto.randomUUID().slice(0, 8)}${ext}`;
+    const targetPath = path.resolve(waitingPhotoStorageDir, fileId);
+    fs.writeFileSync(targetPath, req.file.buffer);
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    return res.json({
+      ok: true,
+      url: `/api/projection/waiting-photo/${fileId}`,
+      fileId,
+    });
+  });
+
+  app.get('/api/projection/waiting-photo/:fileId', (req, res) => {
+    const fileId = String(req.params.fileId || '').trim();
+    if (!/^wait-\d+-[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/i.test(fileId)) {
+      return res.status(400).json({ ok: false, error: 'Identificador de imagem inválido.' });
+    }
+    const targetPath = path.resolve(waitingPhotoStorageDir, fileId);
+    if (!targetPath.startsWith(waitingPhotoStorageDir + path.sep) || !fs.existsSync(targetPath)) {
+      return res.status(404).json({ ok: false, error: 'Imagem de espera não encontrada.' });
+    }
+    const ext = path.extname(targetPath).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.png': 'image/png',
+      '.webp': 'image/webp',
+    };
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Content-Type', mimeMap[ext] || 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.sendFile(targetPath);
+  });
+
   app.use(express.json({ limit: '80mb' }));
 
   // Health check endpoint

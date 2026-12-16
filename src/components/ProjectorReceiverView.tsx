@@ -413,12 +413,25 @@ export const ProjectorReceiverView: React.FC<ProjectorReceiverViewProps> = ({
 
   // Fixed Local Church Standby Screen (waiting calmly before the pastor opens the sermon)
   if (isFixedMode && (connectionStatus === 'waiting' || connectionStatus === 'connecting')) {
+    const waitingBg =
+      roomState?.waitingBackgroundUrl ||
+      (() => {
+        try {
+          return localStorage.getItem('ide_app_waiting_photo_url') || '';
+        } catch {
+          return '';
+        }
+      })();
+
     return (
       <div
         data-testid="fixed-church-waiting-screen"
-        className="min-h-screen bg-[#070A10] text-slate-100 flex flex-col justify-between p-4 sm:p-8 select-none"
+        className="relative min-h-screen text-slate-100 flex flex-col justify-between p-4 sm:p-8 select-none overflow-hidden bg-[#070A10]"
+        style={waitingBg ? { backgroundImage: `url(${waitingBg})`, backgroundSize: 'cover', backgroundPosition: 'center' } : undefined}
       >
-        <div className="flex items-center justify-between max-w-4xl w-full mx-auto">
+        {waitingBg && <div className="absolute inset-0 bg-black/75 backdrop-blur-[2px] z-0" />}
+
+        <div className="relative z-10 flex items-center justify-between max-w-4xl w-full mx-auto">
           <button
             type="button"
             onClick={onExitReceiverMode}
@@ -433,7 +446,7 @@ export const ProjectorReceiverView: React.FC<ProjectorReceiverViewProps> = ({
           </span>
         </div>
 
-        <div className="my-auto max-w-xl w-full mx-auto rounded-3xl border border-amber-500/30 bg-[#0E131E] p-8 sm:p-10 shadow-2xl text-center space-y-6">
+        <div className="relative z-10 my-auto max-w-xl w-full mx-auto rounded-3xl border border-amber-500/30 bg-[#0E131E]/90 backdrop-blur-md p-8 sm:p-10 shadow-2xl text-center space-y-6">
           <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-amber-500/15 border border-amber-500/40 text-amber-400">
             <Tv className="w-8 h-8" />
           </div>
@@ -473,7 +486,7 @@ export const ProjectorReceiverView: React.FC<ProjectorReceiverViewProps> = ({
           </div>
         </div>
 
-        <div className="text-center text-xs font-mono text-slate-500">
+        <div className="relative z-10 text-center text-xs font-mono text-slate-400">
           Canal Fixo Ativo: {connectedCode}
         </div>
       </div>

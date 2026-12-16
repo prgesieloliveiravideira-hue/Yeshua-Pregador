@@ -310,6 +310,13 @@ export function useProjectionHost({
               ...patch,
               activeDeviceId: localHostIdRef.current,
               controllerOnline: true,
+              waitingBackgroundUrl: (() => {
+                try {
+                  return localStorage.getItem('ide_app_waiting_photo_url') || undefined;
+                } catch {
+                  return undefined;
+                }
+              })(),
             }),
           });
           if (res.status === 404) {
@@ -336,6 +343,13 @@ export function useProjectionHost({
               audioState: snap.audioState,
               activeDeviceId: localHostIdRef.current,
               controllerOnline: true,
+              waitingBackgroundUrl: (() => {
+                try {
+                  return localStorage.getItem('ide_app_waiting_photo_url') || undefined;
+                } catch {
+                  return undefined;
+                }
+              })(),
               topicsSignature,
               syncSeq: nextSeq,
               lightweightAck: true,
@@ -732,6 +746,13 @@ export function useProjectionHost({
           audioState: snap.audioState,
           activeDeviceId: localHostIdRef.current,
           controllerOnline: true,
+          waitingBackgroundUrl: (() => {
+            try {
+              return localStorage.getItem('ide_app_waiting_photo_url') || undefined;
+            } catch {
+              return undefined;
+            }
+          })(),
         },
         {
           createdAt: serverTimestamp(),
