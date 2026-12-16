@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { toErrorMessage, extractErrorText } from '../utils/errorMessage';
 import {
   AlertCircle,
   BookOpen,
@@ -400,7 +401,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
         setMessagePdf(loaded);
       }
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Arquivo selecionado inválido.');
+      setErrorMsg(toErrorMessage(err, 'Arquivo selecionado inválido.'));
     }
   };
 
@@ -578,9 +579,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
         setStep(3);
       } catch (err: unknown) {
         setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : 'Erro ao cruzar a apresentação com o esboço da mensagem.'
+          toErrorMessage(err, 'Erro ao cruzar a apresentação com o esboço da mensagem.')
         );
       } finally {
         setIsBusy(false);
@@ -626,10 +625,10 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
           setDraftTopics(outlinedTopics);
           setStep(3);
         } else {
-          throw new Error(data?.error || 'Falha ao processar as fotos com IA.');
+          throw new Error(extractErrorText(data?.error) || 'Falha ao processar as fotos com IA.');
         }
       } catch (err: unknown) {
-        setErrorMsg(err instanceof Error ? err.message : 'Erro ao importar por fotos.');
+        setErrorMsg(toErrorMessage(err, 'Erro ao importar por fotos.'));
       } finally {
         setIsBusy(false);
         setBusyLabel('');
@@ -846,7 +845,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
             'Chave GEMINI_API_KEY não detectada neste ambiente — slides estruturados automaticamente com os tópicos do seu esboço e estilo selecionado.';
         } else {
           throw new Error(
-            data?.error || 'Não foi possível gerar os slides com IA no momento.'
+            extractErrorText(data?.error) || 'Não foi possível gerar os slides com IA no momento.'
           );
         }
       } else {
@@ -861,9 +860,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
       setStep(4);
     } catch (err: unknown) {
       setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Falha ao conectar com a IA para gerar os slides.'
+        toErrorMessage(err, 'Falha ao conectar com a IA para gerar os slides.')
       );
     } finally {
       setIsBusy(false);

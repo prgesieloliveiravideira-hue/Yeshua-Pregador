@@ -14,7 +14,10 @@ import type { BibleVerse, BibleVersion } from '../src/types';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const BIBLE_DIR = path.resolve(__dirname, '..', 'data', 'bible');
+const BIBLE_DIR = [
+  path.resolve(__dirname, '..', 'data', 'bible'),
+  path.resolve(process.cwd(), 'data', 'bible'),
+].find((dir) => fs.existsSync(dir)) ?? path.resolve(process.cwd(), 'data', 'bible');
 
 function readBibleDatasetText(jsonFileName: string): string {
   const gzPath = path.join(BIBLE_DIR, `${jsonFileName}.gz`);

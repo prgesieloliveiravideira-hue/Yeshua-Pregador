@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { toErrorMessage } from './errorMessage';
 import type { CustomVerseSlide, Sermon, SlideTheme } from '../types';
 import {
   IDE_BT_SERVICE_UUID,
@@ -145,9 +146,7 @@ export function useBluetoothProjectionHost({
         setLastSentAt(Date.now());
       } catch (err: unknown) {
         const message =
-          err instanceof Error
-            ? err.message
-            : 'Falha ao enviar pacote Bluetooth.';
+          toErrorMessage(err, 'Falha ao enviar pacote Bluetooth.');
         setErrorMessage(message);
       }
     });

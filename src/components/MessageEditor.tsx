@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { toErrorMessage, extractErrorText } from '../utils/errorMessage';
 import {
   Plus,
   Trash2,
@@ -1287,7 +1288,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
       } | null;
 
       if (!res.ok || !data?.ok || !data.url) {
-        throw new Error(data?.error || 'Não foi possível enviar o áudio MP3.');
+        throw new Error(extractErrorText(data?.error) || 'Não foi possível enviar o áudio MP3.');
       }
 
       if (audioPreviewRef.current) {
@@ -1317,7 +1318,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
       });
     } catch (err: unknown) {
       setAudioUploadError(
-        err instanceof Error ? err.message : 'Erro ao enviar o arquivo MP3.'
+        toErrorMessage(err, 'Erro ao enviar o arquivo MP3.')
       );
     } finally {
       setIsUploadingAudio(false);
@@ -1452,7 +1453,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
 
       if (!response.ok || !data?.ok || !Array.isArray(data.slides)) {
         throw new Error(
-          data?.error || 'Não foi possível gerar os slides PowerPoint com IA.'
+          extractErrorText(data?.error) || 'Não foi possível gerar os slides PowerPoint com IA.'
         );
       }
 
@@ -1473,9 +1474,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
       );
     } catch (err: unknown) {
       setSlideGenError(
-        err instanceof Error
-          ? err.message
-          : 'Erro de comunicação ao gerar os slides com IA.'
+        toErrorMessage(err, 'Erro de comunicação ao gerar os slides com IA.')
       );
     } finally {
       setIsGeneratingSlides(false);

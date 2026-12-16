@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react';
+import { toErrorMessage, extractErrorText } from '../utils/errorMessage';
 import {
   X,
   FileUp,
@@ -352,7 +353,7 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
 
       if (!result.ok || !result.data.ok) {
         setPreview(null);
-        setErrorMessage(result.data.error || 'Não foi possível ler o arquivo selecionado.');
+        setErrorMessage(extractErrorText(result.data.error) || 'Não foi possível ler o arquivo selecionado.');
         return;
       }
 
@@ -549,7 +550,7 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
         setMessagePdf(loaded);
       }
     } catch (err: unknown) {
-      setErrorMessage(err instanceof Error ? err.message : 'Arquivo selecionado inválido.');
+      setErrorMessage(toErrorMessage(err, 'Arquivo selecionado inválido.'));
     }
   };
 
@@ -571,7 +572,7 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
         );
       }
     } catch (err: unknown) {
-      setErrorMessage(err instanceof Error ? err.message : 'Arquivo PowerPoint selecionado inválido.');
+      setErrorMessage(toErrorMessage(err, 'Arquivo PowerPoint selecionado inválido.'));
     }
   };
 
@@ -610,9 +611,7 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
       } catch (err: unknown) {
         console.error('[IDE APP][ImportOutlineModal] Erro ao ler PowerPoint pronto:', err);
         setErrorMessage(
-          err instanceof Error
-            ? err.message
-            : 'Não foi possível preparar a apresentação PowerPoint enviada.'
+          toErrorMessage(err, 'Não foi possível preparar a apresentação PowerPoint enviada.')
         );
       } finally {
         setIsImporting(false);
@@ -650,9 +649,7 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
       } catch (err: unknown) {
         console.error('[IDE APP][ImportOutlineModal] Erro ao cruzar apresentação e esboço:', err);
         setErrorMessage(
-          err instanceof Error
-            ? err.message
-            : 'Erro ao cruzar a apresentação com o esboço da mensagem.'
+          toErrorMessage(err, 'Erro ao cruzar a apresentação com o esboço da mensagem.')
         );
       } finally {
         setIsImporting(false);
@@ -693,7 +690,7 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
 
       if (!result.ok || !result.data.ok || !result.data.sermon) {
         setErrorMessage(
-          result.data.error ||
+          extractErrorText(result.data.error) ||
             (effectivePath === 'manual'
               ? 'Não foi possível preparar o documento para edição manual.'
               : 'Não foi possível estruturar o documento enviado com a IA.')

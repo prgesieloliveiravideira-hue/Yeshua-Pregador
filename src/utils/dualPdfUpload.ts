@@ -9,6 +9,7 @@ import {
   applyOriginalDeckToSermon,
   type ExtractedOriginalSlide,
 } from './originalDeckBuilder';
+import { describeApiFailure, extractErrorText } from './errorMessage';
 
 export const MAX_DUAL_PDF_CLIENT_BYTES = 50 * 1024 * 1024;
 const MAX_INLINE_MESSAGE_PDF_BYTES = 4 * 1024 * 1024;
@@ -930,7 +931,7 @@ export async function postDualPdfCrossReference(params: {
           stageLabel?: string;
           sermon?: Sermon;
           audit?: OutlineImportAudit;
-          error?: string;
+          error?: unknown;
         } | null = null;
         if (rawStatus) {
           try {
@@ -962,14 +963,13 @@ export async function postDualPdfCrossReference(params: {
           statusRes.status === 404
         ) {
           throw new Error(
-            statusData?.error || 'Falha ao cruzar a apresentação de slides com o esboço.'
+            extractErrorText(statusData?.error) || 'Falha ao cruzar a apresentação de slides com o esboço.'
           );
         }
 
         if (!statusRes.ok) {
           throw new Error(
-            statusData?.error ||
-              `Erro HTTP ${statusRes.status} ao acompanhar o cruzamento dos arquivos.`
+            describeApiFailure(statusRes.status, statusData, rawStatus, 'Falha ao acompanhar o cruzamento dos arquivos.')
           );
         }
 
@@ -1011,7 +1011,7 @@ export async function postDualPdfCrossReference(params: {
       async?: boolean;
       jobId?: string;
       stageLabel?: string;
-      error?: string;
+      error?: unknown;
       sermon?: Sermon;
       audit?: OutlineImportAudit;
     } | null = null;
@@ -1033,16 +1033,8 @@ export async function postDualPdfCrossReference(params: {
       return finalizeResult(jsonData.sermon, jsonData.audit);
     }
 
-    const previewErr = rawText
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 140);
     throw new Error(
-      jsonData?.error ||
-        (previewErr
-          ? `Erro HTTP ${jsonRes.status} ao cruzar os arquivos: ${previewErr}`
-          : `Erro HTTP ${jsonRes.status} ao cruzar os arquivos enviados.`)
+      describeApiFailure(jsonRes.status, jsonData, rawText, 'Não foi possível cruzar os arquivos enviados.')
     );
   }
 
@@ -1087,7 +1079,7 @@ export async function postDualPdfCrossReference(params: {
     async?: boolean;
     jobId?: string;
     stageLabel?: string;
-    error?: string;
+    error?: unknown;
     sermon?: Sermon;
     audit?: OutlineImportAudit;
   } | null = null;
@@ -1106,16 +1098,8 @@ export async function postDualPdfCrossReference(params: {
   }
 
   if (!formRes.ok || !formDataParsed?.ok || !formDataParsed.sermon || !formDataParsed.audit) {
-    const previewErr = formText
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 140);
     throw new Error(
-      formDataParsed?.error ||
-        (previewErr
-          ? `Erro HTTP ${formRes.status} ao cruzar os arquivos: ${previewErr}`
-          : `Erro HTTP ${formRes.status} ao cruzar os arquivos enviados.`)
+      describeApiFailure(formRes.status, formDataParsed, formText, 'Não foi possível cruzar os arquivos enviados.')
     );
   }
 
