@@ -280,7 +280,8 @@ service cloud.firestore {
         data.keys().hasOnly([
           'code', 'hostUid', 'sermonId', 'sermonTitle', 'mainPassage',
           'topics', 'currentTopicIndex', 'isBlackout', 'slideTheme',
-          'presentationAspect', 'customVerseSlide', 'audioState', 'createdAt', 'updatedAt'
+          'presentationAspect', 'customVerseSlide', 'audioState',
+          'activeDeviceId', 'controllerOnline', 'createdAt', 'updatedAt'
         ]) &&
         isValidRoomCode(data.code) && data.code == roomCode &&
         isValidId(data.hostUid) && data.hostUid.size() >= 12 &&
@@ -295,6 +296,8 @@ service cloud.firestore {
         (!('presentationAspect' in data) || (data.presentationAspect in ['16:9', '4:3', '1:1', '21:9', '16:10', '9:16'])) &&
         (!('customVerseSlide' in data) || data.customVerseSlide == null || isValidCustomVerseSlide(data.customVerseSlide)) &&
         (!('audioState' in data) || data.audioState == null || isValidProjectionAudioState(data.audioState)) &&
+        (!('activeDeviceId' in data) || (data.activeDeviceId is string && data.activeDeviceId.size() <= 64)) &&
+        (!('controllerOnline' in data) || data.controllerOnline is bool) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -498,10 +501,13 @@ service cloud.firestore {
         (!('code' in incoming()) || incoming().code == existing().code) &&
         (!('updatedAt' in incoming()) || incoming().updatedAt is timestamp) &&
         (!('audioState' in incoming()) || incoming().audioState == null || isValidProjectionAudioState(incoming().audioState)) &&
+        (!('activeDeviceId' in incoming()) || (incoming().activeDeviceId is string && incoming().activeDeviceId.size() <= 64)) &&
+        (!('controllerOnline' in incoming()) || incoming().controllerOnline is bool) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'sermonId', 'sermonTitle', 'mainPassage', 'topics',
           'currentTopicIndex', 'isBlackout', 'slideTheme',
-          'presentationAspect', 'customVerseSlide', 'audioState', 'updatedAt'
+          'presentationAspect', 'customVerseSlide', 'audioState',
+          'activeDeviceId', 'controllerOnline', 'updatedAt'
         ]);
       allow delete: if false;
     }

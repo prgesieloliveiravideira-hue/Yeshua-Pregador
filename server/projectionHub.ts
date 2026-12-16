@@ -46,6 +46,8 @@ export interface HostPayload {
   presentationAspect?: SlideAspectRatio;
   customVerseSlide?: CustomVerseSlide | null;
   audioState?: ProjectionAudioState | null;
+  activeDeviceId?: string;
+  controllerOnline?: boolean;
   supportsDelta?: boolean;
   syncSeq?: number;
   topicsSignature?: string;
@@ -295,6 +297,7 @@ export class ProjectionHub {
             audioState: snapshot.audioState,
             connectedDisplays: snapshot.connectedDisplays,
             controllerOnline: snapshot.controllerOnline,
+            activeDeviceId: snapshot.activeDeviceId,
             updatedAt: snapshot.updatedAt,
             syncSeq: room.syncSeq,
             topicsSignature: room.topicsSignature,
@@ -318,9 +321,14 @@ export class ProjectionHub {
     if (alias && isFixedChurchCode(alias) && alias !== sourceRoom.snapshot.code) {
       targets.add(alias);
     }
-    if (sourceRoom.snapshot.code !== 'FIXO') {
+    // Only mirror to generic 'FIXO' when the source itself is a fixed church session or explicitly aliased
+    if (
+      (isFixedChurchCode(sourceRoom.snapshot.code) || Boolean(alias)) &&
+      sourceRoom.snapshot.code !== 'FIXO'
+    ) {
       targets.add('FIXO');
     }
+    if (targets.size === 0) return;
 
     const now = Date.now();
     for (const targetCode of targets) {
@@ -330,8 +338,8 @@ export class ProjectionHub {
         code: targetCode,
         connectedDisplays: existing ? this.countRoomDisplays(existing, now) : 0,
         controllerOnline:
-          sourceRoom.controllers.size > 0 ||
-          (viaHttp && sourceRoom.lastHttpHostAt !== undefined) ||
+          (sourceRoom.controllers.size > 0 ||
+            (viaHttp && sourceRoom.lastHttpHostAt !== undefined)) &&
           sourceRoom.snapshot.controllerOnline,
         updatedAt: now,
         syncSeq: sourceRoom.syncSeq,
@@ -346,7 +354,7 @@ export class ProjectionHub {
         syncSeq: sourceRoom.syncSeq,
       };
       if (viaHttp) {
-        targetRoom.lastHttpHostAt = now;
+        targetRoom.lastHttpHostAt = sourceRoom.lastHttpHostAt;
       }
       targetRoom.topicsSignature = sourceRoom.topicsSignature;
       targetRoom.syncSeq = sourceRoom.syncSeq;
@@ -356,7 +364,7 @@ export class ProjectionHub {
     }
   }
 
-  private detachSocket(socket: ProjectionSocketLike): void {
+  private detachSocket(socket: ProjectionSocketLike, nextCode?: string): void {
     const membership = this.socketMembership.get(socket);
     if (!membership) return;
     this.socketMembership.delete(socket);
@@ -366,7 +374,21 @@ export class ProjectionHub {
 
     if (membership.role === 'controller') {
       room.controllers.delete(socket);
-      room.snapshot.controllerOnline = room.controllers.size > 0;
+      const hasHttpController =
+        room.lastHttpHostAt !== undefined && Date.now() - room.lastHttpHostAt < HTTP_HOST_ACTIVE_WINDOW_MS;
+      room.snapshot.controllerOnline = room.controllers.size > 0 || hasHttpController;
+      if (
+        nextCode &&
+        nextCode !== membership.code &&
+        room.controllers.size === 0 &&
+        !isFixedChurchCode(membership.code)
+      ) {
+        for (const disp of room.displays) {
+          this.socketMembership.delete(disp);
+        }
+        this.rooms.delete(membership.code);
+        return;
+      }
     } else {
       room.displays.delete(socket);
     }
@@ -376,7 +398,6 @@ export class ProjectionHub {
 
   public hostRoom(socket: ProjectionSocketLike, payload: HostPayload): ProjectionRoomSnapshot {
     this.pruneExpiredRooms();
-    this.detachSocket(socket);
 
     const normalizedPreferred = payload.preferredCode
       ? normalizePairingCode(payload.preferredCode)
@@ -384,6 +405,8 @@ export class ProjectionHub {
     const code = isValidPairingCode(normalizedPreferred)
       ? normalizedPreferred
       : this.generateCode();
+
+    this.detachSocket(socket, code);
 
     const normalizedFixed = payload.fixedCode
       ? normalizePairingCode(payload.fixedCode)
@@ -395,6 +418,10 @@ export class ProjectionHub {
     const sermonId = String(payload.sermonId || 'sermon-live');
     const sermonTitle = String(payload.sermonTitle || 'Mensagem no Púlpito');
     const mainPassage = String(payload.mainPassage || '');
+    const activeDeviceId =
+      typeof payload.activeDeviceId === 'string' && payload.activeDeviceId.trim()
+        ? payload.activeDeviceId.trim().slice(0, 64)
+        : existing?.snapshot.activeDeviceId;
     const topicsSignature =
       typeof payload.topicsSignature === 'string' && payload.topicsSignature
         ? payload.topicsSignature
@@ -419,7 +446,8 @@ export class ProjectionHub {
       customVerseSlide: payload.customVerseSlide ?? null,
       audioState: sanitizeProjectionAudioState(payload.audioState),
       connectedDisplays: existing ? existing.displays.size : 0,
-      controllerOnline: true,
+      controllerOnline: payload.controllerOnline ?? true,
+      ...(activeDeviceId ? { activeDeviceId } : {}),
       updatedAt: Date.now(),
       syncSeq: nextSeq,
       topicsSignature,
@@ -434,7 +462,7 @@ export class ProjectionHub {
       syncSeq: nextSeq,
     };
 
-    room.fixedAliasCode = fixedAliasCode || room.fixedAliasCode;
+    room.fixedAliasCode = fixedAliasCode;
     room.topicsSignature = topicsSignature;
     room.syncSeq = nextSeq;
     room.snapshot = snapshot;
@@ -495,6 +523,11 @@ export class ProjectionHub {
           });
     const nextSeq = Math.max((existing?.syncSeq || 0) + 1, Number(payload.syncSeq) || 0);
 
+    const activeDeviceId =
+      typeof payload.activeDeviceId === 'string' && payload.activeDeviceId.trim()
+        ? payload.activeDeviceId.trim().slice(0, 64)
+        : existing?.snapshot.activeDeviceId;
+
     const snapshot: ProjectionRoomSnapshot = {
       code,
       sermonId,
@@ -508,7 +541,8 @@ export class ProjectionHub {
       customVerseSlide: payload.customVerseSlide ?? null,
       audioState: sanitizeProjectionAudioState(payload.audioState),
       connectedDisplays: existing ? Math.max(existing.displays.size, activeHttpDisplays) : 0,
-      controllerOnline: true,
+      controllerOnline: payload.controllerOnline ?? true,
+      ...(activeDeviceId ? { activeDeviceId } : {}),
       updatedAt: now,
       syncSeq: nextSeq,
       topicsSignature,
@@ -522,8 +556,8 @@ export class ProjectionHub {
       topicsSignature,
       syncSeq: nextSeq,
     };
-    room.fixedAliasCode = fixedAliasCode || room.fixedAliasCode;
-    room.lastHttpHostAt = now;
+    room.fixedAliasCode = fixedAliasCode;
+    room.lastHttpHostAt = payload.controllerOnline === false ? undefined : now;
     room.topicsSignature = topicsSignature;
     room.syncSeq = nextSeq;
     room.snapshot = snapshot;
@@ -624,6 +658,8 @@ export class ProjectionHub {
         | 'presentationAspect'
         | 'customVerseSlide'
         | 'audioState'
+        | 'activeDeviceId'
+        | 'controllerOnline'
         | 'syncSeq'
         | 'topicsSignature'
       >
@@ -668,8 +704,12 @@ export class ProjectionHub {
     const nextSeq = Math.max(room.syncSeq + 1, Number(patch.syncSeq) || 0);
     const now = Date.now();
     if (viaHttp) {
-      room.lastHttpHostAt = now;
+      room.lastHttpHostAt = patch.controllerOnline === false ? undefined : now;
     }
+    const nextDeviceId =
+      typeof patch.activeDeviceId === 'string' && patch.activeDeviceId.trim()
+        ? patch.activeDeviceId.trim().slice(0, 64)
+        : room.snapshot.activeDeviceId;
     room.topicsSignature = nextTopicsSig;
     room.syncSeq = nextSeq;
     room.snapshot = {
@@ -695,7 +735,9 @@ export class ProjectionHub {
         patch.audioState !== undefined
           ? sanitizeProjectionAudioState(patch.audioState)
           : room.snapshot.audioState ?? null,
-      controllerOnline: true,
+      ...(nextDeviceId ? { activeDeviceId: nextDeviceId } : {}),
+      controllerOnline:
+        patch.controllerOnline !== undefined ? Boolean(patch.controllerOnline) : true,
       updatedAt: now,
       syncSeq: nextSeq,
       topicsSignature: nextTopicsSig,
@@ -722,6 +764,8 @@ export class ProjectionHub {
         | 'presentationAspect'
         | 'customVerseSlide'
         | 'audioState'
+        | 'activeDeviceId'
+        | 'controllerOnline'
         | 'syncSeq'
         | 'topicsSignature'
       >
@@ -749,6 +793,8 @@ export class ProjectionHub {
         | 'presentationAspect'
         | 'customVerseSlide'
         | 'audioState'
+        | 'activeDeviceId'
+        | 'controllerOnline'
         | 'syncSeq'
         | 'topicsSignature'
       >
@@ -790,6 +836,53 @@ export class ProjectionHub {
     });
   }
 
+  public stopRoom(rawCode: string, deviceId?: string): boolean {
+    const code = normalizePairingCode(rawCode);
+    const room = this.rooms.get(code);
+    if (!room) return false;
+    const cleanDevice = typeof deviceId === 'string' ? deviceId.trim() : '';
+
+    if (isFixedChurchCode(code)) {
+      if (cleanDevice && room.snapshot.activeDeviceId && room.snapshot.activeDeviceId !== cleanDevice) {
+        return false;
+      }
+      room.lastHttpHostAt = undefined;
+      for (const ctrl of room.controllers) {
+        this.socketMembership.delete(ctrl);
+      }
+      room.controllers.clear();
+      room.syncSeq += 1;
+      room.snapshot = {
+        ...room.snapshot,
+        controllerOnline: false,
+        activeDeviceId: undefined,
+        updatedAt: Date.now(),
+        syncSeq: room.syncSeq,
+      };
+      this.mirrorToFixedTargets(room, false, room.fixedAliasCode);
+      this.broadcastRoom(room);
+      return true;
+    }
+
+    for (const sock of room.controllers) {
+      this.socketMembership.delete(sock);
+    }
+    for (const sock of room.displays) {
+      this.sendJson(sock, {
+        type: 'session:error',
+        error: 'A apresentação desta sala foi encerrada pelo pregador.',
+      });
+      this.socketMembership.delete(sock);
+    }
+    this.rooms.delete(code);
+    return true;
+  }
+
+  public countActiveRooms(): number {
+    this.pruneExpiredRooms();
+    return this.rooms.size;
+  }
+
   public disconnect(socket: ProjectionSocketLike): void {
     this.detachSocket(socket);
   }
@@ -822,6 +915,14 @@ export class ProjectionHub {
       }
       case 'session:regenerate': {
         this.regenerateCode(socket, String(msg.oldCode || ''), msg.payload || {});
+        break;
+      }
+      case 'session:stop': {
+        const membership = this.socketMembership.get(socket);
+        const targetCode = String(msg.code || membership?.code || '');
+        if (targetCode) {
+          this.stopRoom(targetCode, typeof msg.deviceId === 'string' ? msg.deviceId : undefined);
+        }
         break;
       }
       case 'ping': {

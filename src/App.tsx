@@ -27,10 +27,16 @@ import { AccountView } from './components/AccountView';
 import { DriveConfirmModal, type DriveConfirmAction } from './components/DriveConfirmModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ProjectorReceiverView } from './components/ProjectorReceiverView';
+import { PresentationLaunchModal } from './components/PresentationLaunchModal';
 import { DEFAULT_SERMONS } from './data/defaultSermons';
 import { parseScriptureReference } from './data/bibleData';
 import { fetchBibleChapter } from './utils/bibleClient';
 import { useProjectionHost } from './utils/projectionClient';
+import {
+  shouldOpenModalBeforePresenting,
+  summarizeRoomStatus,
+  type FixedRoomOccupancyInfo,
+} from './utils/projectionSessionRules';
 import {
   isValidProjectionRoomCode,
   normalizeProjectionCode,
@@ -131,7 +137,6 @@ import {
   EyeOff,
   X,
   Bluetooth,
-  BluetoothConnected,
   Send,
   FileUp,
   AlertCircle,
@@ -146,6 +151,9 @@ import {
   Pause,
   Volume2,
   Repeat,
+  Hash,
+  Power,
+  ChevronDown,
 } from 'lucide-react';
 
 function readUrlReceiverParams(): { isReceiver: boolean; code: string } {
@@ -328,7 +336,19 @@ function PreacherConsoleApp({
   });
   const [customVerseSlide, setCustomVerseSlide] = useState<CustomVerseSlide | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [transmissionMode, setTransmissionMode] = useState<'online' | 'bluetooth'>('online');
+  const [showAdvancedTelaoTools, setShowAdvancedTelaoTools] = useState(false);
+  const [launchModalState, setLaunchModalState] = useState<{
+    mode: 'choose' | 'fixed-conflict';
+    sermon: Sermon | null;
+    enterPulpitAfter: boolean;
+    conflict: FixedRoomOccupancyInfo | null;
+  } | null>(null);
+
+  useEffect(() => {
+    try {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    } catch {}
+  }, [activeTab]);
   const [backgroundAssets, setBackgroundAssets] = useState<SlideBackgroundAsset[]>(() =>
     loadStoredBackgrounds()
   );
@@ -454,6 +474,7 @@ function PreacherConsoleApp({
   const defaultSermonIds = useMemo(() => new Set(DEFAULT_SERMONS.map((s) => s.id)), []);
 
   const {
+    transmissionTarget,
     pairingCode,
     fixedChurchCode,
     isSocketConnected,
@@ -467,6 +488,9 @@ function PreacherConsoleApp({
     recheckPublicUrl,
     retryCloudSync,
     downloadStandaloneTelaoFile,
+    startFixedTransmission,
+    startCodeTransmission,
+    stopTransmission,
     regenerateCode,
     receiverBaseUrl,
     receiverDirectUrl,
@@ -485,7 +509,7 @@ function PreacherConsoleApp({
   });
 
   const bluetooth = useBluetoothProjectionHost({
-    code: pairingCode,
+    code: transmissionTarget === 'fixed' ? fixedChurchCode : pairingCode,
     sermon: activeSermon,
     currentTopicIndex,
     slideTheme,
@@ -1033,10 +1057,66 @@ function PreacherConsoleApp({
     setTotalSeconds(mins * 60);
   };
 
+  const handleRequestFixedTransmission = async (opts?: {
+    enterPulpitOnSuccess?: boolean;
+    targetSermon?: Sermon | null;
+    forceTakeover?: boolean;
+  }) => {
+    const result = await startFixedTransmission(Boolean(opts?.forceTakeover));
+    if (result.ok) {
+      if (opts?.enterPulpitOnSuccess) {
+        const target = opts.targetSermon || activeSermon;
+        if (target) {
+          setActiveSermonId(target.id);
+          setTotalSeconds((target.targetTotalMinutes || 35) * 60);
+          setCurrentTopicIndex(0);
+        }
+        setIsPulpitActive(true);
+      }
+      setLaunchModalState(null);
+      return;
+    }
+
+    setLaunchModalState({
+      mode: 'fixed-conflict',
+      sermon: opts?.targetSermon ?? activeSermon ?? null,
+      enterPulpitAfter: Boolean(opts?.enterPulpitOnSuccess),
+      conflict: result.conflict,
+    });
+  };
+
+  const handleConfirmCodeTransmission = (
+    enterPulpitAfter: boolean,
+    targetSermon?: Sermon | null
+  ) => {
+    startCodeTransmission();
+    if (enterPulpitAfter) {
+      const target = targetSermon || activeSermon;
+      if (target) {
+        setActiveSermonId(target.id);
+        setTotalSeconds((target.targetTotalMinutes || 35) * 60);
+        setCurrentTopicIndex(0);
+      }
+      setIsPulpitActive(true);
+    }
+    setLaunchModalState(null);
+  };
+
   const handleEnterPulpitWithSermon = (sermon: Sermon) => {
     setActiveSermonId(sermon.id);
     setTotalSeconds((sermon.targetTotalMinutes || 35) * 60);
     setCurrentTopicIndex(0);
+
+    if (shouldOpenModalBeforePresenting(transmissionTarget)) {
+      setLaunchModalState({
+        mode: 'choose',
+        sermon,
+        enterPulpitAfter: true,
+        conflict: null,
+      });
+      return;
+    }
+
     setIsPulpitActive(true);
   };
 
@@ -2096,7 +2176,11 @@ function PreacherConsoleApp({
           sermon={activeSermon}
           currentTopicIndex={currentTopicIndex}
           onSelectTopicIndex={handleSelectTopicAndClearVerse}
-          onExitPulpit={() => setIsPulpitActive(false)}
+          onExitPulpit={() => {
+            stopTransmission();
+            setIsProjectionOpen(false);
+            setIsPulpitActive(false);
+          }}
           elapsedSeconds={elapsedSeconds}
           totalSeconds={totalSeconds}
           isRunning={isRunning}
@@ -2126,6 +2210,12 @@ function PreacherConsoleApp({
           onAdjustAudioVolume={handleAdjustAudioVolume}
           onSetAudioVolume={handleSetAudioVolume}
           onToggleAudioLoop={handleToggleAudioLoop}
+          transmissionTarget={transmissionTarget}
+          onStartFixedTransmission={() =>
+            void handleRequestFixedTransmission({ enterPulpitOnSuccess: false })
+          }
+          onStartCodeTransmission={() => startCodeTransmission()}
+          onStopTransmission={stopTransmission}
         />
         <SlideProjectionModal
           isOpen={isProjectionOpen}
@@ -2142,6 +2232,9 @@ function PreacherConsoleApp({
           receiverBaseUrl={receiverBaseUrl}
           receiverDirectUrl={receiverDirectUrl}
           publicReceiverDirectUrl={publicReceiverDirectUrl}
+          fixedChurchCode={fixedChurchCode}
+          fixedChurchReceiverUrl={fixedChurchReceiverUrl}
+          publicFixedChurchReceiverUrl={publicFixedChurchReceiverUrl}
           isDevHost={isDevHost}
           publicUrlReachable={publicUrlReachable}
           onDownloadStandaloneHtml={downloadStandaloneTelaoFile}
@@ -2167,6 +2260,35 @@ function PreacherConsoleApp({
           onAdjustAudioVolume={handleAdjustAudioVolume}
           onSetAudioVolume={handleSetAudioVolume}
           onToggleAudioLoop={handleToggleAudioLoop}
+          onQuickUploadAudio={handleQuickUploadPresentationAudio}
+          transmissionTarget={transmissionTarget}
+          onStartFixedTransmission={() =>
+            void handleRequestFixedTransmission({ enterPulpitOnSuccess: false })
+          }
+          onStartCodeTransmission={() => startCodeTransmission()}
+          onStopTransmission={stopTransmission}
+        />
+        <PresentationLaunchModal
+          isOpen={launchModalState !== null}
+          mode={launchModalState?.mode || 'choose'}
+          sermon={launchModalState?.sermon || activeSermon}
+          conflict={launchModalState?.conflict || null}
+          allowSkipTelao={false}
+          onChooseFixed={() =>
+            handleRequestFixedTransmission({
+              enterPulpitOnSuccess: false,
+              targetSermon: launchModalState?.sermon,
+            })
+          }
+          onConfirmFixedTakeover={() =>
+            handleRequestFixedTransmission({
+              enterPulpitOnSuccess: false,
+              targetSermon: launchModalState?.sermon,
+              forceTakeover: true,
+            })
+          }
+          onChooseCode={() => handleConfirmCodeTransmission(false, launchModalState?.sermon)}
+          onCancel={() => setLaunchModalState(null)}
         />
         <SlideStyleModal
           isOpen={slideStyleModalIndex !== null}
@@ -2435,132 +2557,362 @@ function PreacherConsoleApp({
           />
         )}
 
-        {/* Tab 4: Projection / Slide Manager */}
-        {activeTab === 'projection' && (
-          <div className="mx-auto max-w-5xl px-4 sm:px-6 py-6 space-y-6">
-            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E5E0D5] dark:border-slate-800 pb-5">
-              <div>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('home')}
-                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-stone-500 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white mb-2"
-                >
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                  <span>Voltar ao Início</span>
-                </button>
-                <span className="block text-[11px] font-bold uppercase tracking-wider text-[#B8860B] dark:text-amber-400">
-                  Telão Público · Link com Código ou Bluetooth
-                </span>
-                <h2 className="font-display text-2xl font-bold text-stone-900 dark:text-white">
-                  Projeção ao Vivo via Link Público ou Bluetooth
-                </h2>
-                <p className="text-xs text-stone-500 dark:text-slate-400">
-                  Qualquer e-mail, aparelho ou navegador abre o link público com o código de 6 dígitos (ou via Bluetooth) sem precisar de login
-                </p>
-              </div>
+        {/* Tab 4: Projection / Slide Manager (Clean 2-Mode Setup) */}
+        {activeTab === 'projection' && (() => {
+          const roomSummary = summarizeRoomStatus({
+            target: transmissionTarget,
+            pairingCode,
+            connectedDisplays,
+            cloudRelayActive,
+            isSocketConnected,
+          });
+          const resolvedFixedUrl = publicFixedChurchReceiverUrl || fixedChurchReceiverUrl;
+          const resolvedCodeUrl = publicReceiverDirectUrl || receiverDirectUrl;
 
-              <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setSlideStyleModalIndex(currentTopicIndex)}
-                  className="flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-50 dark:bg-amber-500/15 px-3.5 py-2.5 text-xs font-bold text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-500/25 transition-colors"
-                >
-                  <Palette className="w-4 h-4 shrink-0" />
-                  <span>Fundos &amp; Texto</span>
-                </button>
-
-                <div
-                  className="inline-flex items-center gap-1 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800/90 px-2 py-1.5 text-xs"
-                  title="Tamanho do texto no slide"
-                >
+          return (
+            <div className="mx-auto max-w-5xl px-4 sm:px-6 py-6 space-y-6">
+              {/* Clean Header */}
+              <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E5E0D5] dark:border-slate-800 pb-4">
+                <div>
                   <button
                     type="button"
-                    onClick={() => handleAdjustActiveFontScale(-0.1)}
-                    className="p-1 rounded-lg hover:bg-stone-100 dark:hover:bg-slate-700 text-stone-700 dark:text-slate-200"
-                    aria-label="Diminuir texto do slide"
+                    onClick={() => setActiveTab('home')}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-stone-500 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white mb-1.5"
                   >
-                    <Minus className="w-3.5 h-3.5" />
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Voltar ao Início</span>
                   </button>
-                  <span className="font-mono text-[11px] font-bold text-stone-700 dark:text-slate-200 min-w-[38px] text-center tabular-nums">
-                    {Math.round(activeSlideFontScale * 100)}%
+                  <h2 className="font-display text-2xl font-bold text-stone-900 dark:text-white">
+                    Configurar Telão
+                  </h2>
+                  <p className="text-xs text-stone-500 dark:text-slate-400 mt-0.5">
+                    Use o Telão Fixo na sua igreja ou gere um código único na hora de apresentar em outros locais.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onEnterReceiverMode()}
+                    className="flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800/90 px-3.5 py-2 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
+                  >
+                    <MonitorPlay className="w-4 h-4 text-[#D99B00]" />
+                    <span>Receber neste PC</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsProjectionOpen(true)}
+                    className="flex items-center gap-1.5 rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-4 py-2 text-xs font-bold text-stone-950 active:scale-95 transition-all shadow-sm"
+                  >
+                    <Tv className="w-4 h-4" />
+                    <span>Prévia do Telão</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Single Live Status Strip */}
+              <div
+                data-testid="projection-status-strip"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] px-4 py-3 text-xs"
+              >
+                <div className="flex items-center gap-2.5">
+                  <span
+                    className={`h-2.5 w-2.5 rounded-full ${
+                      transmissionTarget === 'fixed'
+                        ? 'bg-emerald-500'
+                        : transmissionTarget === 'code'
+                        ? 'bg-amber-400'
+                        : 'bg-stone-300 dark:bg-slate-600'
+                    }`}
+                  />
+                  <span className="font-semibold text-stone-800 dark:text-slate-100">
+                    {roomSummary.label}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => handleAdjustActiveFontScale(0.1)}
-                    className="p-1 rounded-lg hover:bg-stone-100 dark:hover:bg-slate-700 text-stone-700 dark:text-slate-200"
-                    aria-label="Aumentar texto do slide"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => openAiWizard('active-sermon')}
-                  className="flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 px-4 py-2.5 text-xs font-bold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 transition-colors"
-                >
-                  <Sparkles className="w-4 h-4 shrink-0" />
-                  <span>Criar Slides IA</span>
-                </button>
-
-                <button
-                  onClick={() => onEnterReceiverMode()}
-                  className="flex items-center gap-2 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800/90 px-4 py-2.5 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
-                >
-                  <MonitorPlay className="w-4 h-4 text-[#D99B00]" />
-                  <span>Parear este PC com Celular / Tablet</span>
-                </button>
-
-                <button
-                  onClick={() => setIsProjectionOpen(true)}
-                  className="flex items-center gap-2 rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-5 py-2.5 text-xs font-bold text-stone-950 active:scale-95 transition-all shadow-sm"
-                >
-                  <Tv className="w-4 h-4" />
-                  <span>Abrir Prévia do Telão</span>
-                </button>
+                {transmissionTarget !== 'none' && (
+                  <button
+                    type="button"
+                    data-testid="stop-transmission-btn"
+                    onClick={stopTransmission}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-500/20 transition-colors"
+                  >
+                    <Power className="w-3.5 h-3.5" />
+                    <span>Encerrar Transmissão</span>
+                  </button>
+                )}
               </div>
-            </div>
 
-            {/* Real-Time Multi-Device Pairing Control Card */}
-            <div className="rounded-2xl border border-[#E5E0D5] dark:border-amber-500/30 bg-white dark:bg-[#111722] p-5 sm:p-6 shadow-sm space-y-5">
-              {/* Transmission Channel Tabs */}
-              <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-3 border-b border-[#EFECE4] dark:border-slate-800 pb-4">
-                <div className="grid grid-cols-2 sm:inline-flex items-center gap-1 rounded-xl bg-[#FAF8F4] dark:bg-slate-900 p-1 border border-[#E5E0D5] dark:border-slate-800 text-xs font-semibold w-full sm:w-auto">
-                  <button
-                    type="button"
-                    onClick={() => setTransmissionMode('online')}
-                    className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 sm:px-3 py-2 transition-colors whitespace-nowrap ${
-                      transmissionMode === 'online'
-                        ? 'bg-[#F5B700] text-stone-950 font-bold'
-                        : 'text-stone-500 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white'
-                    }`}
-                  >
-                    <Wifi className="w-3.5 h-3.5 shrink-0" />
-                    <span className="sm:hidden">Online / PAN</span>
-                    <span className="hidden sm:inline">Online / PAN (Código)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTransmissionMode('bluetooth')}
-                    className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 sm:px-3 py-2 transition-colors whitespace-nowrap ${
-                      transmissionMode === 'bluetooth'
-                        ? 'bg-sky-500 text-slate-950 font-bold'
-                        : 'text-stone-500 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white'
-                    }`}
-                  >
-                    <Bluetooth className="w-3.5 h-3.5 shrink-0" />
-                    <span className="sm:hidden">Bluetooth BLE</span>
-                    <span className="hidden sm:inline">Bluetooth Direto (BLE)</span>
-                  </button>
+              {/* Two Clean Mode Cards: 1) Telão Fixo vs 2) Por Código */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                {/* 1. Telão Fixo da Igreja Local */}
+                <div
+                  data-testid="fixed-church-link-card"
+                  className={`rounded-2xl border p-5 flex flex-col justify-between gap-4 transition-colors ${
+                    transmissionTarget === 'fixed'
+                      ? 'border-emerald-500 bg-emerald-50/75 dark:bg-emerald-950/25 shadow-sm'
+                      : 'border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722]'
+                  }`}
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                          <Tv className="w-4 h-4" />
+                        </span>
+                        <div>
+                          <h3 className="font-display text-base font-bold text-stone-900 dark:text-white">
+                            1. Telão Fixo da Igreja
+                          </h3>
+                          <p className="text-xs text-stone-500 dark:text-slate-400">
+                            Link permanente para deixar salvo no PC ou Smart TV da igreja local.
+                          </p>
+                        </div>
+                      </div>
+                      {transmissionTarget === 'fixed' && (
+                        <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white shrink-0">
+                          <Check className="w-3 h-3" />
+                          <span>Ativo</span>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-950 px-3 py-2 text-xs">
+                      <LinkIcon className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <code
+                        data-testid="fixed-church-link-url"
+                        className="flex-1 font-mono text-stone-700 dark:text-slate-200 truncate"
+                      >
+                        {resolvedFixedUrl}
+                      </code>
+                      <button
+                        type="button"
+                        data-testid="copy-fixed-church-link-btn"
+                        onClick={() => handleCopyPairingValue('fixedLink', resolvedFixedUrl)}
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 text-[11px] font-bold text-white transition-colors shrink-0"
+                      >
+                        {copiedKey === 'fixedLink' ? (
+                          <Check className="w-3 h-3" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        <span>{copiedKey === 'fixedLink' ? 'Copiado' : 'Copiar'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    {transmissionTarget === 'fixed' ? (
+                      <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                        Transmitindo exclusivamente no Telão Fixo.
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid="activate-fixed-transmission-btn"
+                        onClick={() =>
+                          void handleRequestFixedTransmission({ enterPulpitOnSuccess: false })
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs font-bold text-white transition-colors"
+                      >
+                        <Tv className="w-3.5 h-3.5" />
+                        <span>Transmitir no Telão Fixo</span>
+                      </button>
+                    )}
+
+                    <div className="flex items-center gap-1.5">
+                      <a
+                        href={fixedChurchReceiverUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-testid="open-fixed-church-link-btn"
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-emerald-500 transition-colors"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Abrir</span>
+                      </a>
+                      <button
+                        type="button"
+                        data-testid="download-fixed-standalone-telao"
+                        onClick={() => downloadStandaloneTelaoFile('fixed')}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-emerald-500 transition-colors"
+                        title="Baixar arquivo único .html para a igreja local"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>.html</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
-                {/* Global Slide Theme & Blackout Controls */}
-                <div className="flex flex-wrap items-center gap-3">
-                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-stone-500 dark:text-slate-400">
-                    <span>Tema:</span>
+                {/* 2. Apresentação por Código (Outros Lugares) */}
+                <div
+                  data-testid="code-transmission-card"
+                  className={`rounded-2xl border p-5 flex flex-col justify-between gap-4 transition-colors ${
+                    transmissionTarget === 'code'
+                      ? 'border-[#F5B700] bg-[#FDF8EC] dark:bg-amber-500/10 shadow-sm'
+                      : 'border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722]'
+                  }`}
+                >
+                  <div className="space-y-3">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#F5B700]/20 text-[#9C6F00] dark:text-[#F5B700]">
+                          <Hash className="w-4 h-4" />
+                        </span>
+                        <div>
+                          <h3 className="font-display text-base font-bold text-stone-900 dark:text-white">
+                            2. Por Código (Outras Igrejas)
+                          </h3>
+                          <p className="text-xs text-stone-500 dark:text-slate-400">
+                            O código exclusivo só é gerado quando você iniciar a apresentação.
+                          </p>
+                        </div>
+                      </div>
+                      {transmissionTarget === 'code' && pairingCode && (
+                        <span className="inline-flex items-center gap-1 rounded-lg bg-[#F5B700] px-2.5 py-1 font-mono text-[11px] font-bold text-stone-950 shrink-0">
+                          {pairingCode}
+                        </span>
+                      )}
+                    </div>
+
+                    {transmissionTarget === 'code' && pairingCode ? (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-slate-950 px-3.5 py-2.5">
+                          <span
+                            data-testid="host-pairing-code"
+                            className="font-mono text-2xl font-extrabold tracking-[0.2em] text-[#B8860B] dark:text-[#F5B700] tabular-nums"
+                          >
+                            {pairingCode}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleCopyPairingValue('code', pairingCode)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700]"
+                            >
+                              {copiedKey === 'code' ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-500" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              <span>{copiedKey === 'code' ? 'Copiado' : 'Copiar'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={regenerateCode}
+                              className="p-1.5 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white"
+                              title="Gerar novo código"
+                              aria-label="Gerar novo código"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-slate-950 px-3 py-2 text-xs">
+                          <LinkIcon className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
+                          <code
+                            data-testid="receiver-public-link"
+                            className="flex-1 font-mono text-stone-700 dark:text-slate-200 truncate"
+                          >
+                            {resolvedCodeUrl}
+                          </code>
+                          <button
+                            type="button"
+                            data-testid="copy-shared-room-link-btn"
+                            onClick={() => handleCopyPairingValue('link', resolvedCodeUrl)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-[#F5B700] hover:bg-[#E5A900] px-2.5 py-1 text-[11px] font-bold text-stone-950 shrink-0"
+                          >
+                            {copiedKey === 'link' ? (
+                              <Check className="w-3 h-3" />
+                            ) : (
+                              <Copy className="w-3 h-3" />
+                            )}
+                            <span>{copiedKey === 'link' ? 'Copiado' : 'Copiar'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="rounded-xl border border-dashed border-[#E5E0D5] dark:border-slate-800 bg-[#FAF8F4]/70 dark:bg-slate-950/60 px-3.5 py-3 text-xs text-stone-500 dark:text-slate-400">
+                        Nenhuma sala aberta agora. Clique abaixo para gerar o código ou escolha ao iniciar a pregação.
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    {transmissionTarget === 'code' ? (
+                      <span className="text-xs font-semibold text-[#9C6F00] dark:text-[#F5B700]">
+                        Passe o código acima para a mesa de projeção.
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid="activate-code-transmission-btn"
+                        onClick={() => startCodeTransmission()}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-4 py-2 text-xs font-bold text-stone-950 transition-colors"
+                      >
+                        <Hash className="w-3.5 h-3.5" />
+                        <span>Gerar Código Agora</span>
+                      </button>
+                    )}
+
+                    <div className="flex items-center gap-1.5">
+                      {transmissionTarget === 'code' && (
+                        <a
+                          href={receiverDirectUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Abrir</span>
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="download-standalone-telao"
+                        onClick={() => downloadStandaloneTelaoFile('temporary')}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
+                        title="Baixar arquivo único .html para digitar código em qualquer navegador"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>.html</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {cloudRelayError && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-200"
+                >
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <AlertCircle className="w-4 h-4 text-rose-500 dark:text-rose-400 shrink-0" />
+                    <span>{cloudRelayError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void retryCloudSync()}
+                    className="rounded-lg border border-rose-400/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-100 hover:bg-rose-500/25 transition-colors shrink-0"
+                  >
+                    Tentar Novamente
+                  </button>
+                </div>
+              )}
+
+              {/* Compact Visual, Audio & Advanced Strip */}
+              <div className="rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="text-stone-500 dark:text-slate-400">Tema:</span>
                     {(['noir', 'gold', 'minimal', 'warm'] as const).map((thm) => (
                       <button
                         key={thm}
+                        type="button"
                         onClick={() => handleChangeSlideTheme(thm)}
                         className={`rounded-lg px-2.5 py-1 capitalize transition-colors ${
                           slideTheme === thm
@@ -2573,123 +2925,163 @@ function PreacherConsoleApp({
                     ))}
                   </div>
 
-                  {customVerseSlide && (
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
-                      onClick={() => setCustomVerseSlide(null)}
-                      className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-700 dark:text-amber-300"
+                      type="button"
+                      onClick={() => setSlideStyleModalIndex(currentTopicIndex)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700]"
                     >
-                      <X className="w-3.5 h-3.5" />
-                      <span>Limpar ({customVerseSlide.reference})</span>
+                      <Palette className="w-3.5 h-3.5 text-[#D99B00]" />
+                      <span>Fundos</span>
                     </button>
-                  )}
 
-                  <button
-                    onClick={() => setIsBlackout((prev) => !prev)}
-                    className={`flex items-center gap-1.5 rounded-lg border px-3.5 py-1.5 text-xs font-semibold transition-colors ${
-                      isBlackout
-                        ? 'border-rose-500 bg-rose-500/15 text-rose-600 dark:text-rose-300'
-                        : 'border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 text-stone-700 dark:text-slate-200'
-                    }`}
-                  >
-                    {isBlackout ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-                    <span>{isBlackout ? 'Restaurar Telão' : 'Blackout Ao Vivo'}</span>
-                  </button>
-                </div>
-              </div>
-
-              <div
-                data-testid="projection-tab-audio-bar"
-                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] dark:border-amber-500/30 bg-[#FAF8F4] dark:bg-slate-900/70 px-4 py-2.5 text-xs"
-              >
-                {projectionAudioState ? (
-                  <>
-                    <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                    <div
+                      className="inline-flex items-center gap-0.5 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 px-1.5 py-1 text-xs"
+                      title="Tamanho do texto no slide"
+                    >
                       <button
                         type="button"
-                        onClick={handleToggleAudioPlay}
-                        className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-bold transition-colors ${
-                          projectionAudioState.isPlaying
-                            ? 'bg-emerald-600 text-white hover:bg-emerald-500'
-                            : 'bg-[#F5B700] text-stone-950 hover:bg-[#E5A900]'
-                        }`}
+                        onClick={() => handleAdjustActiveFontScale(-0.1)}
+                        className="p-1 rounded hover:bg-stone-200 dark:hover:bg-slate-700 text-stone-700 dark:text-slate-200"
+                        aria-label="Diminuir texto do slide"
                       >
-                        {projectionAudioState.isPlaying ? (
-                          <Pause className="w-3.5 h-3.5 fill-current" />
-                        ) : (
-                          <Play className="w-3.5 h-3.5 fill-current" />
-                        )}
-                        <span>
-                          {projectionAudioState.isPlaying
-                            ? 'Pausar MP3 no Telão'
-                            : 'Tocar MP3 no Telão'}
-                        </span>
+                        <Minus className="w-3 h-3" />
                       </button>
+                      <span className="font-mono text-[11px] font-bold text-stone-700 dark:text-slate-200 min-w-[36px] text-center tabular-nums">
+                        {Math.round(activeSlideFontScale * 100)}%
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleAdjustActiveFontScale(0.1)}
+                        className="p-1 rounded hover:bg-stone-200 dark:hover:bg-slate-700 text-stone-700 dark:text-slate-200"
+                        aria-label="Aumentar texto do slide"
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                    </div>
 
-                      <div className="flex items-center gap-1.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => setIsBlackout((prev) => !prev)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                        isBlackout
+                          ? 'border-rose-500 bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                          : 'border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 text-stone-700 dark:text-slate-200'
+                      }`}
+                    >
+                      {isBlackout ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                      <span>{isBlackout ? 'Restaurar' : 'Blackout'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => openAiWizard('active-sermon')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 transition-colors"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Slides IA</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowAdvancedTelaoTools((prev) => !prev)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-stone-600 dark:text-slate-300 hover:border-[#F5B700]"
+                    >
+                      <span>Avançado</span>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 transition-transform ${
+                          showAdvancedTelaoTools ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Compact Audio Bar (MP3) */}
+                <div
+                  data-testid="projection-tab-audio-bar"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/70 px-3.5 py-2 text-xs"
+                >
+                  {projectionAudioState ? (
+                    <>
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <button
+                          type="button"
+                          onClick={handleToggleAudioPlay}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-bold transition-colors ${
+                            projectionAudioState.isPlaying
+                              ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                              : 'bg-[#F5B700] text-stone-950 hover:bg-[#E5A900]'
+                          }`}
+                        >
+                          {projectionAudioState.isPlaying ? (
+                            <Pause className="w-3.5 h-3.5 fill-current" />
+                          ) : (
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                          )}
+                          <span>
+                            {projectionAudioState.isPlaying ? 'Pausar MP3' : 'Tocar MP3'}
+                          </span>
+                        </button>
                         <Music className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
                         <span className="font-semibold text-stone-800 dark:text-slate-100 truncate max-w-[180px]">
                           {projectionAudioState.fileName}
                         </span>
-                        <span className="text-[11px] text-stone-500 dark:text-slate-400 hidden sm:inline">
-                          · Mantém o slide atual no Telão
-                        </span>
                       </div>
-                    </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleToggleAudioLoop}
-                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                          projectionAudioState.loop
-                            ? 'border-amber-500/50 bg-amber-500/15 text-[#9C6F00] dark:text-amber-300'
-                            : 'border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-stone-600 dark:text-slate-300'
-                        }`}
-                      >
-                        <Repeat className="w-3 h-3" />
-                        <span>{projectionAudioState.loop ? 'Plano de fundo' : 'Tocar 1x'}</span>
-                      </button>
-
-                      <div className="flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1">
-                        <Volume2 className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => handleAdjustAudioVolume(-0.1)}
-                          className="p-0.5 rounded hover:bg-stone-100 dark:hover:bg-slate-700"
-                          aria-label="Diminuir volume do MP3"
+                          onClick={handleToggleAudioLoop}
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold ${
+                            projectionAudioState.loop
+                              ? 'border-amber-500/50 bg-amber-500/15 text-[#9C6F00] dark:text-amber-300'
+                              : 'border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-stone-600 dark:text-slate-300'
+                          }`}
                         >
-                          <Minus className="w-3 h-3" />
+                          <Repeat className="w-3 h-3" />
+                          <span>{projectionAudioState.loop ? 'Loop' : '1x'}</span>
                         </button>
-                        <input
-                          type="range"
-                          min={0}
-                          max={100}
-                          step={5}
-                          aria-label="Controle de volume MP3 no Telão"
-                          value={Math.round(clampAudioVolume(projectionAudioState.volume) * 100)}
-                          onChange={(e) => handleSetAudioVolume(Number(e.target.value) / 100)}
-                          className="w-20 accent-[#F5B700] cursor-pointer"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => handleAdjustAudioVolume(0.1)}
-                          className="p-0.5 rounded hover:bg-stone-100 dark:hover:bg-slate-700"
-                          aria-label="Aumentar volume do MP3"
-                        >
-                          <Plus className="w-3 h-3" />
-                        </button>
-                        <span className="font-mono text-[11px] font-bold text-[#9C6F00] dark:text-[#F5B700] min-w-[34px] text-right tabular-nums">
-                          {formatAudioVolumePercent(projectionAudioState.volume)}
-                        </span>
+
+                        <div className="flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-0.5">
+                          <Volume2 className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
+                          <button
+                            type="button"
+                            onClick={() => handleAdjustAudioVolume(-0.1)}
+                            className="p-0.5 rounded hover:bg-stone-100 dark:hover:bg-slate-700"
+                            aria-label="Diminuir volume do MP3"
+                          >
+                            <Minus className="w-3 h-3" />
+                          </button>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={5}
+                            aria-label="Controle de volume MP3 no Telão"
+                            value={Math.round(clampAudioVolume(projectionAudioState.volume) * 100)}
+                            onChange={(e) => handleSetAudioVolume(Number(e.target.value) / 100)}
+                            className="w-20 accent-[#F5B700] cursor-pointer"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleAdjustAudioVolume(0.1)}
+                            className="p-0.5 rounded hover:bg-stone-100 dark:hover:bg-slate-700"
+                            aria-label="Aumentar volume do MP3"
+                          >
+                            <Plus className="w-3 h-3" />
+                          </button>
+                          <span className="font-mono text-[11px] font-bold text-[#9C6F00] dark:text-[#F5B700] min-w-[34px] text-right tabular-nums">
+                            {formatAudioVolumePercent(projectionAudioState.volume)}
+                          </span>
+                        </div>
                       </div>
-                    </div>
-                  </>
-                ) : (
-                  <div className="flex flex-wrap items-center justify-between gap-3 w-full">
-                    <div className="flex items-center gap-2">
-                      <label className="inline-flex items-center gap-1.5 rounded-lg bg-[#F5B700] text-stone-950 hover:bg-[#E5A900] px-3.5 py-1.5 text-xs font-bold cursor-pointer transition-colors">
+                    </>
+                  ) : (
+                    <div className="flex items-center justify-between gap-2 w-full">
+                      <label className="inline-flex items-center gap-1.5 rounded-lg bg-[#F5B700] text-stone-950 hover:bg-[#E5A900] px-3 py-1 text-xs font-bold cursor-pointer transition-colors">
                         <Music className="w-3.5 h-3.5" />
-                        <span>Selecionar MP3 para o Telão</span>
+                        <span>Anexar MP3 ao Telão</span>
                         <input
                           type="file"
                           accept="audio/mpeg,audio/mp3,audio/*"
@@ -2700,426 +3092,90 @@ function PreacherConsoleApp({
                           }}
                         />
                       </label>
-                      <span className="text-stone-500 dark:text-slate-400 text-[11px]">
-                        · Toca no telão a qualquer momento mantendo o último slide (fundo/som)
+                      <span className="text-[11px] text-stone-500 dark:text-slate-400">
+                        Toca no telão mantendo o slide atual
                       </span>
                     </div>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
 
-              {transmissionMode === 'online' ? (
-                <div className="space-y-6">
-                  {/* Permanent Fixed Church Link Card (Igreja Local - Sem Código) */}
+                {showAdvancedTelaoTools && (
                   <div
-                    data-testid="fixed-church-link-card"
-                    className="rounded-2xl border border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/20 p-4 sm:p-5 space-y-3"
+                    data-testid="bluetooth-panel"
+                    className="border-t border-[#EFECE4] dark:border-slate-800 pt-3 flex flex-wrap items-center justify-between gap-3 text-xs"
                   >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
-                          <Tv className="w-4 h-4" />
-                        </span>
-                        <div>
-                          <h3 className="text-sm font-extrabold text-stone-900 dark:text-white">
-                            Telão Fixo da Igreja Local (Link Permanente · Sem Código)
-                          </h3>
-                          <p className="text-[11px] text-stone-600 dark:text-slate-300">
-                            Salve nos favoritos do PC ou Smart TV da sua igreja. Toda semana basta abrir o app e pregar — libera automaticamente sem digitar código.
-                          </p>
-                        </div>
-                      </div>
-                      <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-bold text-emerald-800 dark:text-emerald-300">
-                        <Check className="w-3 h-3" />
-                        <span>Sempre Liberado</span>
-                      </span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-500/30 bg-white dark:bg-slate-950 px-3.5 py-2.5">
-                      <LinkIcon className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                      <code
-                        data-testid="fixed-church-link-url"
-                        className="flex-1 font-mono text-xs text-stone-700 dark:text-slate-200 truncate min-w-[180px]"
-                      >
-                        {publicFixedChurchReceiverUrl || fixedChurchReceiverUrl}
-                      </code>
-
-                      <button
-                        type="button"
-                        data-testid="copy-fixed-church-link-btn"
-                        onClick={() =>
-                          handleCopyPairingValue(
-                            'fixedLink',
-                            publicFixedChurchReceiverUrl || fixedChurchReceiverUrl
-                          )
-                        }
-                        className="flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-bold text-white transition-colors"
-                      >
-                        {copiedKey === 'fixedLink' ? (
-                          <Check className="w-3.5 h-3.5" />
-                        ) : (
-                          <Copy className="w-3.5 h-3.5" />
-                        )}
-                        <span>{copiedKey === 'fixedLink' ? 'Link Fixo Copiado!' : 'Copiar Link Fixo'}</span>
-                      </button>
-
-                      <a
-                        href={fixedChurchReceiverUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        data-testid="open-fixed-church-link-btn"
-                        className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors"
-                        title="Abrir tela do Telão Fixo em nova aba"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Abrir Telão Fixo</span>
-                      </a>
-
-                      <button
-                        type="button"
-                        data-testid="download-fixed-standalone-telao"
-                        onClick={() => downloadStandaloneTelaoFile('fixed')}
-                        className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:border-emerald-500 transition-colors"
-                        title="Baixar arquivo único .html já configurado com o Telão Fixo da igreja local"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>Fixo (.html)</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Guest / Non-Fixed Locations: Temporary 6-Digit Pairing Code */}
-                  <div className="space-y-2">
-                    <span className="inline-block text-[11px] font-mono uppercase tracking-wider text-stone-500 dark:text-slate-400">
-                      Outros Lugares / Igrejas Visitantes (Código Temporário de 6 Dígitos)
-                    </span>
-                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                      {/* Left: Generated 6-Digit Pairing Code */}
-                      <div className="lg:col-span-5 flex flex-col justify-start gap-4 border-b lg:border-b-0 lg:border-r border-[#EFECE4] dark:border-slate-800 pb-5 lg:pb-0 lg:pr-6">
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-mono uppercase tracking-wider text-stone-500 dark:text-slate-400">
-                              Código do Seu Tablet / Púlpito
-                            </span>
-                        <span
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-0.5 text-[11px] font-mono font-semibold border ${
-                            connectedDisplays > 0 || cloudRelayActive
-                              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                              : isSocketConnected || isHttpFallbackActive
-                              ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                              : 'border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 text-stone-500 dark:text-slate-400'
-                          }`}
-                        >
-                          <Wifi className="w-3 h-3" />
-                          {connectedDisplays > 0
-                            ? `${connectedDisplays} tela(s) conectada(s)`
-                            : cloudRelayActive
-                            ? 'Sala Pública Ativa · Qualquer Conta'
-                            : isSocketConnected || isHttpFallbackActive
-                            ? 'Sala Ativa (Rede Local)'
-                            : 'Publicando sala...'}
-                        </span>
-                      </div>
-                      <p className="text-xs text-stone-500 dark:text-slate-400">
-                        Envie o link compartilhado ao lado ou digite este código de 6 dígitos no telão. Qualquer conta ou navegador entra direto na apresentação.
-                      </p>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-950 px-4 py-3">
-                      <span
-                        data-testid="host-pairing-code"
-                        className="font-mono text-3xl sm:text-4xl font-extrabold tracking-[0.2em] text-[#B8860B] dark:text-[#F5B700] tabular-nums"
-                      >
-                        {pairingCode || '------'}
-                      </span>
-
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          onClick={() => pairingCode && handleCopyPairingValue('code', pairingCode)}
-                          className="flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
-                          title="Copiar código"
-                        >
-                          {copiedKey === 'code' ? (
-                            <Check className="w-3.5 h-3.5 text-emerald-500" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                          <span>{copiedKey === 'code' ? 'Copiado' : 'Copiar'}</span>
-                        </button>
-
-                        <button
-                          onClick={regenerateCode}
-                          className="p-2 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white transition-colors"
-                          title="Gerar novo código de conexão"
-                          aria-label="Gerar novo código"
-                        >
-                          <RefreshCw className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Right: Public Shared Room Link & Standalone File */}
-                  <div className="lg:col-span-7 flex flex-col justify-between gap-4">
-                    <div className="space-y-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-xs font-mono uppercase tracking-wider text-stone-500 dark:text-slate-400">
-                          Link Público da Sala (Abre Direto na Apresentação)
-                        </span>
-                        {isDevHost && (
-                          <button
-                            type="button"
-                            onClick={() => void recheckPublicUrl()}
-                            disabled={checkingPublicUrl}
-                            className="inline-flex items-center gap-1 text-[11px] font-mono text-amber-700 dark:text-amber-300 disabled:opacity-50"
-                          >
-                            <RefreshCw className={`w-3 h-3 ${checkingPublicUrl ? 'animate-spin' : ''}`} />
-                            <span>{checkingPublicUrl ? 'Verificando link...' : 'Verificar link público'}</span>
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-950 px-3.5 py-2.5">
-                        <LinkIcon className="w-4 h-4 text-[#D99B00] shrink-0" />
-                        <code
-                          data-testid="receiver-public-link"
-                          className="flex-1 font-mono text-xs text-stone-700 dark:text-slate-200 truncate min-w-[180px]"
-                        >
-                          {publicReceiverDirectUrl || receiverDirectUrl}
-                        </code>
-                        <button
-                          type="button"
-                          data-testid="copy-shared-room-link-btn"
-                          onClick={() =>
-                            handleCopyPairingValue(
-                              'link',
-                              publicReceiverDirectUrl || receiverDirectUrl
-                            )
-                          }
-                          className="flex items-center gap-1 rounded-lg bg-[#F5B700] hover:bg-[#E5A900] px-3 py-1.5 text-xs font-bold text-stone-950 transition-colors"
-                        >
-                          {copiedKey === 'link' ? (
-                            <Check className="w-3.5 h-3.5" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                          <span>{copiedKey === 'link' ? 'Link Copiado!' : 'Copiar Link da Sala'}</span>
-                        </button>
-
-                        <a
-                          href={receiverDirectUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300 hover:border-[#F5B700] transition-colors"
-                          title="Abrir sala compartilhada direto nesta apresentação"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          <span>Abrir Sala</span>
-                        </a>
-
-                        <a
-                          href={isDevHost && publicUrlReachable !== true ? localPreviewBaseUrl : receiverBaseUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-[11px] font-medium text-stone-600 dark:text-slate-300 hover:border-[#F5B700] transition-colors"
-                          title="Abrir tela para digitar manualmente um código de sala"
-                        >
-                          <span>Digitar Código</span>
-                        </a>
-                      </div>
-
-                      {isDevHost && publicUrlReachable === false && (
-                        <p className="text-[11px] text-amber-800 dark:text-amber-300/90 px-1">
-                          Nota do ambiente de prévia: no AI Studio, clique em <strong>Compartilhar / Share</strong> no topo caso o link <code className="font-mono">ais-pre-...</code> retorne 404 em outro dispositivo, ou baixe o arquivo <code className="font-mono">.html</code> abaixo.
-                        </p>
-                      )}
-
-                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/35 bg-emerald-50 dark:bg-emerald-500/10 px-4 py-3 text-xs text-emerald-900 dark:text-emerald-100">
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <p className="font-semibold text-emerald-800 dark:text-emerald-300">
-                            Alternativa universal em arquivo único (.html):
-                          </p>
-                          <p className="text-[11px] text-emerald-800/85 dark:text-emerald-100/85 leading-relaxed">
-                            Baixe este arquivo para abrir a apresentação em qualquer PC ou navegador sem depender de link nem conta Google.
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          data-testid="download-standalone-telao"
-                          onClick={() => downloadStandaloneTelaoFile('temporary')}
-                          className="flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-bold text-white transition-colors shrink-0"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>Baixar Telão (.html)</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {cloudRelayError && (
-                      <div
-                        role="alert"
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-200"
-                      >
-                        <div className="flex items-center gap-2 min-w-0 flex-1">
-                          <AlertCircle className="w-4 h-4 text-rose-500 dark:text-rose-400 shrink-0" />
-                          <span>{cloudRelayError}</span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void retryCloudSync()}
-                          className="rounded-lg border border-rose-400/40 bg-rose-500/15 px-3 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-100 hover:bg-rose-500/25 transition-colors shrink-0"
-                        >
-                          Tentar Novamente
-                        </button>
-                      </div>
-                    )}
-
-                    <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 px-4 py-3 text-xs text-stone-600 dark:text-slate-300 leading-relaxed">
-                      <strong className="text-amber-800 dark:text-amber-300">Dica sem Wi-Fi:</strong> Ative a{' '}
-                      <span className="font-semibold text-stone-900 dark:text-white">Ancoragem Bluetooth (PAN)</span> entre o celular/tablet e o computador para usar o mesmo código de 6 dígitos em rede local.
-                    </div>
-
-                    <div
-                      data-testid="projection-local-storage-note"
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#0D131D] px-4 py-3 text-xs"
-                    >
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="font-bold text-stone-800 dark:text-slate-100 flex items-center gap-1.5">
-                          <HardDrive className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
-                          <span>
-                            {sermons.length} mensagens salvas localmente neste aparelho
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-stone-500 dark:text-slate-400">
-                          A sala compartilhada acima projeta os slides ao vivo para qualquer conta. Para copiar todas as suas mensagens para outro aparelho, use Backup (.json) em Ajustes.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('account')}
-                        className="rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 px-3 py-1.5 text-[11px] font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors shrink-0"
-                      >
-                        Backup (.json)
-                      </button>
-                    </div>
-                  </div>
-                </div>
-                </div>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6" data-testid="bluetooth-panel">
-                  <div className="lg:col-span-6 space-y-4 border-b lg:border-b-0 lg:border-r border-[#EFECE4] dark:border-slate-800 pb-5 lg:pb-0 lg:pr-6">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-mono uppercase tracking-wider text-sky-600 dark:text-sky-400">
-                        Transmissão BLE GATT
-                      </span>
-                      <span
-                        className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-0.5 text-[11px] font-mono font-semibold border whitespace-nowrap ${
-                          bluetooth.status === 'connected'
-                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                            : bluetooth.isSupported
-                            ? 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300'
-                            : 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
-                        }`}
-                      >
-                        {bluetooth.status === 'connected' ? (
-                          <>
-                            <BluetoothConnected className="w-3 h-3 shrink-0" />
-                            <span>{bluetooth.deviceName || 'Conectado'}</span>
-                          </>
-                        ) : bluetooth.isSupported ? (
-                          <>
-                            <Bluetooth className="w-3 h-3 shrink-0" />
-                            <span>Web Bluetooth Pronto</span>
-                          </>
-                        ) : (
-                          <span>BLE Indisponível</span>
-                        )}
-                      </span>
-                    </div>
-
-                    <p className="text-xs text-stone-500 dark:text-slate-400 leading-relaxed">
-                      Pareie o Tablet diretamente com um receptor BLE compatível (serviço <code className="text-sky-700 dark:text-sky-300">IDE-TELAO</code>). Cada avanço de tópico transmite automaticamente.
-                    </p>
-
-                    {bluetooth.errorMessage && (
-                      <div className="rounded-xl border border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
-                        {bluetooth.errorMessage}
-                      </div>
-                    )}
-
-                    <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="flex flex-wrap items-center gap-2">
                       {bluetooth.status === 'connected' ? (
                         <>
                           <button
                             type="button"
                             onClick={() => bluetooth.transmitCurrentSlide()}
-                            className="flex items-center gap-2 rounded-xl bg-sky-600 hover:bg-sky-500 px-4 py-2.5 text-xs font-bold text-white transition-colors"
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 px-3 py-1.5 font-bold text-white"
                           >
                             <Send className="w-3.5 h-3.5" />
-                            <span>Reenviar Slide Atual</span>
+                            <span>Reenviar BLE ({bluetooth.deviceName || 'Conectado'})</span>
                           </button>
                           <button
                             type="button"
                             onClick={bluetooth.disconnectDevice}
-                            className="rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 px-4 py-2.5 text-xs font-semibold text-stone-700 dark:text-slate-200 transition-colors"
+                            className="rounded-lg border border-[#E5E0D5] dark:border-slate-700 px-3 py-1.5 font-semibold text-stone-700 dark:text-slate-200"
                           >
-                            Desconectar Bluetooth
+                            Desconectar BLE
                           </button>
                         </>
                       ) : (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => bluetooth.connectDevice(false)}
-                            disabled={!bluetooth.isSupported || bluetooth.status === 'scanning'}
-                            className="flex items-center gap-2 rounded-xl bg-sky-600 hover:bg-sky-500 px-4 py-2.5 text-xs font-bold text-white disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                          >
-                            <Bluetooth className="w-4 h-4 shrink-0" />
-                            <span>
-                              {bluetooth.status === 'scanning'
-                                ? 'Buscando Dispositivos...'
-                                : 'Parear Receptor YESHUA (BLE)'}
-                            </span>
-                          </button>
+                        <button
+                          type="button"
+                          onClick={() => bluetooth.connectDevice(false)}
+                          disabled={!bluetooth.isSupported || bluetooth.status === 'scanning'}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-50 dark:bg-sky-500/10 px-3 py-1.5 font-semibold text-sky-700 dark:text-sky-300 disabled:opacity-50"
+                          title={`BLE GATT Service UUID: ${IDE_BT_SERVICE_UUID}`}
+                        >
+                          <Bluetooth className="w-3.5 h-3.5" />
+                          <span>
+                            {bluetooth.status === 'scanning'
+                              ? 'Buscando BLE...'
+                              : bluetooth.isSupported
+                              ? 'Parear Bluetooth BLE'
+                              : 'Bluetooth BLE (HTTPS Chrome/Edge)'}
+                          </span>
+                        </button>
+                      )}
 
-                          <button
-                            type="button"
-                            onClick={() => bluetooth.connectDevice(true)}
-                            disabled={!bluetooth.isSupported || bluetooth.status === 'scanning'}
-                            className="rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-xs font-semibold text-stone-700 dark:text-slate-200 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                          >
-                            Listar Todos BLE
-                          </button>
-                        </>
+                      <a
+                        href={isDevHost && publicUrlReachable !== true ? localPreviewBaseUrl : receiverBaseUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 px-3 py-1.5 font-semibold text-stone-600 dark:text-slate-300 hover:border-[#F5B700]"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Tela para digitar código</span>
+                      </a>
+
+                      {isDevHost && (
+                        <button
+                          type="button"
+                          onClick={() => void recheckPublicUrl()}
+                          disabled={checkingPublicUrl}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 px-3 py-1.5 font-semibold text-stone-600 dark:text-slate-300 disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${checkingPublicUrl ? 'animate-spin' : ''}`} />
+                          <span>Verificar link público</span>
+                        </button>
                       )}
                     </div>
-                  </div>
 
-                  <div className="lg:col-span-6 flex flex-col justify-between gap-4">
-                    <div className="rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-950 p-4 space-y-2 text-xs font-mono">
-                      <div className="flex items-center justify-between text-stone-500 dark:text-slate-400">
-                        <span>Pacotes enviados (BLE):</span>
-                        <span className="text-sky-700 dark:text-sky-300 font-bold tabular-nums">
-                          {bluetooth.packetsSent} slides ({bluetooth.chunksSent} pacotes)
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between text-stone-500 dark:text-slate-400">
-                        <span>Código vinculado no frame:</span>
-                        <span className="text-[#B8860B] dark:text-amber-300 font-bold">{pairingCode || '------'}</span>
-                      </div>
-                      <div className="text-[11px] text-stone-400 dark:text-slate-500 pt-1 border-t border-[#E5E0D5] dark:border-slate-800 break-all">
-                        Service UUID: {IDE_BT_SERVICE_UUID}
-                      </div>
-                    </div>
-
-                    <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 p-3.5 text-xs text-stone-600 dark:text-slate-300 leading-relaxed">
-                      <strong className="text-stone-900 dark:text-white">Nota sobre navegadores:</strong> Para ligar Tablet → PC sem Wi-Fi usando apenas o navegador, ative o <strong>Bluetooth PAN (Tethering Bluetooth)</strong> e use o <strong>Código de 6 dígitos</strong> na aba ao lado.
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('account')}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E0D5] dark:border-slate-700 px-3 py-1.5 font-semibold text-stone-600 dark:text-slate-300 hover:border-[#F5B700]"
+                    >
+                      <HardDrive className="w-3.5 h-3.5 text-[#D99B00]" />
+                      <span>Backup (.json)</span>
+                    </button>
                   </div>
-                </div>
-              )}
-            </div>
+                )}
+              </div>
 
             {/* Slide previews for active sermon */}
             <div className="space-y-4">
@@ -3199,7 +3255,8 @@ function PreacherConsoleApp({
               </div>
             </div>
           </div>
-        )}
+        );
+      })()}
 
         {/* Tab 5: Schedule / Agenda */}
         {activeTab === 'schedule' && (
@@ -3319,6 +3376,62 @@ function PreacherConsoleApp({
         onAdjustAudioVolume={handleAdjustAudioVolume}
         onSetAudioVolume={handleSetAudioVolume}
         onToggleAudioLoop={handleToggleAudioLoop}
+        onQuickUploadAudio={handleQuickUploadPresentationAudio}
+        transmissionTarget={transmissionTarget}
+        onStartFixedTransmission={() =>
+          void handleRequestFixedTransmission({ enterPulpitOnSuccess: false })
+        }
+        onStartCodeTransmission={() => startCodeTransmission()}
+        onStopTransmission={stopTransmission}
+      />
+
+      <PresentationLaunchModal
+        isOpen={launchModalState !== null}
+        mode={launchModalState?.mode || 'choose'}
+        sermon={launchModalState?.sermon || activeSermon}
+        conflict={launchModalState?.conflict || null}
+        allowSkipTelao={Boolean(launchModalState?.enterPulpitAfter)}
+        onChooseFixed={() =>
+          handleRequestFixedTransmission({
+            enterPulpitOnSuccess: Boolean(launchModalState?.enterPulpitAfter),
+            targetSermon: launchModalState?.sermon,
+          })
+        }
+        onConfirmFixedTakeover={() =>
+          handleRequestFixedTransmission({
+            enterPulpitOnSuccess: Boolean(launchModalState?.enterPulpitAfter),
+            targetSermon: launchModalState?.sermon,
+            forceTakeover: true,
+          })
+        }
+        onChooseCode={() =>
+          handleConfirmCodeTransmission(
+            Boolean(launchModalState?.enterPulpitAfter),
+            launchModalState?.sermon
+          )
+        }
+        onChooseNone={() => {
+          const enterAfter = Boolean(launchModalState?.enterPulpitAfter);
+          const target = launchModalState?.sermon;
+          setLaunchModalState(null);
+          if (enterAfter) {
+            if (target) {
+              setActiveSermonId(target.id);
+              setTotalSeconds((target.targetTotalMinutes || 35) * 60);
+              setCurrentTopicIndex(0);
+            }
+            setIsPulpitActive(true);
+          }
+        }}
+        onBackToChoose={
+          launchModalState?.enterPulpitAfter
+            ? () =>
+                setLaunchModalState((prev) =>
+                  prev ? { ...prev, mode: 'choose', conflict: null } : null
+                )
+            : undefined
+        }
+        onCancel={() => setLaunchModalState(null)}
       />
 
       {activeSermon && (

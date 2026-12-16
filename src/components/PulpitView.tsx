@@ -26,6 +26,7 @@ import {
   Repeat,
   Minus,
   Plus,
+  Copy,
 } from 'lucide-react';
 import {
   BibleVerse,
@@ -36,6 +37,7 @@ import {
   SermonTopic,
   VersesPerTelaoScreen,
 } from '../types';
+import type { TransmissionTarget } from '../utils/projectionSessionRules';
 import {
   buildAudioStateFromTrack,
   clampAudioVolume,
@@ -94,6 +96,10 @@ interface PulpitViewProps {
   onAdjustAudioVolume?: (delta: number) => void;
   onSetAudioVolume?: (volume: number) => void;
   onToggleAudioLoop?: () => void;
+  transmissionTarget?: TransmissionTarget;
+  onStartFixedTransmission?: () => void;
+  onStartCodeTransmission?: () => void;
+  onStopTransmission?: () => void;
 }
 
 function renderEditorialLine(text: string, isDark: boolean): React.ReactNode {
@@ -178,10 +184,15 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
   onAdjustAudioVolume,
   onSetAudioVolume,
   onToggleAudioLoop,
+  transmissionTarget = 'none',
+  onStartFixedTransmission,
+  onStartCodeTransmission,
+  onStopTransmission,
 }) => {
   const [pulpitTheme, setPulpitTheme] = useState<'paper' | 'dark'>('paper');
   const [fontSizeLevel, setFontSizeLevel] = useState<'normal' | 'large' | 'huge'>('normal');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
   const [isBibleFooterOpen, setIsBibleFooterOpen] = useState(false);
   const [selectedFooterVerseId, setSelectedFooterVerseId] = useState<string | null>(null);
   const [isBibleDrawerOpen, setIsBibleDrawerOpen] = useState(false);
@@ -698,8 +709,59 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
             </div>
           </div>
 
-          {/* Right: Quick MP3 Telão Pill (when attached) + Settings Gear Popover */}
-          <div className="flex items-center gap-2">
+          {/* Right: Discreet Telão badge + Quick MP3 Telão Pill + Settings Gear Popover */}
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            {transmissionTarget === 'code' && pairingCode && (
+              <button
+                type="button"
+                data-testid="pulpit-discreet-code"
+                onClick={() => {
+                  navigator.clipboard?.writeText(pairingCode);
+                  setCopiedCode(true);
+                  window.setTimeout(() => setCopiedCode(false), 1800);
+                }}
+                title="Código desta apresentação — toque para copiar"
+                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-mono tabular-nums transition-colors ${
+                  isDark
+                    ? 'border-slate-800 bg-slate-900/70 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                    : 'border-[#EAE2D0] bg-[#FAF6EB]/80 text-stone-500 hover:text-stone-800 hover:border-[#D9C79B]'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    connectedDisplays > 0 ? 'bg-emerald-500' : 'bg-amber-400/80'
+                  }`}
+                />
+                <span>{pairingCode}</span>
+                {copiedCode ? (
+                  <Check className="w-2.5 h-2.5 text-emerald-500" />
+                ) : (
+                  <Copy className="w-2.5 h-2.5 opacity-60" />
+                )}
+              </button>
+            )}
+
+            {transmissionTarget === 'fixed' && (
+              <button
+                type="button"
+                data-testid="pulpit-discreet-fixed"
+                onClick={onOpenProjection}
+                title="Transmitindo no Telão Fixo"
+                className={`hidden sm:inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                  isDark
+                    ? 'border-slate-800 bg-slate-900/70 text-slate-400 hover:text-slate-200'
+                    : 'border-[#EAE2D0] bg-[#FAF6EB]/80 text-stone-500 hover:text-stone-800'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    connectedDisplays > 0 ? 'bg-emerald-500' : 'bg-emerald-500/60'
+                  }`}
+                />
+                <span>Telão Fixo</span>
+              </button>
+            )}
+
             {effectiveAudio && onToggleAudioPlay && (
               <div
                 className={`flex items-center gap-1 rounded-xl border px-2 py-1 text-xs shadow-xs ${
@@ -890,12 +952,67 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
                   >
                     <span className="flex items-center gap-1.5">
                       <Presentation className="w-4 h-4" />
-                      <span>Telão Ao Vivo ({pairingCode || '---'})</span>
+                      <span>
+                        {transmissionTarget === 'fixed'
+                          ? 'Telão Fixo'
+                          : transmissionTarget === 'code' && pairingCode
+                          ? `Telão (Cód. ${pairingCode})`
+                          : 'Prévia do Telão'}
+                      </span>
                     </span>
                     <span className="font-mono text-[11px]">
                       {connectedDisplays > 0 ? `${connectedDisplays} PC` : btDeviceName ? 'BLE' : 'Abrir'}
                     </span>
                   </button>
+
+                  {(onStartFixedTransmission || onStartCodeTransmission || onStopTransmission) && (
+                    <div className="flex items-center gap-1.5">
+                      {onStartFixedTransmission && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsSettingsOpen(false);
+                            onStartFixedTransmission();
+                          }}
+                          className={`flex-1 rounded-lg border py-1.5 text-[11px] font-semibold transition-colors ${
+                            transmissionTarget === 'fixed'
+                              ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : 'border-current/15 hover:border-emerald-500/50'
+                          }`}
+                        >
+                          Telão Fixo
+                        </button>
+                      )}
+                      {onStartCodeTransmission && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsSettingsOpen(false);
+                            onStartCodeTransmission();
+                          }}
+                          className={`flex-1 rounded-lg border py-1.5 text-[11px] font-semibold transition-colors ${
+                            transmissionTarget === 'code'
+                              ? 'border-amber-500 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                              : 'border-current/15 hover:border-amber-500/50'
+                          }`}
+                        >
+                          {transmissionTarget === 'code' ? 'Novo Código' : 'Por Código'}
+                        </button>
+                      )}
+                      {transmissionTarget !== 'none' && onStopTransmission && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsSettingsOpen(false);
+                            onStopTransmission();
+                          }}
+                          className="rounded-lg border border-rose-500/40 px-2.5 py-1.5 text-[11px] font-semibold text-rose-600 dark:text-rose-300 hover:bg-rose-500/10"
+                        >
+                          Encerrar
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-3 gap-1.5">
                     {onToggleBlackout && (

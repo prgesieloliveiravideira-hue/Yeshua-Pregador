@@ -183,6 +183,7 @@ export interface ProjectionRoomSnapshot {
   audioState?: ProjectionAudioState | null;
   connectedDisplays: number;
   controllerOnline: boolean;
+  activeDeviceId?: string;
   updatedAt: number;
   syncSeq?: number;
   topicsSignature?: string;

@@ -174,6 +174,8 @@ export function sanitizeProjectionRoomForFirestoreDetailed(
     slideTheme: SlideTheme;
     customVerseSlide: CustomVerseSlide | null;
     audioState?: ProjectionAudioState | null;
+    activeDeviceId?: string;
+    controllerOnline?: boolean;
   },
   timestamps: { createdAt: unknown; updatedAt: unknown }
 ): { payload: Record<string, unknown>; hadIndexDependentTrim: boolean } {
@@ -211,6 +213,12 @@ export function sanitizeProjectionRoomForFirestoreDetailed(
     presentationAspect: normalizeSlideAspectRatio(input.sermon?.presentationAspect),
     customVerseSlide: sanitizeCustomVerseSlide(input.customVerseSlide),
     audioState: sanitizeProjectionAudioState(input.audioState),
+    ...(typeof input.activeDeviceId === 'string' && input.activeDeviceId.trim()
+      ? { activeDeviceId: clampString(input.activeDeviceId.trim(), 64, '') }
+      : {}),
+    ...(typeof input.controllerOnline === 'boolean'
+      ? { controllerOnline: input.controllerOnline }
+      : {}),
     createdAt: timestamps.createdAt,
     updatedAt: timestamps.updatedAt,
   });
@@ -258,6 +266,8 @@ export function sanitizeProjectionRoomForFirestore(
     slideTheme: SlideTheme;
     customVerseSlide: CustomVerseSlide | null;
     audioState?: ProjectionAudioState | null;
+    activeDeviceId?: string;
+    controllerOnline?: boolean;
   },
   timestamps: { createdAt: unknown; updatedAt: unknown }
 ): Record<string, unknown> {
@@ -321,7 +331,11 @@ export function firestoreDocToProjectionRoom(
       (data.audioState as ProjectionAudioState | null | undefined) ?? null
     ),
     connectedDisplays: 1,
-    controllerOnline: true,
+    controllerOnline:
+      typeof data.controllerOnline === 'boolean' ? data.controllerOnline : true,
+    ...(typeof data.activeDeviceId === 'string' && data.activeDeviceId.trim()
+      ? { activeDeviceId: data.activeDeviceId.trim() }
+      : {}),
     updatedAt: extractTimestampMs(data.updatedAt),
   };
 }
@@ -339,6 +353,8 @@ const PROJECTION_ROOM_ALLOWED_KEYS = new Set([
   'presentationAspect',
   'customVerseSlide',
   'audioState',
+  'activeDeviceId',
+  'controllerOnline',
   'createdAt',
   'updatedAt',
 ]);

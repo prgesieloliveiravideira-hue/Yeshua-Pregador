@@ -232,10 +232,13 @@ describe('Firestore Security Rules & Dirty Dozen Specification', () => {
   it('allows audioTrack on Sermon and audioState on ProjectionRoom with bounded schema validation', () => {
     assert.ok(blueprint.entities.Sermon.properties.audioTrack);
     assert.ok(blueprint.entities.ProjectionRoom.properties.audioState);
+    assert.ok(blueprint.entities.ProjectionRoom.properties.activeDeviceId);
+    assert.ok(blueprint.entities.ProjectionRoom.properties.controllerOnline);
     assert.match(rulesText, /function isValidAudioTrack\(track\)/);
     assert.match(rulesText, /function isValidProjectionAudioState\(audio\)/);
     assert.match(rulesText, /'audioTrack'/);
     assert.match(rulesText, /'audioState'/);
+    assert.match(rulesText, /'activeDeviceId', 'controllerOnline'/);
   });
 });
 

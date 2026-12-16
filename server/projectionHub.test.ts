@@ -425,5 +425,63 @@ test('supportsDelta clients receive tiny session:delta packets without re-sendin
   assert.equal(pc.lastMessage().state.currentTopicIndex, 2);
 });
 
+test('code-only session does not create duplicate fixed rooms and stopRoom cleans up cleanly', () => {
+  const hub = new ProjectionHub();
+  const tablet = new MockSocket();
+
+  const hosted = hub.hostRoom(tablet, {
+    preferredCode: '551122',
+    sermonId: 's-single',
+    sermonTitle: 'Sala Única',
+    mainPassage: 'Salmos 1:1',
+    topics: sampleTopics,
+    currentTopicIndex: 0,
+    activeDeviceId: 'host_tab_A',
+  });
+
+  assert.equal(hosted.code, '551122');
+  assert.equal(hosted.activeDeviceId, 'host_tab_A');
+  assert.equal(hub.countActiveRooms(), 1);
+
+  // Rotating code removes previous temporary room rather than leaving multiple open
+  const next = hub.hostRoom(tablet, {
+    preferredCode: '662233',
+    sermonId: 's-single',
+    sermonTitle: 'Sala Única',
+    mainPassage: 'Salmos 1:1',
+    topics: sampleTopics,
+    currentTopicIndex: 0,
+    activeDeviceId: 'host_tab_A',
+  });
+  assert.equal(next.code, '662233');
+  assert.equal(hub.countActiveRooms(), 1);
+  assert.equal(hub.getRoomSnapshot('551122'), null);
+
+  // Stopping active room clears it cleanly
+  assert.equal(hub.stopRoom('662233'), true);
+  assert.equal(hub.countActiveRooms(), 0);
+
+  // Fixed room marks controllerOnline false on stopRoom so another device won't get false conflict prompt
+  const fixedTablet = new MockSocket();
+  hub.hostRoom(fixedTablet, {
+    preferredCode: 'FIXO_igreja_central',
+    sermonId: 's-fixed',
+    sermonTitle: 'Culto Domingo',
+    mainPassage: 'João 3:16',
+    topics: sampleTopics,
+    currentTopicIndex: 0,
+    activeDeviceId: 'host_ipad_1',
+  });
+  const liveFixed = hub.getRoomSnapshot('FIXO_igreja_central');
+  assert.equal(liveFixed?.controllerOnline, true);
+  assert.equal(liveFixed?.activeDeviceId, 'host_ipad_1');
+
+  hub.stopRoom('FIXO_igreja_central', 'host_ipad_1');
+  const stoppedFixed = hub.getRoomSnapshot('FIXO_igreja_central');
+  assert.equal(stoppedFixed?.controllerOnline, false);
+  assert.equal(stoppedFixed?.activeDeviceId, undefined);
+});
+
+
 
 

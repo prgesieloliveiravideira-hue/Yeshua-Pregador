@@ -423,6 +423,16 @@
           "type": "object",
           "description": "Estado sincronizado de reprodução MP3 no Telão (url, fileName, isPlaying, volume, loop, commandSeq)."
         },
+        "activeDeviceId": {
+          "type": "string",
+          "description": "Identificador anônimo do aparelho atualmente transmitindo nesta sala.",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "controllerOnline": {
+          "type": "boolean",
+          "description": "Indica se há um pregador com a apresentação aberta transmitindo no momento."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

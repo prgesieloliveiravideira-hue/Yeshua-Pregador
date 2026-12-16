@@ -164,7 +164,15 @@ describe('projectionSync cross-email link & Firestore room helpers', () => {
     );
     assert.equal(
       isLegacyOrInvalidProjectionRoomDoc(
-        { code: '212008', hostUid: 'uid-1', createdAt: validTs, controllerOnline: true },
+        { code: '212008', hostUid: 'uid-1', createdAt: validTs, controllerOnline: true, activeDeviceId: 'dev-1' },
+        'uid-1',
+        '212008'
+      ),
+      false
+    );
+    assert.equal(
+      isLegacyOrInvalidProjectionRoomDoc(
+        { code: '212008', hostUid: 'uid-1', createdAt: validTs, legacyObsoleteField: true },
         'uid-1',
         '212008'
       ),

@@ -224,7 +224,10 @@ async function startServer() {
   });
 
   app.delete('/api/projection/session/:code', (req, res) => {
-    res.json({ ok: true, deleted: true, code: req.params.code });
+    const deviceId =
+      typeof req.query.deviceId === 'string' ? req.query.deviceId.trim() : undefined;
+    const stopped = projectionHub.stopRoom(req.params.code, deviceId);
+    res.json({ ok: true, deleted: stopped, code: req.params.code });
   });
 
   app.get('/api/projection/session/:code', (req, res) => {

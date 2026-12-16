@@ -25,6 +25,9 @@ import {
   Pause,
   Volume2,
   Repeat,
+  Hash,
+  Power,
+  MoreHorizontal,
 } from 'lucide-react';
 import {
   CustomVerseSlide,
@@ -33,6 +36,7 @@ import {
   SlideTheme,
   VersesPerTelaoScreen,
 } from '../types';
+import type { TransmissionTarget } from '../utils/projectionSessionRules';
 import { BluetoothStatus } from '../utils/bluetoothClient';
 import { clampSlideFontScale } from '../utils/versePagination';
 import { clampAudioVolume, formatAudioVolumePercent } from '../utils/audioSync';
@@ -82,6 +86,10 @@ interface SlideProjectionModalProps {
   onSetAudioVolume?: (volume: number) => void;
   onToggleAudioLoop?: () => void;
   onQuickUploadAudio?: (file: File) => void;
+  transmissionTarget?: TransmissionTarget;
+  onStartFixedTransmission?: () => void;
+  onStartCodeTransmission?: () => void;
+  onStopTransmission?: () => void;
 }
 
 export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
@@ -128,14 +136,20 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
   onSetAudioVolume,
   onToggleAudioLoop,
   onQuickUploadAudio,
+  transmissionTarget = 'none',
+  onStartFixedTransmission,
+  onStartCodeTransmission,
+  onStopTransmission,
 }) => {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [copiedItem, setCopiedItem] = useState<'code' | 'link' | 'direct' | 'fixed' | null>(null);
+  const [showMoreOptions, setShowMoreOptions] = useState(false);
 
   if (!isOpen) return null;
 
   const sharedRoomLink = publicReceiverDirectUrl || receiverDirectUrl || receiverBaseUrl;
   const fixedChurchLink = publicFixedChurchReceiverUrl || fixedChurchReceiverUrl || '';
+  const isLiveConnected = connectedDisplays > 0 || cloudRelayActive || isSocketConnected || isHttpFallbackActive;
 
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
@@ -164,47 +178,62 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
     >
       <div className="flex h-full w-full max-w-6xl flex-col rounded-2xl border border-slate-800 bg-[#0B0F17] shadow-2xl overflow-hidden">
         {/* Top Control Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 bg-slate-900/80 px-6 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 bg-slate-900/80 px-5 py-3">
           <div className="flex items-center gap-3">
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-500/15 text-amber-400">
               <Tv className="w-4 h-4" />
             </div>
             <div>
               <h2 id="projection-title" className="font-display text-sm font-bold text-white">
-                Telão Público Compartilhado · Projeção ao Vivo
+                Projeção ao Vivo
               </h2>
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
-                <span>Código da Sala:</span>
-                <button
-                  onClick={() => pairingCode && handleCopy('code', pairingCode)}
-                  className="inline-flex items-center gap-1.5 font-mono font-bold text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/30 hover:bg-amber-500/20 transition-colors"
-                  title="Copiar código"
-                >
-                  <span>{pairingCode || '......'}</span>
-                  {copiedItem === 'code' ? (
-                    <Check className="w-3 h-3 text-emerald-400" />
-                  ) : (
-                    <Copy className="w-3 h-3" />
-                  )}
-                </button>
-                <span
-                  className={`flex items-center gap-1 font-mono text-[11px] ${
-                    connectedDisplays > 0 || cloudRelayActive
-                      ? 'text-emerald-400'
-                      : isSocketConnected || isHttpFallbackActive
-                      ? 'text-amber-300'
-                      : 'text-amber-400'
-                  }`}
-                >
-                  <Wifi className="w-3 h-3" />
-                  {connectedDisplays > 0
-                    ? `${connectedDisplays} tela(s) conectada(s)`
-                    : cloudRelayActive
-                    ? 'Sala Pública Ativa · Qualquer Conta'
-                    : isSocketConnected || isHttpFallbackActive
-                    ? 'Sala Ativa (Rede Local)'
-                    : 'Publicando sala...'}
-                </span>
+                {transmissionTarget === 'code' && pairingCode ? (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="modal-discreet-code"
+                      onClick={() => handleCopy('code', pairingCode)}
+                      className="inline-flex items-center gap-1.5 font-mono font-bold text-amber-300 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/30 hover:bg-amber-500/20 transition-colors"
+                      title="Copiar código desta apresentação"
+                    >
+                      <span>Cód. {pairingCode}</span>
+                      {copiedItem === 'code' ? (
+                        <Check className="w-3 h-3 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                    </button>
+                    <span
+                      className={`flex items-center gap-1 font-mono text-[11px] ${
+                        isLiveConnected ? 'text-emerald-400' : 'text-amber-300'
+                      }`}
+                    >
+                      <Wifi className="w-3 h-3" />
+                      {connectedDisplays > 0
+                        ? `${connectedDisplays} tela(s)`
+                        : cloudRelayActive
+                        ? 'Ativa'
+                        : isSocketConnected || isHttpFallbackActive
+                        ? 'Local'
+                        : 'Conectando...'}
+                    </span>
+                  </>
+                ) : transmissionTarget === 'fixed' ? (
+                  <span
+                    data-testid="modal-fixed-badge"
+                    className="inline-flex items-center gap-1.5 font-mono text-[11px] text-emerald-400"
+                  >
+                    <Wifi className="w-3 h-3" />
+                    <span>
+                      Telão Fixo{connectedDisplays > 0 ? ` · ${connectedDisplays} tela(s)` : ' ativo'}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-slate-400">
+                    Escolha abaixo para transmitir
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -433,94 +462,208 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
             )}
           </div>
 
-          {/* Public Shared Room Link Strip below preview */}
-          <div className="w-full max-w-4xl rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-2.5 flex flex-col gap-2 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2 min-w-0 flex-1">
-                <LinkIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                <span className="text-slate-400 shrink-0">Link Compartilhado da Sala:</span>
-                <code className="font-mono text-amber-300 truncate max-w-[240px] sm:max-w-sm">
-                  {sharedRoomLink}
-                </code>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  onClick={() => handleCopy('direct', sharedRoomLink)}
-                  className="flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 font-bold text-slate-950 hover:bg-amber-400 transition-colors"
-                >
-                  {copiedItem === 'direct' ? (
-                    <Check className="w-3 h-3" />
-                  ) : (
-                    <Copy className="w-3 h-3" />
+          {/* Single, Clean Active-Mode Strip below preview */}
+          <div className="w-full max-w-4xl rounded-xl border border-slate-800 bg-slate-900/75 px-4 py-2.5 flex flex-col gap-2.5 text-xs">
+            {transmissionTarget === 'none' ? (
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <span className="text-slate-300">
+                  Nenhuma transmissão ativa no momento. Escolha como projetar:
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {onStartFixedTransmission && (
+                    <button
+                      type="button"
+                      onClick={onStartFixedTransmission}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 font-bold text-white transition-colors"
+                    >
+                      <Tv className="w-3.5 h-3.5" />
+                      <span>Transmitir no Telão Fixo</span>
+                    </button>
                   )}
-                  <span>{copiedItem === 'direct' ? 'Link Copiado!' : 'Copiar Link da Sala'}</span>
-                </button>
-
-                <a
-                  href={receiverDirectUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-amber-300 hover:bg-amber-500/20 transition-colors"
-                >
-                  <ExternalLink className="w-3 h-3" />
-                  <span>Abrir Sala</span>
-                </a>
-
-                {onDownloadStandaloneHtml && (
+                  {onStartCodeTransmission && (
+                    <button
+                      type="button"
+                      onClick={onStartCodeTransmission}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 px-3 py-1.5 font-bold text-slate-950 transition-colors"
+                    >
+                      <Hash className="w-3.5 h-3.5" />
+                      <span>Gerar Código</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : transmissionTarget === 'fixed' ? (
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <Tv className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="text-emerald-300 font-semibold shrink-0">Telão Fixo:</span>
+                  <code className="font-mono text-slate-300 truncate max-w-[220px] sm:max-w-sm">
+                    {fixedChurchLink}
+                  </code>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {fixedChurchLink && (
+                    <button
+                      type="button"
+                      onClick={() => handleCopy('fixed', fixedChurchLink)}
+                      className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 font-bold text-slate-950 hover:bg-emerald-400 transition-colors"
+                    >
+                      {copiedItem === 'fixed' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedItem === 'fixed' ? 'Copiado!' : 'Copiar Link'}</span>
+                    </button>
+                  )}
+                  {fixedChurchReceiverUrl && (
+                    <a
+                      href={fixedChurchReceiverUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>Abrir</span>
+                    </a>
+                  )}
                   <button
                     type="button"
-                    onClick={() => onDownloadStandaloneHtml('temporary')}
-                    className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors"
-                    title="Arquivo único HTML que abre direto na apresentação em qualquer computador sem conta Google"
+                    onClick={() => setShowMoreOptions((prev) => !prev)}
+                    className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-300 hover:text-white transition-colors"
                   >
-                    <Download className="w-3 h-3" />
-                    <span>Telão (.html)</span>
+                    <MoreHorizontal className="w-3.5 h-3.5" />
+                    <span>Opções</span>
                   </button>
-                )}
-
-                {onConnectBluetooth && (
-                  <button
-                    onClick={() =>
-                      btStatus === 'connected' ? onDisconnectBluetooth?.() : onConnectBluetooth()
-                    }
-                    disabled={!btSupported || btStatus === 'scanning'}
-                    className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 transition-colors ${
-                      btStatus === 'connected'
-                        ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
-                        : 'border-slate-700 bg-slate-800 text-slate-300 hover:text-sky-300 disabled:opacity-40'
-                    }`}
-                    title={
-                      btSupported
-                        ? 'Parear receptor Bluetooth (BLE GATT)'
-                        : 'Web Bluetooth requer Chrome/Edge via HTTPS'
-                    }
-                  >
-                    {btStatus === 'connected' ? (
-                      <BluetoothConnected className="w-3 h-3 text-sky-400" />
-                    ) : (
-                      <Bluetooth className="w-3 h-3 text-sky-400" />
-                    )}
-                    <span>
-                      {btStatus === 'connected'
-                        ? `BLE: ${btDeviceName || 'Conectado'}`
-                        : btStatus === 'scanning'
-                        ? 'Buscando BLE...'
-                        : 'Bluetooth BLE'}
-                    </span>
-                  </button>
-                )}
-
-                <button
-                  onClick={onRegenerateCode}
-                  className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-300 hover:text-white transition-colors"
-                  title="Gerar um novo código de 6 dígitos"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  <span>Novo Código</span>
-                </button>
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <LinkIcon className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span className="text-slate-300 shrink-0">
+                    Sala <strong className="font-mono text-amber-300">{pairingCode}</strong>:
+                  </span>
+                  <code className="font-mono text-slate-300 truncate max-w-[200px] sm:max-w-sm">
+                    {sharedRoomLink}
+                  </code>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('direct', sharedRoomLink)}
+                    className="flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 font-bold text-slate-950 hover:bg-amber-400 transition-colors"
+                  >
+                    {copiedItem === 'direct' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedItem === 'direct' ? 'Copiado!' : 'Copiar Link'}</span>
+                  </button>
+                  <a
+                    href={receiverDirectUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-amber-300 hover:bg-amber-500/20 transition-colors"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Abrir</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => setShowMoreOptions((prev) => !prev)}
+                    className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-300 hover:text-white transition-colors"
+                  >
+                    <MoreHorizontal className="w-3.5 h-3.5" />
+                    <span>Opções</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {showMoreOptions && transmissionTarget !== 'none' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 pt-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {onDownloadStandaloneHtml && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDownloadStandaloneHtml(transmissionTarget === 'fixed' ? 'fixed' : 'temporary')
+                      }
+                      className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>{transmissionTarget === 'fixed' ? 'Fixo (.html)' : 'Telão (.html)'}</span>
+                    </button>
+                  )}
+
+                  {onConnectBluetooth && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        btStatus === 'connected' ? onDisconnectBluetooth?.() : onConnectBluetooth()
+                      }
+                      disabled={!btSupported || btStatus === 'scanning'}
+                      className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 transition-colors ${
+                        btStatus === 'connected'
+                          ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                          : 'border-slate-700 bg-slate-800 text-slate-300 hover:text-sky-300 disabled:opacity-40'
+                      }`}
+                    >
+                      {btStatus === 'connected' ? (
+                        <BluetoothConnected className="w-3 h-3 text-sky-400" />
+                      ) : (
+                        <Bluetooth className="w-3 h-3 text-sky-400" />
+                      )}
+                      <span>
+                        {btStatus === 'connected'
+                          ? `BLE: ${btDeviceName || 'Conectado'}`
+                          : btStatus === 'scanning'
+                          ? 'Buscando...'
+                          : 'Bluetooth BLE'}
+                      </span>
+                    </button>
+                  )}
+
+                  {transmissionTarget === 'code' && (
+                    <button
+                      type="button"
+                      onClick={onRegenerateCode}
+                      className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-slate-300 hover:text-white transition-colors"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Novo Código</span>
+                    </button>
+                  )}
+
+                  {transmissionTarget === 'code' && onStartFixedTransmission && (
+                    <button
+                      type="button"
+                      onClick={onStartFixedTransmission}
+                      className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                    >
+                      <Tv className="w-3 h-3" />
+                      <span>Mudar p/ Telão Fixo</span>
+                    </button>
+                  )}
+
+                  {transmissionTarget === 'fixed' && onStartCodeTransmission && (
+                    <button
+                      type="button"
+                      onClick={onStartCodeTransmission}
+                      className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-amber-300 hover:bg-amber-500/20 transition-colors"
+                    >
+                      <Hash className="w-3 h-3" />
+                      <span>Mudar p/ Código</span>
+                    </button>
+                  )}
+                </div>
+
+                {onStopTransmission && (
+                  <button
+                    type="button"
+                    onClick={onStopTransmission}
+                    className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1 font-semibold text-rose-300 hover:bg-rose-500/20 transition-colors"
+                  >
+                    <Power className="w-3 h-3" />
+                    <span>Encerrar Telão</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {cloudRelayError && (
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-rose-500/30 pt-2 text-[11px] text-rose-300">
@@ -531,71 +674,21 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
                     onClick={onRetryCloudSync}
                     className="rounded-md bg-rose-500/20 border border-rose-500/40 px-2.5 py-0.5 font-semibold text-rose-200 hover:bg-rose-500/30 transition-colors shrink-0"
                   >
-                    Tentar Sala Novamente
+                    Tentar Novamente
                   </button>
                 )}
               </div>
             )}
 
-            {fixedChurchLink && (
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2">
-                <div className="flex items-center gap-2 min-w-0 flex-1">
-                  <Tv className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                  <span className="text-emerald-300 font-semibold shrink-0">
-                    Link Fixo da Igreja Local (Sem Código):
-                  </span>
-                  <code className="font-mono text-slate-300 truncate max-w-[200px] sm:max-w-xs">
-                    {fixedChurchLink}
-                  </code>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => handleCopy('fixed', fixedChurchLink)}
-                    className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 font-bold text-slate-950 hover:bg-emerald-400 transition-colors"
-                  >
-                    {copiedItem === 'fixed' ? (
-                      <Check className="w-3 h-3" />
-                    ) : (
-                      <Copy className="w-3 h-3" />
-                    )}
-                    <span>{copiedItem === 'fixed' ? 'Fixo Copiado!' : 'Copiar Link Fixo'}</span>
-                  </button>
-                  {fixedChurchReceiverUrl && (
-                    <a
-                      href={fixedChurchReceiverUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-emerald-300 hover:bg-emerald-500/20 transition-colors"
-                    >
-                      <ExternalLink className="w-3 h-3" />
-                      <span>Abrir Fixo</span>
-                    </a>
-                  )}
-                  {onDownloadStandaloneHtml && fixedChurchCode && (
-                    <button
-                      type="button"
-                      onClick={() => onDownloadStandaloneHtml('fixed')}
-                      className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-emerald-300 hover:bg-emerald-500/20 transition-colors"
-                      title="Baixar arquivo permanente para o computador da igreja local"
-                    >
-                      <Download className="w-3 h-3" />
-                      <span>Fixo (.html)</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
             {isDevHost && publicUrlReachable === false && (
               <div className="border-t border-slate-800/80 pt-2 text-[11px] text-slate-400">
-                Dica: no AI Studio, clique em <strong className="text-slate-200">Compartilhar / Share</strong> no topo caso o link público retorne 404 em outra conta, ou use <strong className="text-emerald-300">Telão (.html)</strong>.
+                Se o link de prévia não abrir fora desta rede, clique em <strong className="text-slate-200">Compartilhar</strong> ou baixe em <strong className="text-emerald-300">Opções &gt; .html</strong>.
               </div>
             )}
           </div>
         </div>
 
-        {/* Bottom Navigation & Pairing Assistance */}
+        {/* Bottom Navigation */}
         <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-800 bg-slate-900/80 px-6 py-3.5">
           <div className="flex items-center gap-2">
             <button
@@ -607,7 +700,7 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
               className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:bg-slate-700 disabled:opacity-40 transition-colors"
             >
               <ChevronLeft className="w-4 h-4" />
-              <span>Slide Anterior</span>
+              <span>Anterior</span>
             </button>
 
             <span className="font-mono text-xs text-slate-400 px-2">
@@ -622,22 +715,17 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
               disabled={currentTopicIndex === sermon.topics.length - 1}
               className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:bg-slate-700 disabled:opacity-40 transition-colors"
             >
-              <span>Próximo Slide</span>
+              <span>Próximo</span>
               <ChevronRight className="w-4 h-4" />
             </button>
           </div>
 
-          <div className="flex items-center gap-4 text-xs text-slate-400">
-            <span className="hidden sm:inline">
-              Qualquer aparelho ou conta abre direto pelo link compartilhado ou pelo código {pairingCode || '...'}.
-            </span>
-            <button
-              onClick={onClose}
-              className="rounded-lg bg-amber-500 px-4 py-1.5 font-bold text-slate-950 hover:bg-amber-400 transition-colors"
-            >
-              Concluir
-            </button>
-          </div>
+          <button
+            onClick={onClose}
+            className="rounded-lg bg-amber-500 px-4 py-1.5 font-bold text-slate-950 hover:bg-amber-400 transition-colors"
+          >
+            Concluir
+          </button>
         </div>
       </div>
     </div>
