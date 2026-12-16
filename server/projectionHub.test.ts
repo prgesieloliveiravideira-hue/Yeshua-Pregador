@@ -271,4 +271,72 @@ test('audioState syncs play/pause, volume, and loop over WebSocket and REST whil
   assert.equal(cleared.audioState, null);
 });
 
+test('fixed church room accepts waiting display before host starts, mirrors 6-digit host updates, and survives temp code rotation', () => {
+  assert.equal(normalizePairingCode('FIXO_IgrejaSede_1'), 'FIXO_IgrejaSede_1');
+  assert.equal(normalizePairingCode('fixo'), 'FIXO');
+  assert.equal(isValidPairingCode('FIXO_IgrejaSede_1'), true);
+  assert.equal(isValidPairingCode('FIXO'), true);
+
+  const hub = new ProjectionHub();
+  const churchDisplay = new MockSocket();
+  const preacherTablet = new MockSocket();
+
+  // Fixed church display opens bookmark before the preacher starts the service
+  const earlyJoin = hub.joinRoom(churchDisplay, 'FIXO_IgrejaSede_1');
+  assert.equal(earlyJoin.ok, true);
+  if (earlyJoin.ok) {
+    assert.equal(earlyJoin.state.sermonId, 'waiting-fixed');
+    assert.equal(earlyJoin.state.controllerOnline, false);
+  }
+
+  // Preacher starts session with both temporary 6-digit code and permanent church alias
+  const hosted = hub.hostRoom(preacherTablet, {
+    preferredCode: '445566',
+    fixedCode: 'FIXO_IgrejaSede_1',
+    sermonId: 'sermon-domingo',
+    sermonTitle: 'Culto da Vitória',
+    mainPassage: 'Salmos 23:1',
+    topics: sampleTopics,
+    currentTopicIndex: 0,
+  });
+
+  assert.equal(hosted.code, '445566');
+  assert.equal(hosted.connectedDisplays, 1);
+  assert.equal(churchDisplay.lastMessage().state.sermonTitle, 'Culto da Vitória');
+  assert.equal(churchDisplay.lastMessage().state.controllerOnline, true);
+
+  // Preacher advances slide via temp code -> fixed display mirrors automatically
+  hub.handleMessage(
+    preacherTablet,
+    JSON.stringify({
+      type: 'session:update',
+      code: '445566',
+      patch: { currentTopicIndex: 1, slideTheme: 'gold' },
+    })
+  );
+  assert.equal(churchDisplay.lastMessage().state.currentTopicIndex, 1);
+  assert.equal(churchDisplay.lastMessage().state.slideTheme, 'gold');
+
+  // Preacher regenerates a fresh 6-digit guest code -> fixed church display remains connected & updated
+  const rotated = hub.hostRoom(preacherTablet, {
+    preferredCode: '778899',
+    fixedCode: 'FIXO_IgrejaSede_1',
+    sermonId: 'sermon-domingo',
+    sermonTitle: 'Culto da Vitória',
+    mainPassage: 'Salmos 23:1',
+    topics: sampleTopics,
+    currentTopicIndex: 1,
+  });
+  assert.equal(rotated.code, '778899');
+  assert.equal(rotated.connectedDisplays, 1);
+  assert.equal(churchDisplay.lastMessage().state.sermonTitle, 'Culto da Vitória');
+
+  // HTTP polling on a fixed church room before host starts returns standby state (HTTP 200) instead of null/404
+  const httpStandby = hub.getRoomSnapshot('FIXO_HttpEarly_2', { displayClientId: 'disp-http-2' });
+  assert.ok(httpStandby);
+  assert.equal(httpStandby?.sermonId, 'waiting-fixed');
+  assert.equal(httpStandby?.controllerOnline, false);
+  assert.equal(httpStandby?.connectedDisplays, 1);
+});
+
 

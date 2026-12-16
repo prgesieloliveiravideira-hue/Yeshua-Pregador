@@ -22,10 +22,12 @@ interface RoomEntry {
   displays: Set<ProjectionSocketLike>;
   lastHttpHostAt?: number;
   httpDisplays: Map<string, number>;
+  fixedAliasCode?: string;
 }
 
 export interface HostPayload {
   preferredCode?: string;
+  fixedCode?: string;
   sermonId: string;
   sermonTitle: string;
   mainPassage: string;
@@ -43,8 +45,22 @@ const ROOM_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 const HTTP_HOST_ACTIVE_WINDOW_MS = 25_000;
 const HTTP_DISPLAY_ACTIVE_WINDOW_MS = 12_000;
 
+export function isFixedChurchCode(code: string): boolean {
+  return code === 'FIXO' || /^FIXO_[a-zA-Z0-9_-]{4,64}$/.test(code);
+}
+
 export function normalizePairingCode(raw: string): string {
-  const cleaned = String(raw || '')
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (/^fixo$/i.test(trimmed)) return 'FIXO';
+  if (/^fixo_/i.test(trimmed)) {
+    const suffix = trimmed
+      .slice(5)
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 64);
+    return suffix.length >= 4 ? `FIXO_${suffix}` : '';
+  }
+  const cleaned = trimmed
     .toUpperCase()
     .replace(/^IDE-?/i, '')
     .replace(/[^0-9]/g, '');
@@ -52,7 +68,7 @@ export function normalizePairingCode(raw: string): string {
 }
 
 export function isValidPairingCode(code: string): boolean {
-  return /^\d{6}$/.test(code);
+  return /^\d{6}$/.test(code) || isFixedChurchCode(code);
 }
 
 function sanitizeTheme(theme?: string): SlideTheme {
@@ -98,8 +114,34 @@ export class ProjectionHub {
     this.pruneExpiredRooms();
     const code = normalizePairingCode(rawCode);
     if (!isValidPairingCode(code)) return null;
-    const room = this.rooms.get(code);
-    if (!room) return null;
+    let room = this.rooms.get(code);
+    if (!room) {
+      if (!isFixedChurchCode(code)) return null;
+      const now = Date.now();
+      room = {
+        snapshot: {
+          code,
+          sermonId: 'waiting-fixed',
+          sermonTitle: 'Telão Fixo da Igreja Local',
+          mainPassage: '',
+          topics: [],
+          currentTopicIndex: 0,
+          isBlackout: false,
+          slideTheme: 'noir',
+          presentationAspect: '16:9',
+          customVerseSlide: null,
+          audioState: null,
+          connectedDisplays: 0,
+          controllerOnline: false,
+          updatedAt: now,
+        },
+        controllers: new Set(),
+        displays: new Set(),
+        httpDisplays: new Map(),
+        fixedAliasCode: code,
+      };
+      this.rooms.set(code, room);
+    }
 
     if (options?.displayClientId) {
       const prevSize = this.countActiveHttpDisplays(room);
@@ -122,16 +164,32 @@ export class ProjectionHub {
     return room.httpDisplays.size;
   }
 
+  private countRoomDisplays(room: RoomEntry, now = Date.now()): number {
+    return Math.max(room.displays.size, this.countActiveHttpDisplays(room, now));
+  }
+
   private buildPublicSnapshot(room: RoomEntry): ProjectionRoomSnapshot {
     const now = Date.now();
-    const activeHttpDisplays = this.countActiveHttpDisplays(room, now);
     const hasHttpController =
       room.lastHttpHostAt !== undefined && now - room.lastHttpHostAt < HTTP_HOST_ACTIVE_WINDOW_MS;
 
+    let totalDisplays = this.countRoomDisplays(room, now);
+    if (room.fixedAliasCode && room.fixedAliasCode !== room.snapshot.code) {
+      const aliasRoom = this.rooms.get(room.fixedAliasCode);
+      if (aliasRoom) totalDisplays += this.countRoomDisplays(aliasRoom, now);
+    }
+    if (room.snapshot.code !== 'FIXO' && room.fixedAliasCode !== 'FIXO') {
+      const genericFixed = this.rooms.get('FIXO');
+      if (genericFixed && genericFixed.snapshot.sermonId !== 'waiting-fixed') {
+        totalDisplays += this.countRoomDisplays(genericFixed, now);
+      }
+    }
+
     return {
       ...room.snapshot,
-      connectedDisplays: Math.max(room.displays.size, activeHttpDisplays),
-      controllerOnline: room.controllers.size > 0 || hasHttpController,
+      connectedDisplays: totalDisplays,
+      controllerOnline:
+        room.controllers.size > 0 || hasHttpController || room.snapshot.controllerOnline,
     };
   }
 
@@ -170,6 +228,48 @@ export class ProjectionHub {
     }
   }
 
+  private mirrorToFixedTargets(
+    sourceRoom: RoomEntry,
+    viaHttp: boolean,
+    explicitFixedCode?: string
+  ): void {
+    const alias = explicitFixedCode ? normalizePairingCode(explicitFixedCode) : sourceRoom.fixedAliasCode;
+    const targets = new Set<string>();
+    if (alias && isFixedChurchCode(alias) && alias !== sourceRoom.snapshot.code) {
+      targets.add(alias);
+    }
+    if (sourceRoom.snapshot.code !== 'FIXO') {
+      targets.add('FIXO');
+    }
+
+    const now = Date.now();
+    for (const targetCode of targets) {
+      const existing = this.rooms.get(targetCode);
+      const mirroredSnapshot: ProjectionRoomSnapshot = {
+        ...sourceRoom.snapshot,
+        code: targetCode,
+        connectedDisplays: existing ? this.countRoomDisplays(existing, now) : 0,
+        controllerOnline:
+          sourceRoom.controllers.size > 0 ||
+          (viaHttp && sourceRoom.lastHttpHostAt !== undefined) ||
+          sourceRoom.snapshot.controllerOnline,
+        updatedAt: now,
+      };
+      const targetRoom: RoomEntry = existing || {
+        snapshot: mirroredSnapshot,
+        controllers: new Set(),
+        displays: new Set(),
+        httpDisplays: new Map(),
+      };
+      if (viaHttp) {
+        targetRoom.lastHttpHostAt = now;
+      }
+      targetRoom.snapshot = mirroredSnapshot;
+      this.rooms.set(targetCode, targetRoom);
+      this.broadcastRoom(targetRoom);
+    }
+  }
+
   private detachSocket(socket: ProjectionSocketLike): void {
     const membership = this.socketMembership.get(socket);
     if (!membership) return;
@@ -180,6 +280,7 @@ export class ProjectionHub {
 
     if (membership.role === 'controller') {
       room.controllers.delete(socket);
+      room.snapshot.controllerOnline = room.controllers.size > 0;
     } else {
       room.displays.delete(socket);
     }
@@ -197,6 +298,11 @@ export class ProjectionHub {
     const code = isValidPairingCode(normalizedPreferred)
       ? normalizedPreferred
       : this.generateCode();
+
+    const normalizedFixed = payload.fixedCode
+      ? normalizePairingCode(payload.fixedCode)
+      : '';
+    const fixedAliasCode = isFixedChurchCode(normalizedFixed) ? normalizedFixed : undefined;
 
     const safeTopics = Array.isArray(payload.topics) ? payload.topics.slice(0, 60) : [];
     const existing = this.rooms.get(code);
@@ -225,11 +331,13 @@ export class ProjectionHub {
       httpDisplays: new Map(),
     };
 
+    room.fixedAliasCode = fixedAliasCode || room.fixedAliasCode;
     room.snapshot = snapshot;
     room.controllers.add(socket);
     this.rooms.set(code, room);
     this.socketMembership.set(socket, { code, role: 'controller' });
 
+    this.mirrorToFixedTargets(room, false, room.fixedAliasCode);
     this.broadcastRoom(room);
     return this.buildPublicSnapshot(room);
   }
@@ -242,6 +350,11 @@ export class ProjectionHub {
     const code = isValidPairingCode(normalizedPreferred)
       ? normalizedPreferred
       : this.generateCode();
+    const normalizedFixed = payload.fixedCode
+      ? normalizePairingCode(payload.fixedCode)
+      : '';
+    const fixedAliasCode = isFixedChurchCode(normalizedFixed) ? normalizedFixed : undefined;
+
     const safeTopics = Array.isArray(payload.topics) ? payload.topics.slice(0, 60) : [];
     const existing = this.rooms.get(code);
     const now = Date.now();
@@ -270,9 +383,11 @@ export class ProjectionHub {
       displays: new Set(),
       httpDisplays: new Map(),
     };
+    room.fixedAliasCode = fixedAliasCode || room.fixedAliasCode;
     room.lastHttpHostAt = now;
     room.snapshot = snapshot;
     this.rooms.set(code, room);
+    this.mirrorToFixedTargets(room, true, room.fixedAliasCode);
     this.broadcastRoom(room);
     return this.buildPublicSnapshot(room);
   }
@@ -294,16 +409,42 @@ export class ProjectionHub {
       };
     }
 
-    const room = this.rooms.get(code);
+    let room = this.rooms.get(code);
     if (!room) {
-      this.sendJson(socket, {
-        type: 'session:error',
-        error: `Nenhuma transmissão ativa encontrada para o código ${code}. Verifique o tablet do pregador.`,
-      });
-      return {
-        ok: false,
-        error: `Nenhuma transmissão ativa encontrada para o código ${code}. Verifique o tablet do pregador.`,
-      };
+      if (isFixedChurchCode(code)) {
+        const waitingSnapshot: ProjectionRoomSnapshot = {
+          code,
+          sermonId: 'waiting-fixed',
+          sermonTitle: 'Telão Fixo da Igreja Local',
+          mainPassage: '',
+          topics: [],
+          currentTopicIndex: 0,
+          isBlackout: false,
+          slideTheme: 'noir',
+          presentationAspect: '16:9',
+          customVerseSlide: null,
+          audioState: null,
+          connectedDisplays: 1,
+          controllerOnline: false,
+          updatedAt: Date.now(),
+        };
+        room = {
+          snapshot: waitingSnapshot,
+          controllers: new Set(),
+          displays: new Set(),
+          httpDisplays: new Map(),
+        };
+        this.rooms.set(code, room);
+      } else {
+        this.sendJson(socket, {
+          type: 'session:error',
+          error: `Nenhuma transmissão ativa encontrada para o código ${code}. Verifique o tablet do pregador.`,
+        });
+        return {
+          ok: false,
+          error: `Nenhuma transmissão ativa encontrada para o código ${code}. Verifique o tablet do pregador.`,
+        };
+      }
     }
 
     this.detachSocket(socket);
@@ -327,56 +468,65 @@ export class ProjectionHub {
         | 'currentTopicIndex'
         | 'isBlackout'
         | 'slideTheme'
-          | 'presentationAspect'
-          | 'customVerseSlide'
-          | 'audioState'
-        >
+        | 'presentationAspect'
+        | 'customVerseSlide'
+        | 'audioState'
       >
-    ): ProjectionRoomSnapshot | null {
-      const membership = this.socketMembership.get(socket);
-      const code = normalizePairingCode(rawCode || membership?.code || '');
-      const room = this.rooms.get(code);
-      if (!room) return null;
+    > & { fixedCode?: string }
+  ): ProjectionRoomSnapshot | null {
+    const membership = this.socketMembership.get(socket);
+    const code = normalizePairingCode(rawCode || membership?.code || '');
+    const room = this.rooms.get(code);
+    if (!room) return null;
 
-      // Displays may only advance slides/blackout if no dedicated check blocks it,
-      // or we restrict full content mutation to controllers while allowing slide nav safely.
-      const nextTopics = Array.isArray(patch.topics) ? patch.topics.slice(0, 60) : room.snapshot.topics;
-      const nextIndex =
-        patch.currentTopicIndex !== undefined
-          ? clampTopicIndex(patch.currentTopicIndex, nextTopics)
-          : clampTopicIndex(room.snapshot.currentTopicIndex, nextTopics);
-
-      room.snapshot = {
-        ...room.snapshot,
-        sermonId: patch.sermonId !== undefined ? String(patch.sermonId) : room.snapshot.sermonId,
-        sermonTitle:
-          patch.sermonTitle !== undefined ? String(patch.sermonTitle) : room.snapshot.sermonTitle,
-        mainPassage:
-          patch.mainPassage !== undefined ? String(patch.mainPassage) : room.snapshot.mainPassage,
-        topics: nextTopics,
-        currentTopicIndex: nextIndex,
-        isBlackout:
-          patch.isBlackout !== undefined ? Boolean(patch.isBlackout) : room.snapshot.isBlackout,
-        slideTheme:
-          patch.slideTheme !== undefined ? sanitizeTheme(patch.slideTheme) : room.snapshot.slideTheme,
-        presentationAspect:
-          patch.presentationAspect !== undefined
-            ? normalizeSlideAspectRatio(patch.presentationAspect)
-            : room.snapshot.presentationAspect,
-        customVerseSlide:
-          patch.customVerseSlide !== undefined
-            ? patch.customVerseSlide
-            : room.snapshot.customVerseSlide,
-        audioState:
-          patch.audioState !== undefined
-            ? sanitizeProjectionAudioState(patch.audioState)
-            : room.snapshot.audioState ?? null,
-        updatedAt: Date.now(),
-      };
-
-      this.broadcastRoom(room);
-      return this.buildPublicSnapshot(room);
+    if (patch.fixedCode) {
+      const normalizedFixed = normalizePairingCode(patch.fixedCode);
+      if (isFixedChurchCode(normalizedFixed)) {
+        room.fixedAliasCode = normalizedFixed;
+      }
     }
+
+    // Displays may only advance slides/blackout if no dedicated check blocks it,
+    // or we restrict full content mutation to controllers while allowing slide nav safely.
+    const nextTopics = Array.isArray(patch.topics) ? patch.topics.slice(0, 60) : room.snapshot.topics;
+    const nextIndex =
+      patch.currentTopicIndex !== undefined
+        ? clampTopicIndex(patch.currentTopicIndex, nextTopics)
+        : clampTopicIndex(room.snapshot.currentTopicIndex, nextTopics);
+
+    room.snapshot = {
+      ...room.snapshot,
+      sermonId: patch.sermonId !== undefined ? String(patch.sermonId) : room.snapshot.sermonId,
+      sermonTitle:
+        patch.sermonTitle !== undefined ? String(patch.sermonTitle) : room.snapshot.sermonTitle,
+      mainPassage:
+        patch.mainPassage !== undefined ? String(patch.mainPassage) : room.snapshot.mainPassage,
+      topics: nextTopics,
+      currentTopicIndex: nextIndex,
+      isBlackout:
+        patch.isBlackout !== undefined ? Boolean(patch.isBlackout) : room.snapshot.isBlackout,
+      slideTheme:
+        patch.slideTheme !== undefined ? sanitizeTheme(patch.slideTheme) : room.snapshot.slideTheme,
+      presentationAspect:
+        patch.presentationAspect !== undefined
+          ? normalizeSlideAspectRatio(patch.presentationAspect)
+          : room.snapshot.presentationAspect,
+      customVerseSlide:
+        patch.customVerseSlide !== undefined
+          ? patch.customVerseSlide
+          : room.snapshot.customVerseSlide,
+      audioState:
+        patch.audioState !== undefined
+          ? sanitizeProjectionAudioState(patch.audioState)
+          : room.snapshot.audioState ?? null,
+      controllerOnline: true,
+      updatedAt: Date.now(),
+    };
+
+    this.mirrorToFixedTargets(room, false, room.fixedAliasCode);
+    this.broadcastRoom(room);
+    return this.buildPublicSnapshot(room);
+  }
 
   public regenerateCode(
     socket: ProjectionSocketLike,
@@ -385,7 +535,8 @@ export class ProjectionHub {
   ): ProjectionRoomSnapshot {
     const oldCode = normalizePairingCode(oldRawCode);
     const oldRoom = this.rooms.get(oldCode);
-    if (oldRoom) {
+    const preservedFixedAlias = oldRoom?.fixedAliasCode;
+    if (oldRoom && !isFixedChurchCode(oldCode)) {
       // Notify connected displays that the session code changed/ended
       for (const sock of oldRoom.displays) {
         this.sendJson(sock, {
@@ -400,7 +551,11 @@ export class ProjectionHub {
       this.rooms.delete(oldCode);
     }
 
-    return this.hostRoom(socket, { ...payload, preferredCode: undefined });
+    return this.hostRoom(socket, {
+      ...payload,
+      preferredCode: undefined,
+      fixedCode: payload.fixedCode || preservedFixedAlias,
+    });
   }
 
   public disconnect(socket: ProjectionSocketLike): void {

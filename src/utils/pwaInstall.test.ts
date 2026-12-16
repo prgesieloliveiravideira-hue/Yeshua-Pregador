@@ -83,3 +83,43 @@ test('getInstallInstructionsByPlatform returns structured guides for desktop, an
     assert.ok(getInstallPlatformLabel(platform).length > 3);
   }
 });
+
+test('detectInstallPlatform flags older Android tablets and legacy Chrome versions accurately', () => {
+  const android8Tablet = detectInstallPlatform(
+    'Mozilla/5.0 (Linux; Android 8.1.0; SM-T380) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/74.0.3729.157 Safari/537.36',
+    'Linux armv7l',
+    5
+  );
+  assert.equal(android8Tablet.platform, 'android');
+  assert.equal(android8Tablet.isAndroid, true);
+  assert.equal(android8Tablet.isTablet, true);
+  assert.equal(android8Tablet.isLegacyAndroid, true);
+  assert.equal(android8Tablet.androidVersion, 8);
+  assert.equal(android8Tablet.chromeVersion, 74);
+
+  const samsungLegacyTablet = detectInstallPlatform(
+    'Mozilla/5.0 (Linux; Android 9; SM-T510) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/11.2 Chrome/75.0.3770.143 Safari/537.36',
+    'Linux armv8l',
+    5
+  );
+  assert.equal(samsungLegacyTablet.platform, 'android');
+  assert.equal(samsungLegacyTablet.browser, 'samsung');
+  assert.equal(samsungLegacyTablet.isTablet, true);
+  assert.equal(samsungLegacyTablet.isLegacyAndroid, true);
+
+  const modernAndroidPhone = detectInstallPlatform(
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+    'Linux armv8l',
+    5
+  );
+  assert.equal(modernAndroidPhone.isLegacyAndroid, false);
+
+  const samsungGuide = getInstallInstructionsByPlatform('android', {
+    browser: 'samsung',
+    isTablet: true,
+    isLegacyAndroid: true,
+  });
+  assert.match(samsungGuide.title, /Tablet Android/);
+  assert.match(samsungGuide.steps[1].title, /Samsung/);
+  assert.ok(samsungGuide.legacyAndroidNote);
+});

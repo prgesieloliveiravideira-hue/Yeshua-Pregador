@@ -14,7 +14,11 @@ import {
   isValidBibleVersion,
   searchBibleVerses,
 } from './server/bibleService';
-import { ProjectionHub } from './server/projectionHub';
+import {
+  ProjectionHub,
+  isFixedChurchCode,
+  normalizePairingCode,
+} from './server/projectionHub';
 import fs from 'fs';
 import crypto from 'crypto';
 import {
@@ -285,8 +289,9 @@ async function startServer() {
 
   // Serves a self-contained HTML Telão receiver file usable on any PC/email even before AI Studio Share/Deploy
   app.get('/api/projection/telao-html', (req, res) => {
-    const code = String(req.query.codigo || '').replace(/[^0-9]/g, '').slice(0, 6);
-    const autoConnectInitialCode = req.query.auto === '1';
+    const rawCodigo = String(req.query.codigo || req.query.sala || '');
+    const code = normalizePairingCode(rawCodigo);
+    const autoConnectInitialCode = req.query.auto === '1' || isFixedChurchCode(code);
     const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
     const rawFirebaseConfig = JSON.parse(
       fs.readFileSync(configPath, 'utf8')
@@ -307,8 +312,11 @@ async function startServer() {
       autoConnectInitialCode,
       firebaseConfig,
     });
-    const fileName =
-      autoConnectInitialCode && code ? `IDE-Telao-Sala-${code}.html` : 'IDE-Telao-Parear.html';
+    const fileName = isFixedChurchCode(code)
+      ? 'IDE-Telao-Fixo-Igreja.html'
+      : autoConnectInitialCode && code
+      ? `IDE-Telao-Sala-${code}.html`
+      : 'IDE-Telao-Parear.html';
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
     return res.send(html);

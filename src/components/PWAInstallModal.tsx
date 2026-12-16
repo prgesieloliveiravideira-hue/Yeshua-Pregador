@@ -6,7 +6,6 @@ import {
   Download,
   ExternalLink,
   Laptop,
-  MoreVertical,
   Share,
   Smartphone,
   Tablet,
@@ -15,6 +14,7 @@ import {
 import {
   getInstallInstructionsByPlatform,
   type InstallPlatform,
+  type PlatformDetectionResult,
 } from '../utils/pwaInstall';
 
 interface PWAInstallModalProps {
@@ -23,6 +23,10 @@ interface PWAInstallModalProps {
   initialPlatform: InstallPlatform;
   isInstallable: boolean;
   isEmbedded: boolean;
+  isTablet?: boolean;
+  isLegacyAndroid?: boolean;
+  androidVersion?: number | null;
+  browser?: PlatformDetectionResult['browser'];
   onNativeInstall: () => Promise<boolean>;
 }
 
@@ -43,6 +47,10 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({
   initialPlatform,
   isInstallable,
   isEmbedded,
+  isTablet = false,
+  isLegacyAndroid = false,
+  androidVersion = null,
+  browser = 'chrome-edge',
   onNativeInstall,
 }) => {
   const [selectedPlatform, setSelectedPlatform] = useState<InstallPlatform>(initialPlatform);
@@ -58,7 +66,11 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({
 
   if (!isOpen || typeof document === 'undefined') return null;
 
-  const guide = getInstallInstructionsByPlatform(selectedPlatform);
+  const guide = getInstallInstructionsByPlatform(selectedPlatform, {
+    browser,
+    isTablet,
+    isLegacyAndroid,
+  });
   const appUrl =
     typeof window !== 'undefined' ? `${window.location.origin}/` : '/';
 
@@ -68,7 +80,19 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({
       setCopiedUrl(true);
       setTimeout(() => setCopiedUrl(false), 2500);
     } catch {
-      // Ignore clipboard permission errors
+      // Fallback copy for older Android WebViews without Clipboard API
+      try {
+        const tempInput = document.createElement('input');
+        tempInput.value = appUrl;
+        document.body.appendChild(tempInput);
+        tempInput.select();
+        document.execCommand('copy');
+        document.body.removeChild(tempInput);
+        setCopiedUrl(true);
+        setTimeout(() => setCopiedUrl(false), 2500);
+      } catch {
+        // Ignore clipboard errors
+      }
     }
   };
 
@@ -97,7 +121,7 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({
         <div className="flex items-center justify-between gap-3 border-b border-[#EFECE4] dark:border-slate-800 px-5 py-4">
           <div className="flex items-center gap-3 min-w-0">
             <img
-              src="/icon.svg"
+              src="/pwa-192x192.png"
               alt="Ícone YESHUA"
               className="h-10 w-10 rounded-xl shadow-xs shrink-0"
             />
@@ -222,6 +246,49 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({
               </p>
             </div>
 
+            {selectedPlatform === 'android' && (
+              <div
+                data-testid="legacy-android-tablet-guide"
+                className="rounded-xl border border-amber-500/40 bg-[#FDF8EC] dark:bg-amber-500/10 p-3.5 space-y-2.5"
+              >
+                <div className="space-y-1">
+                  <p className="text-xs font-bold text-stone-900 dark:text-amber-200">
+                    Tablet Android antigo{androidVersion ? ` (Android ${androidVersion})` : ''} ou sem botão automático?
+                  </p>
+                  <p className="text-[11px] text-stone-700 dark:text-slate-200 leading-relaxed">
+                    Em tablets Android mais antigos (ou quando o navegador não mostra o aviso automático), abra este link direto no <strong>Google Chrome</strong> e toque em{' '}
+                    <strong>⋮ → Adicionar à tela inicial</strong> (ou no Samsung Internet:{' '}
+                    <strong>≡ → Adicionar página a → Tela inicial</strong>).
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <a
+                    href={appUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#F5B700] hover:bg-[#E5A900] px-3 py-1.5 text-xs font-bold text-stone-950 transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                    <span>Abrir Direto no Navegador</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyUrl()}
+                    data-testid="pwa-android-copy-link-btn"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
+                  >
+                    {copiedUrl ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span>{copiedUrl ? 'Link Copiado!' : 'Copiar Link para Chrome'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             <ol className="space-y-2.5">
               {guide.steps.map((step, index) => (
                 <li
@@ -236,9 +303,6 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({
                       <span>{step.title}</span>
                       {selectedPlatform === 'ios' && index === 1 && (
                         <Share className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
-                      )}
-                      {selectedPlatform === 'android' && index === 1 && (
-                        <MoreVertical className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
                       )}
                     </div>
                     <p className="text-[11px] text-stone-600 dark:text-slate-300 leading-relaxed">

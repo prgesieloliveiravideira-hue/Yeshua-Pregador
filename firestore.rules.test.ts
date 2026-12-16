@@ -154,7 +154,7 @@ describe('Firestore Security Rules & Dirty Dozen Specification', () => {
     assert.match(rulesText, /isOwner\(userId\)/);
   });
 
-  it('secures public shared projectionRooms by exact 6-digit code without login while blocking listing and deletions', () => {
+  it('secures public shared projectionRooms by exact 6-digit or fixed church code without login while blocking listing and deletions', () => {
     assert.match(rulesText, /match \/projectionRooms\/\{roomCode\}/);
     assert.match(rulesText, /allow get: if isValidRoomCode\(roomCode\);/);
     assert.match(rulesText, /allow list: if false;/);
@@ -162,6 +162,7 @@ describe('Firestore Security Rules & Dirty Dozen Specification', () => {
     assert.match(rulesText, /isValidProjectionRoom\(incoming\(\), roomCode\)/);
     assert.match(rulesText, /incoming\(\)\.hostUid == existing\(\)\.hostUid/);
     assert.match(rulesText, /data\.hostUid\.size\(\) >= 12/);
+    assert.match(rulesText, /FIXO_\[a-zA-Z0-9_\\\\-\]/);
     assert.doesNotMatch(
       rulesText,
       /match \/projectionRooms\/\{roomCode\}[\s\S]*request\.auth/
@@ -171,6 +172,11 @@ describe('Firestore Security Rules & Dirty Dozen Specification', () => {
 
     const roomCodeRegex = new RegExp(blueprint.entities.ProjectionRoom.properties.code.pattern);
     assert.equal(roomCodeRegex.test('482910'), true);
+    assert.equal(roomCodeRegex.test('FIXO_igreja123'), true);
+    assert.equal(roomCodeRegex.test('FIXO_user-abc_123'), true);
+    assert.equal(roomCodeRegex.test('FIXO_123'), false);
+    assert.equal(roomCodeRegex.test('FIXO'), false);
+    assert.equal(roomCodeRegex.test('FIXO_../evil'), false);
     assert.equal(roomCodeRegex.test('12345'), false);
     assert.equal(roomCodeRegex.test('abc123'), false);
   });

@@ -53,9 +53,12 @@ interface SlideProjectionModalProps {
   receiverBaseUrl: string;
   receiverDirectUrl: string;
   publicReceiverDirectUrl?: string;
+  fixedChurchCode?: string;
+  fixedChurchReceiverUrl?: string;
+  publicFixedChurchReceiverUrl?: string;
   isDevHost?: boolean;
   publicUrlReachable?: boolean | null;
-  onDownloadStandaloneHtml?: () => void;
+  onDownloadStandaloneHtml?: (mode?: 'temporary' | 'fixed') => void;
   onRetryCloudSync?: () => void;
   onRegenerateCode: () => void;
   isBlackout: boolean;
@@ -96,6 +99,9 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
   receiverBaseUrl,
   receiverDirectUrl,
   publicReceiverDirectUrl,
+  fixedChurchCode,
+  fixedChurchReceiverUrl,
+  publicFixedChurchReceiverUrl,
   isDevHost = false,
   publicUrlReachable = true,
   onDownloadStandaloneHtml,
@@ -124,11 +130,12 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
   onQuickUploadAudio,
 }) => {
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [copiedItem, setCopiedItem] = useState<'code' | 'link' | 'direct' | null>(null);
+  const [copiedItem, setCopiedItem] = useState<'code' | 'link' | 'direct' | 'fixed' | null>(null);
 
   if (!isOpen) return null;
 
   const sharedRoomLink = publicReceiverDirectUrl || receiverDirectUrl || receiverBaseUrl;
+  const fixedChurchLink = publicFixedChurchReceiverUrl || fixedChurchReceiverUrl || '';
 
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
@@ -142,7 +149,7 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
     }
   };
 
-  const handleCopy = (type: 'code' | 'link' | 'direct', value: string) => {
+  const handleCopy = (type: 'code' | 'link' | 'direct' | 'fixed', value: string) => {
     navigator.clipboard?.writeText(value);
     setCopiedItem(type);
     setTimeout(() => setCopiedItem(null), 2000);
@@ -463,7 +470,7 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
                 {onDownloadStandaloneHtml && (
                   <button
                     type="button"
-                    onClick={onDownloadStandaloneHtml}
+                    onClick={() => onDownloadStandaloneHtml('temporary')}
                     className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors"
                     title="Arquivo único HTML que abre direto na apresentação em qualquer computador sem conta Google"
                   >
@@ -527,6 +534,56 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
                     Tentar Sala Novamente
                   </button>
                 )}
+              </div>
+            )}
+
+            {fixedChurchLink && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <Tv className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="text-emerald-300 font-semibold shrink-0">
+                    Link Fixo da Igreja Local (Sem Código):
+                  </span>
+                  <code className="font-mono text-slate-300 truncate max-w-[200px] sm:max-w-xs">
+                    {fixedChurchLink}
+                  </code>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('fixed', fixedChurchLink)}
+                    className="flex items-center gap-1 rounded-lg bg-emerald-500 px-2.5 py-1 font-bold text-slate-950 hover:bg-emerald-400 transition-colors"
+                  >
+                    {copiedItem === 'fixed' ? (
+                      <Check className="w-3 h-3" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>{copiedItem === 'fixed' ? 'Fixo Copiado!' : 'Copiar Link Fixo'}</span>
+                  </button>
+                  {fixedChurchReceiverUrl && (
+                    <a
+                      href={fixedChurchReceiverUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>Abrir Fixo</span>
+                    </a>
+                  )}
+                  {onDownloadStandaloneHtml && fixedChurchCode && (
+                    <button
+                      type="button"
+                      onClick={() => onDownloadStandaloneHtml('fixed')}
+                      className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                      title="Baixar arquivo permanente para o computador da igreja local"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>Fixo (.html)</span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 

@@ -1,11 +1,17 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildFixedChurchHostUid,
+  buildFixedChurchReceiverLink,
+  buildFixedChurchRoomCode,
   buildReceiverLink,
   firestoreDocToProjectionRoom,
   generateLocalHostId,
   isDevPreviewOrigin,
+  isFixedChurchCode,
   isLegacyOrInvalidProjectionRoomDoc,
+  isValidProjectionRoomCode,
+  normalizeProjectionCode,
   pickFreshRoomCode,
   resolvePublicReceiverOrigin,
   sanitizeProjectionRoomForFirestore,
@@ -132,7 +138,7 @@ describe('projectionSync cross-email link & Firestore room helpers', () => {
     assert.match(html, /Parear Telão com Celular ou Tablet/);
     assert.match(html, /Parear Celular \/ Tablet/);
     assert.match(html, /URLSearchParams\(window\.location\.search\)/);
-    assert.match(html, /hideError\(\);\s*renderRoom\(snap\.data\(\)\)/);
+    assert.match(html, /hideError\(\);\s*hideWaiting\(\);\s*renderRoom\(snap\.data\(\)\)/);
     assert.ok(!html.includes('</script>"'));
     assert.match(html, /\\u003c\/script>/);
     assert.match(html, /doc\(db, 'projectionRooms', code\)/);
@@ -334,6 +340,71 @@ describe('projectionSync cross-email link & Firestore room helpers', () => {
     });
     assert.deepEqual(restored?.audioState, payload.audioState);
     assert.equal(restored?.currentTopicIndex, 0);
+  });
+
+  it('builds deterministic Fixed Church room codes, permanent URLs, and standalone Telão HTML', () => {
+    const fixedCode = buildFixedChurchRoomCode('GoogleUser_AbCd1234');
+    assert.equal(fixedCode, 'FIXO_GoogleUser_AbCd1234');
+    assert.equal(isFixedChurchCode(fixedCode), true);
+    assert.equal(isValidProjectionRoomCode(fixedCode), true);
+    assert.equal(normalizeProjectionCode('  fixo_IgrejaLocal1  '), 'FIXO_IgrejaLocal1');
+    assert.equal(normalizeProjectionCode('fixo'), 'FIXO');
+
+    const fixedHost = buildFixedChurchHostUid('uid123');
+    assert.ok(fixedHost.length >= 12);
+
+    const devOrigin =
+      'https://ais-dev-yelf6unalcznz7gsbeqtxp-903805125025.us-east1.run.app';
+    const expectedPre =
+      'https://ais-pre-yelf6unalcznz7gsbeqtxp-903805125025.us-east1.run.app';
+
+    assert.equal(
+      buildFixedChurchReceiverLink(devOrigin, fixedCode),
+      `${expectedPre}/?telao=fixo&sala=FIXO_GoogleUser_AbCd1234`
+    );
+    assert.equal(
+      buildReceiverLink(devOrigin, fixedCode),
+      `${expectedPre}/?telao=fixo&sala=FIXO_GoogleUser_AbCd1234`
+    );
+
+    const sermon: Sermon = {
+      id: 'sermon-fixed-1',
+      title: 'Culto de Domingo',
+      theme: 'Adoração',
+      mainPassage: 'Salmos 100:1',
+      targetTotalMinutes: 35,
+      createdAt: '2026-12-16',
+      updatedAt: '2026-12-16',
+      topics: [{ id: 't1', order: 1, title: 'Intro', targetMinutes: 10, notes: [] }],
+    };
+    const payload = sanitizeProjectionRoomForFirestore(
+      {
+        code: fixedCode,
+        hostUid: fixedHost,
+        sermon,
+        currentTopicIndex: 0,
+        isBlackout: false,
+        slideTheme: 'noir',
+        customVerseSlide: null,
+      },
+      { createdAt: 'C', updatedAt: 'U' }
+    );
+    assert.equal(payload.code, fixedCode);
+
+    const standaloneFixedHtml = buildStandaloneTelaoHtml({
+      initialCode: fixedCode,
+      autoConnectInitialCode: true,
+      firebaseConfig: {
+        projectId: 'studied-vortex-pbcxw',
+        appId: '1:123:web:abc',
+        apiKey: 'AIzaTestKey',
+        authDomain: 'studied-vortex-pbcxw.firebaseapp.com',
+        firestoreDatabaseId: 'ai-studio-db-test',
+      },
+    });
+    assert.match(standaloneFixedHtml, /const initialCode = "FIXO_GoogleUser_AbCd1234"/);
+    assert.match(standaloneFixedHtml, /const autoConnectInitialCode = true;/);
+    assert.match(standaloneFixedHtml, /id="waiting-box"/);
   });
 });
 

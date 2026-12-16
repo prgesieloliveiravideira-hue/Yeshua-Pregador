@@ -18,11 +18,17 @@ import type {
   SlideTheme,
 } from '../types';
 import {
+  buildFixedChurchHostUid,
+  buildFixedChurchReceiverLink,
+  buildFixedChurchRoomCode,
   buildReceiverLink,
   firestoreDocToProjectionRoom,
   generateLocalHostId,
   isDevPreviewOrigin,
+  isFixedChurchCode,
   isLegacyOrInvalidProjectionRoomDoc,
+  isValidProjectionRoomCode,
+  normalizeProjectionCode,
   pickFreshRoomCode,
   sanitizeProjectionRoomForFirestore,
 } from './projectionSync';
@@ -43,13 +49,33 @@ export function getReceiverLink(
   return buildReceiverLink(window.location.origin, code, options);
 }
 
+export function getFixedChurchReceiverLink(
+  fixedCode?: string,
+  options?: { preferPublicOrigin?: boolean }
+): string {
+  if (typeof window === 'undefined') return '';
+  return buildFixedChurchReceiverLink(window.location.origin, fixedCode, options);
+}
+
 export function isRunningOnDevPreview(): boolean {
   if (typeof window === 'undefined') return false;
   return isDevPreviewOrigin(window.location.origin);
 }
 
 export function formatPairingCodeInput(raw: string): string {
-  return raw
+  const trimmed = String(raw || '').trim();
+  if (/^fixo/i.test(trimmed)) {
+    if (/^fixo$/i.test(trimmed)) return 'FIXO';
+    if (/^fixo_/i.test(trimmed)) {
+      const cleanSuffix = trimmed
+        .slice(5)
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 64);
+      return `FIXO_${cleanSuffix}`;
+    }
+    return trimmed.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 69);
+  }
+  return trimmed
     .toUpperCase()
     .replace(/^IDE-?/i, '')
     .replace(/[^0-9]/g, '')
@@ -96,6 +122,7 @@ interface UseProjectionHostOptions {
   slideTheme: SlideTheme;
   customVerseSlide: CustomVerseSlide | null;
   audioState?: ProjectionAudioState | null;
+  hostIdentityUid?: string | null;
 }
 
 export function useProjectionHost({
@@ -105,6 +132,7 @@ export function useProjectionHost({
   slideTheme,
   customVerseSlide,
   audioState = null,
+  hostIdentityUid = null,
 }: UseProjectionHostOptions) {
   const [pairingCode, setPairingCode] = useState<string>(() => {
     try {
@@ -131,6 +159,13 @@ export function useProjectionHost({
   const cloudDebounceTimerRef = useRef<number | null>(null);
   const codeRef = useRef(pairingCode);
   const localHostIdRef = useRef<string>(getOrCreateLocalHostId());
+  const identitySource = hostIdentityUid?.trim() || localHostIdRef.current;
+  const fixedChurchCode = buildFixedChurchRoomCode(identitySource);
+  const fixedHostUid = buildFixedChurchHostUid(identitySource);
+  const fixedChurchCodeRef = useRef(fixedChurchCode);
+  const fixedHostUidRef = useRef(fixedHostUid);
+  fixedChurchCodeRef.current = fixedChurchCode;
+  fixedHostUidRef.current = fixedHostUid;
   const knownCreatedCodesRef = useRef<Set<string>>(new Set());
   const rotatedRejectedCodesRef = useRef<Set<string>>(new Set());
   const isWritingCloudRef = useRef(false);
@@ -183,6 +218,7 @@ export function useProjectionHost({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           preferredCode: preferred,
+          fixedCode: fixedChurchCodeRef.current,
           sermonId: snap.sermon.id,
           sermonTitle: snap.sermon.title,
           mainPassage: snap.sermon.mainPassage,
@@ -232,6 +268,7 @@ export function useProjectionHost({
         type: 'session:host',
         payload: {
           preferredCode: freshCode,
+          fixedCode: fixedChurchCodeRef.current,
           sermonId: snap.sermon.id,
           sermonTitle: snap.sermon.title,
           mainPassage: snap.sermon.mainPassage,
@@ -269,6 +306,8 @@ export function useProjectionHost({
     }
 
     const activeCode = codeRef.current;
+    const fixedCode = fixedChurchCodeRef.current;
+    const fixedHost = fixedHostUidRef.current;
     const snap = latestStateRef.current;
     const hostUidStr = localHostIdRef.current;
     if (!activeCode || !/^\d{6}$/.test(activeCode)) {
@@ -288,13 +327,17 @@ export function useProjectionHost({
     pendingCloudSyncRef.current = false;
 
     const roomPath = `projectionRooms/${activeCode}`;
-    const roomRef = doc(db, 'projectionRooms', activeCode);
 
-    try {
+    const syncTargetRoom = async (
+      targetCode: string,
+      targetHostUid: string,
+      allowRotation: boolean
+    ): Promise<'ok' | 'rotated'> => {
+      const roomRef = doc(db, 'projectionRooms', targetCode);
       const payload = sanitizeProjectionRoomForFirestore(
         {
-          code: activeCode,
-          hostUid: hostUidStr,
+          code: targetCode,
+          hostUid: targetHostUid,
           sermon: snap.sermon,
           currentTopicIndex: snap.currentTopicIndex,
           isBlackout: snap.isBlackout,
@@ -309,7 +352,7 @@ export function useProjectionHost({
       );
 
       const writeRoomDoc = async (forceServerCheck: boolean): Promise<'ok' | 'rotated'> => {
-        if (forceServerCheck || !knownCreatedCodesRef.current.has(activeCode)) {
+        if (forceServerCheck || !knownCreatedCodesRef.current.has(targetCode)) {
           let existingSnap = forceServerCheck
             ? await getDocFromServer(roomRef)
             : await getDoc(roomRef);
@@ -324,14 +367,14 @@ export function useProjectionHost({
 
           if (!existingSnap.exists()) {
             await setDoc(roomRef, payload);
-            knownCreatedCodesRef.current.add(activeCode);
+            knownCreatedCodesRef.current.add(targetCode);
             return 'ok';
           }
 
           const existingData = existingSnap.data() as Record<string, unknown>;
           if (
-            existingData?.hostUid === hostUidStr &&
-            !isLegacyOrInvalidProjectionRoomDoc(existingData, hostUidStr, activeCode)
+            existingData?.hostUid === targetHostUid &&
+            !isLegacyOrInvalidProjectionRoomDoc(existingData, targetHostUid, targetCode)
           ) {
             try {
               await updateDoc(roomRef, {
@@ -347,7 +390,7 @@ export function useProjectionHost({
                 audioState: payload.audioState,
                 updatedAt: serverTimestamp(),
               });
-              knownCreatedCodesRef.current.add(activeCode);
+              knownCreatedCodesRef.current.add(targetCode);
               return 'ok';
             } catch (updateErr) {
               const uCode = (updateErr as { code?: string })?.code || '';
@@ -358,17 +401,21 @@ export function useProjectionHost({
                 uMsg.includes('permission') ||
                 uMsg.includes('not-found')
               ) {
-                rotatedRejectedCodesRef.current.add(activeCode);
-                knownCreatedCodesRef.current.delete(activeCode);
+                if (allowRotation) {
+                  rotatedRejectedCodesRef.current.add(targetCode);
+                }
+                knownCreatedCodesRef.current.delete(targetCode);
                 return 'rotated';
               }
               throw updateErr;
             }
           }
 
-          // Room code belongs to another session/device or old schema; rotate automatically
-          rotatedRejectedCodesRef.current.add(activeCode);
-          knownCreatedCodesRef.current.delete(activeCode);
+          // Room code belongs to another session/device or old schema; rotate automatically for temp codes
+          if (allowRotation) {
+            rotatedRejectedCodesRef.current.add(targetCode);
+          }
+          knownCreatedCodesRef.current.delete(targetCode);
           return 'rotated';
         }
 
@@ -388,9 +435,8 @@ export function useProjectionHost({
         return 'ok';
       };
 
-      let outcome: 'ok' | 'rotated';
       try {
-        outcome = await writeRoomDoc(false);
+        return await writeRoomDoc(false);
       } catch (firstErr) {
         const errCode = (firstErr as { code?: string })?.code || '';
         const errMsg = (firstErr instanceof Error ? firstErr.message : String(firstErr || '')).toLowerCase();
@@ -402,9 +448,13 @@ export function useProjectionHost({
         if (!isRecoverable) {
           throw firstErr;
         }
-        knownCreatedCodesRef.current.delete(activeCode);
-        outcome = await writeRoomDoc(true);
+        knownCreatedCodesRef.current.delete(targetCode);
+        return await writeRoomDoc(true);
       }
+    };
+
+    try {
+      const outcome = await syncTargetRoom(activeCode, hostUidStr, true);
 
       if (outcome === 'rotated') {
         const excluded = new Set(rotatedRejectedCodesRef.current);
@@ -414,6 +464,15 @@ export function useProjectionHost({
         applyRotatedRoomCode(freshCode);
         pendingCloudSyncRef.current = true;
         return;
+      }
+
+      // Mirror live sermon state to the pastor's permanent local-church fixed room
+      if (isFixedChurchCode(fixedCode)) {
+        try {
+          await syncTargetRoom(fixedCode, fixedHost, false);
+        } catch {
+          // Non-fatal: LAN WebSocket/REST fixed channel and temporary 6-digit cloud room remain active
+        }
       }
 
       if (cloudRetryTimerRef.current) {
@@ -507,6 +566,7 @@ export function useProjectionHost({
             type: 'session:host',
             payload: {
               preferredCode: codeRef.current || undefined,
+              fixedCode: fixedChurchCodeRef.current,
               sermonId: snap.sermon.id,
               sermonTitle: snap.sermon.title,
               mainPassage: snap.sermon.mainPassage,
@@ -589,6 +649,7 @@ export function useProjectionHost({
       type: 'session:update',
       code: pairingCode,
       patch: {
+        fixedCode: fixedChurchCode,
         sermonId: sermon.id,
         sermonTitle: sermon.title,
         mainPassage: sermon.mainPassage,
@@ -608,6 +669,8 @@ export function useProjectionHost({
 
     const fastSig = JSON.stringify([
       pairingCode,
+      fixedChurchCode,
+      fixedHostUid,
       localHostIdRef.current,
       sermon.id,
       currentTopicIndex,
@@ -637,6 +700,8 @@ export function useProjectionHost({
     }
   }, [
     pairingCode,
+    fixedChurchCode,
+    fixedHostUid,
     sermon.id,
     sermon.title,
     sermon.mainPassage,
@@ -690,11 +755,12 @@ export function useProjectionHost({
     return () => window.removeEventListener('focus', handleFocus);
   }, [recheckPublicUrl]);
 
-  const downloadStandaloneTelaoFile = useCallback(() => {
-    const code = codeRef.current || '';
+  const downloadStandaloneTelaoFile = useCallback((mode: 'temporary' | 'fixed' = 'temporary') => {
+    const isFixed = mode === 'fixed';
+    const code = isFixed ? fixedChurchCodeRef.current : codeRef.current || '';
     const html = buildStandaloneTelaoHtml({
       initialCode: code,
-      autoConnectInitialCode: false,
+      autoConnectInitialCode: isFixed,
       firebaseConfig: {
         ...firebaseConfig,
         firestoreDatabaseId: FIRESTORE_DATABASE_ID,
@@ -704,7 +770,7 @@ export function useProjectionHost({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'IDE-Telao-Parear.html';
+    a.download = isFixed ? 'IDE-Telao-Fixo-Igreja.html' : 'IDE-Telao-Parear.html';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -725,8 +791,19 @@ export function useProjectionHost({
     ? getReceiverLink(pairingCode, { preferPublicOrigin: false })
     : localPreviewBaseUrl;
 
+  const fixedChurchReceiverUrl = getFixedChurchReceiverLink(fixedChurchCode, {
+    preferPublicOrigin: usePublicOrigin,
+  });
+  const publicFixedChurchReceiverUrl = getFixedChurchReceiverLink(fixedChurchCode, {
+    preferPublicOrigin: true,
+  });
+  const localFixedChurchReceiverUrl = getFixedChurchReceiverLink(fixedChurchCode, {
+    preferPublicOrigin: false,
+  });
+
   return {
     pairingCode,
+    fixedChurchCode,
     isSocketConnected,
     isHttpFallbackActive,
     connectedDisplays,
@@ -744,25 +821,28 @@ export function useProjectionHost({
     publicReceiverDirectUrl,
     localPreviewBaseUrl,
     localPreviewDirectUrl,
+    fixedChurchReceiverUrl,
+    publicFixedChurchReceiverUrl,
+    localFixedChurchReceiverUrl,
   };
 }
 
 export type DisplayConnectionStatus =
   | 'idle'
   | 'connecting'
+  | 'waiting'
   | 'connected'
   | 'reconnecting'
   | 'error';
 
 export function useProjectionDisplay(initialCode = '') {
-  const cleanInitial = formatPairingCodeInput(initialCode);
-  const [inputCode, setInputCode] = useState(cleanInitial);
-  const [connectedCode, setConnectedCode] = useState<string>(
-    cleanInitial.length === 6 ? cleanInitial : ''
-  );
+  const cleanInitial = normalizeProjectionCode(initialCode);
+  const initialValid = isValidProjectionRoomCode(cleanInitial) || cleanInitial === 'FIXO';
+  const [inputCode, setInputCode] = useState(isFixedChurchCode(cleanInitial) ? '' : cleanInitial);
+  const [connectedCode, setConnectedCode] = useState<string>(initialValid ? cleanInitial : '');
   const [roomState, setRoomState] = useState<ProjectionRoomSnapshot | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<DisplayConnectionStatus>(
-    cleanInitial.length === 6 ? 'connecting' : 'idle'
+    initialValid ? (isFixedChurchCode(cleanInitial) ? 'waiting' : 'connecting') : 'idle'
   );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -771,7 +851,7 @@ export function useProjectionDisplay(initialCode = '') {
   const pingTimerRef = useRef<number | null>(null);
   const httpPollTimerRef = useRef<number | null>(null);
   const unsubFirestoreRef = useRef<(() => void) | null>(null);
-  const activeCodeRef = useRef<string>(cleanInitial.length === 6 ? cleanInitial : '');
+  const activeCodeRef = useRef<string>(initialValid ? cleanInitial : '');
   const manualDisconnectRef = useRef(false);
   const displayClientIdRef = useRef<string>(
     `disp-${Math.random().toString(36).slice(2, 10)}`
@@ -803,8 +883,9 @@ export function useProjectionDisplay(initialCode = '') {
 
   const connectWithCode = useCallback(
     async (rawCode: string) => {
-      const code = formatPairingCodeInput(rawCode);
-      if (code.length !== 6) {
+      const code = normalizeProjectionCode(rawCode);
+      const isFixedTarget = isFixedChurchCode(code);
+      if (!isValidProjectionRoomCode(code) && code !== 'FIXO') {
         setConnectionStatus('error');
         setErrorMessage('Digite o código completo de 6 dígitos gerado no tablet.');
         return;
@@ -814,7 +895,7 @@ export function useProjectionDisplay(initialCode = '') {
       manualDisconnectRef.current = false;
       activeCodeRef.current = code;
       setConnectedCode(code);
-      setConnectionStatus('connecting');
+      setConnectionStatus(isFixedTarget ? 'waiting' : 'connecting');
       setErrorMessage(null);
 
       let hasAnyState = false;
@@ -833,6 +914,12 @@ export function useProjectionDisplay(initialCode = '') {
         ) {
           return;
         }
+        // In Fixed Local Church mode, never show an error while waiting for the pastor to open the app
+        if (isFixedTarget) {
+          setConnectionStatus('waiting');
+          setErrorMessage(null);
+          return;
+        }
         if (firestoreResolved && firestoreNotFound && httpResolvedNotFound && wsResolvedNotFound) {
           setConnectionStatus('error');
           setErrorMessage(
@@ -842,44 +929,60 @@ export function useProjectionDisplay(initialCode = '') {
       };
 
       const applyRoomState = (nextState: ProjectionRoomSnapshot) => {
+        if (
+          isFixedTarget &&
+          nextState.sermonId === 'waiting-fixed' &&
+          nextState.topics.length === 0 &&
+          !nextState.customVerseSlide
+        ) {
+          setRoomState(nextState);
+          setConnectionStatus('waiting');
+          setErrorMessage(null);
+          return;
+        }
         hasAnyState = true;
         setRoomState(nextState);
         setConnectionStatus('connected');
         setErrorMessage(null);
       };
 
-      // 1. Cross-email & cross-origin real-time listener via Firestore
-      const firestorePath = `projectionRooms/${code}`;
-      unsubFirestoreRef.current = onSnapshot(
-        doc(db, 'projectionRooms', code),
-        (snapshot) => {
-          if (manualDisconnectRef.current || activeCodeRef.current !== code) return;
-          firestoreResolved = true;
+      // 1. Cross-email & cross-origin real-time listener via Firestore (skip bare local 'FIXO')
+      if (isValidProjectionRoomCode(code)) {
+        const firestorePath = `projectionRooms/${code}`;
+        unsubFirestoreRef.current = onSnapshot(
+          doc(db, 'projectionRooms', code),
+          (snapshot) => {
+            if (manualDisconnectRef.current || activeCodeRef.current !== code) return;
+            firestoreResolved = true;
 
-          if (snapshot.exists()) {
-            const parsed = firestoreDocToProjectionRoom(
-              snapshot.data() as Record<string, unknown>
-            );
-            if (parsed) {
-              firestoreNotFound = false;
-              hasFirestoreState = true;
-              applyRoomState(parsed);
-              return;
+            if (snapshot.exists()) {
+              const parsed = firestoreDocToProjectionRoom(
+                snapshot.data() as Record<string, unknown>
+              );
+              if (parsed) {
+                firestoreNotFound = false;
+                hasFirestoreState = true;
+                applyRoomState(parsed);
+                return;
+              }
             }
-          }
 
-          firestoreNotFound = true;
-          maybeShowNotFoundError();
-        },
-        (error) => {
-          firestoreResolved = true;
-          firestoreNotFound = true;
-          try {
-            handleFirestoreError(error, OperationType.GET, firestorePath);
-          } catch {}
-          maybeShowNotFoundError();
-        }
-      );
+            firestoreNotFound = true;
+            maybeShowNotFoundError();
+          },
+          (error) => {
+            firestoreResolved = true;
+            firestoreNotFound = true;
+            try {
+              handleFirestoreError(error, OperationType.GET, firestorePath);
+            } catch {}
+            maybeShowNotFoundError();
+          }
+        );
+      } else {
+        firestoreResolved = true;
+        firestoreNotFound = true;
+      }
 
       // 2. Same-origin / LAN / Bluetooth PAN low-latency WebSocket transport
       const openWs = (retryDelay = 1200) => {
@@ -988,9 +1091,9 @@ export function useProjectionDisplay(initialCode = '') {
     [cleanupTransports]
   );
 
-  // Auto-connect if launched with ?codigo=XXXXXX
+  // Auto-connect if launched with ?codigo=XXXXXX or ?telao=fixo&sala=FIXO_...
   useEffect(() => {
-    if (cleanInitial.length === 6) {
+    if (initialValid) {
       connectWithCode(cleanInitial);
     }
     return () => {
@@ -1011,9 +1114,18 @@ export function useProjectionDisplay(initialCode = '') {
     cleanupTransports();
     if (typeof window !== 'undefined' && window.location.search) {
       const params = new URLSearchParams(window.location.search);
-      if (params.has('codigo') || params.has('code')) {
-        params.delete('codigo');
-        params.delete('code');
+      let changed = false;
+      for (const k of ['codigo', 'code', 'sala', 'room']) {
+        if (params.has(k)) {
+          params.delete(k);
+          changed = true;
+        }
+      }
+      if (params.get('telao') === 'fixo') {
+        params.set('telao', '1');
+        changed = true;
+      }
+      if (changed) {
         const nextQuery = params.toString();
         const nextUrl = nextQuery
           ? `${window.location.pathname}?${nextQuery}`
@@ -1027,6 +1139,7 @@ export function useProjectionDisplay(initialCode = '') {
     inputCode,
     setInputCode: (val: string) => setInputCode(formatPairingCodeInput(val)),
     connectedCode,
+    isFixedMode: isFixedChurchCode(connectedCode),
     roomState,
     connectionStatus,
     errorMessage,

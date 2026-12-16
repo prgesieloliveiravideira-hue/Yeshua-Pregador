@@ -1,3 +1,5 @@
+import { normalizeProjectionCode } from './projectionSync';
+
 export interface StandaloneTelaoFirebaseConfig {
   projectId: string;
   appId: string;
@@ -13,9 +15,7 @@ export function buildStandaloneTelaoHtml(options: {
   autoConnectInitialCode?: boolean;
   firebaseConfig: StandaloneTelaoFirebaseConfig;
 }): string {
-  const safeCode = String(options.initialCode || '')
-    .replace(/[^0-9]/g, '')
-    .slice(0, 6);
+  const safeCode = normalizeProjectionCode(options.initialCode || '');
   const autoConnectFlag = Boolean(options.autoConnectInitialCode);
 
   const safeConfigJson = JSON.stringify({
@@ -471,6 +471,7 @@ export function buildStandaloneTelaoHtml(options: {
         <p>Funciona em qualquer computador ou e-mail, sem precisar de login. Digite o código de 6 dígitos exibido no Celular ou Tablet do pregador.</p>
         <form id="pairing-form">
           <input id="code-input" class="code-input" type="text" inputmode="numeric" maxlength="6" placeholder="000000" autofocus />
+          <div id="waiting-box" class="alert-box hidden" style="border-color:rgba(245,158,11,0.45);background:rgba(245,158,11,0.12);color:#fde68a;"></div>
           <div id="error-box" class="alert-box hidden"></div>
           <button id="connect-btn" class="btn-primary" type="submit">Parear e Projetar Slides</button>
           <button id="quick-code-btn" class="btn-secondary hidden" type="button"></button>
@@ -522,6 +523,7 @@ export function buildStandaloneTelaoHtml(options: {
       const stageBackdrop = document.getElementById('stage-backdrop');
       const stageView = document.getElementById('stage-view');
       const codeInput = document.getElementById('code-input');
+      const waitingBox = document.getElementById('waiting-box');
       const errorBox = document.getElementById('error-box');
       const connectBtn = document.getElementById('connect-btn');
       const quickCodeBtn = document.getElementById('quick-code-btn');
@@ -542,6 +544,21 @@ export function buildStandaloneTelaoHtml(options: {
       let unsub = null;
       let loadedAudioUrl = '';
 
+      function normalizeCode(raw) {
+        const trimmed = String(raw || '').trim();
+        if (!trimmed) return '';
+        if (/^fixo$/i.test(trimmed)) return 'FIXO';
+        if (/^fixo_/i.test(trimmed)) {
+          const suf = trimmed.slice(5).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+          return suf.length >= 4 ? 'FIXO_' + suf : '';
+        }
+        return trimmed.toUpperCase().replace(/^IDE-?/i, '').replace(/[^0-9]/g, '').slice(0, 6);
+      }
+
+      function isFixedCode(code) {
+        return code === 'FIXO' || /^FIXO_[a-zA-Z0-9_-]{4,64}$/.test(code);
+      }
+
       function esc(str) {
         return String(str || '')
           .replace(/&/g, '&amp;')
@@ -554,7 +571,22 @@ export function buildStandaloneTelaoHtml(options: {
         return String(text || '').trim().replace(/^["“”']+/, '').replace(/["“”']+$/, '').trim();
       }
 
+      function showWaiting(msg) {
+        if (waitingBox) {
+          waitingBox.textContent = msg;
+          waitingBox.classList.remove('hidden');
+        }
+      }
+
+      function hideWaiting() {
+        if (waitingBox) {
+          waitingBox.textContent = '';
+          waitingBox.classList.add('hidden');
+        }
+      }
+
       function showError(msg) {
+        hideWaiting();
         errorBox.textContent = msg;
         errorBox.classList.remove('hidden');
       }
@@ -683,7 +715,7 @@ export function buildStandaloneTelaoHtml(options: {
         slideFooter.classList.toggle('hidden', isBlackout || isOriginalSlide);
         topAccent.classList.toggle('hidden', isBlackout || isOriginalSlide);
         slideBody.classList.toggle('hidden', isBlackout);
-        barRoom.textContent = 'Sala ' + (data.code || '');
+        barRoom.textContent = isFixedCode(data.code || '') ? 'Telão Fixo da Igreja' : ('Sala ' + (data.code || ''));
 
         const customBg = String(embedded.customBackgroundUrl || (topic && topic.customBackgroundUrl) || '').trim();
         const hasImageBg = Boolean(!isBlackout && (hasCustomVerse || (customBg && customBg !== 'none' && customBg !== 'solid')));
@@ -798,15 +830,28 @@ export function buildStandaloneTelaoHtml(options: {
       }
 
       function connectRoom(raw) {
-        const code = String(raw || '').replace(/[^0-9]/g, '').slice(0, 6);
-        if (code.length !== 6) {
+        const code = normalizeCode(raw);
+        const fixedMode = isFixedCode(code);
+        if (!fixedMode && code.length !== 6) {
           showError('Digite o código completo de 6 dígitos exibido no Celular ou Tablet do pregador.');
           return;
         }
         hideError();
-        connectBtn.disabled = true;
-        connectBtn.textContent = 'Pareando com Celular/Tablet...';
+        if (fixedMode) {
+          showWaiting('⛪ Telão Fixo da Igreja Local conectado. Aguardando o pregador iniciar os slides no celular ou tablet...');
+          connectBtn.disabled = false;
+          connectBtn.textContent = 'Parear e Projetar Slides';
+        } else {
+          hideWaiting();
+          connectBtn.disabled = true;
+          connectBtn.textContent = 'Pareando com Celular/Tablet...';
+        }
         if (unsub) { unsub(); unsub = null; }
+
+        if (code === 'FIXO') {
+          showWaiting('Abra este arquivo baixado do painel Telão Fixo ou use o Link Fixo com identificador da igreja.');
+          return;
+        }
 
         unsub = onSnapshot(
           doc(db, 'projectionRooms', code),
@@ -816,10 +861,15 @@ export function buildStandaloneTelaoHtml(options: {
             if (!snap.exists()) {
               stageBackdrop.classList.add('hidden');
               pairingView.classList.remove('hidden');
-              showError('Sala ' + code + ' não encontrada no momento. Confira se o aparelho do pregador está com a apresentação aberta.');
+              if (fixedMode) {
+                showWaiting('⛪ Telão Fixo da Igreja Local conectado. Os slides aparecerão automaticamente assim que o pregador abrir o aplicativo.');
+              } else {
+                showError('Sala ' + code + ' não encontrada no momento. Confira se o aparelho do pregador está com a apresentação aberta.');
+              }
               return;
             }
             hideError();
+            hideWaiting();
             renderRoom(snap.data());
           },
           (err) => {
@@ -841,6 +891,7 @@ export function buildStandaloneTelaoHtml(options: {
         if (unsub) { unsub(); unsub = null; }
         syncTelaoAudio(null);
         hideError();
+        hideWaiting();
         codeInput.value = '';
         stageBackdrop.classList.add('hidden');
         pairingView.classList.remove('hidden');
@@ -868,21 +919,21 @@ export function buildStandaloneTelaoHtml(options: {
       });
 
       const params = new URLSearchParams(window.location.search);
-      const queryCode = String(params.get('codigo') || params.get('code') || '')
-        .replace(/[^0-9]/g, '')
-        .slice(0, 6);
+      const queryCode = normalizeCode(params.get('codigo') || params.get('code') || params.get('sala') || params.get('room') || '');
 
-      if (queryCode.length === 6) {
-        codeInput.value = queryCode;
+      if (queryCode.length === 6 || isFixedCode(queryCode)) {
+        if (!isFixedCode(queryCode)) codeInput.value = queryCode;
         connectRoom(queryCode);
-      } else if (autoConnectInitialCode && initialCode && initialCode.length === 6) {
-        codeInput.value = initialCode;
+      } else if (autoConnectInitialCode && initialCode && (initialCode.length === 6 || isFixedCode(initialCode))) {
+        if (!isFixedCode(initialCode)) codeInput.value = initialCode;
         connectRoom(initialCode);
-      } else if (initialCode && initialCode.length === 6 && quickCodeBtn) {
-        quickCodeBtn.textContent = 'Parear rápido com código ' + initialCode;
+      } else if (initialCode && (initialCode.length === 6 || isFixedCode(initialCode)) && quickCodeBtn) {
+        quickCodeBtn.textContent = isFixedCode(initialCode)
+          ? 'Conectar ao Telão Fixo da Igreja Local'
+          : 'Parear rápido com código ' + initialCode;
         quickCodeBtn.classList.remove('hidden');
         quickCodeBtn.addEventListener('click', () => {
-          codeInput.value = initialCode;
+          if (!isFixedCode(initialCode)) codeInput.value = initialCode;
           connectRoom(initialCode);
         });
       }

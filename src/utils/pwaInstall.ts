@@ -8,6 +8,9 @@ export interface PlatformDetectionResult {
   isIOS: boolean;
   isAndroid: boolean;
   isDesktop: boolean;
+  isLegacyAndroid: boolean;
+  androidVersion: number | null;
+  chromeVersion: number | null;
   browser: 'chrome-edge' | 'safari' | 'samsung' | 'firefox' | 'other';
 }
 
@@ -26,6 +29,14 @@ export interface PlatformInstallGuide {
     detail: string;
   }>;
   tip: string;
+  legacyAndroidNote?: string;
+}
+
+function parseVersionNumber(ua: string, regex: RegExp): number | null {
+  const match = ua.match(regex);
+  if (!match || !match[1]) return null;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 export function detectInstallPlatform(
@@ -60,12 +71,25 @@ export function detectInstallPlatform(
     browser = 'safari';
   }
 
+  const androidVersion = isAndroid ? parseVersionNumber(ua, /android\s+(\d+)/i) : null;
+  const chromeVersion =
+    browser === 'chrome-edge' ? parseVersionNumber(ua, /(?:chrome|chromium)\/(\d+)/i) : null;
+
+  const isLegacyAndroid = Boolean(
+    isAndroid &&
+      ((androidVersion !== null && androidVersion <= 10) ||
+        (chromeVersion !== null && chromeVersion < 88))
+  );
+
   return {
     platform,
     isTablet,
     isIOS,
     isAndroid,
     isDesktop: platform === 'desktop',
+    isLegacyAndroid,
+    androidVersion,
+    chromeVersion,
     browser,
   };
 }
@@ -89,7 +113,14 @@ export function getInstallPlatformLabel(platform: InstallPlatform): string {
   }
 }
 
-export function getInstallInstructionsByPlatform(platform: InstallPlatform): PlatformInstallGuide {
+export function getInstallInstructionsByPlatform(
+  platform: InstallPlatform,
+  options?: {
+    browser?: PlatformDetectionResult['browser'];
+    isTablet?: boolean;
+    isLegacyAndroid?: boolean;
+  }
+): PlatformInstallGuide {
   if (platform === 'ios') {
     return {
       platform: 'ios',
@@ -115,26 +146,38 @@ export function getInstallInstructionsByPlatform(platform: InstallPlatform): Pla
   }
 
   if (platform === 'android') {
+    const isSamsung = options?.browser === 'samsung';
     return {
       platform: 'android',
       tabLabel: 'Celular / Tablet',
-      title: 'Instalar no Celular ou Tablet Android',
-      subtitle: 'Crie um atalho com ícone próprio do YESHUA na tela inicial do aparelho.',
+      title: options?.isTablet
+        ? 'Instalar no Tablet Android (inclusive modelos mais antigos)'
+        : 'Instalar no Celular ou Tablet Android',
+      subtitle:
+        'Crie o ícone do YESHUA direto na tela inicial do tablet — funciona mesmo se o botão automático não aparecer.',
       steps: [
         {
-          title: 'Use o botão "Instalar Agora" (se disponível)',
-          detail: 'Quando o Chrome ou Samsung Internet liberar a instalação automática, basta um toque para instalar.',
+          title: 'Abra este link no Google Chrome (ou Samsung Internet)',
+          detail:
+            'Se abriu pelo WhatsApp, prévia ou navegador embutido, use o botão acima para copiar ou abrir direto no Chrome do tablet.',
         },
         {
-          title: 'Ou abra o menu do navegador (⋮)',
-          detail: 'Toque nos três pontinhos no canto superior direito do Chrome ou menu do Samsung Internet.',
+          title: isSamsung
+            ? 'Toque no menu ≡ do navegador Samsung'
+            : 'Toque nos 3 pontinhos (⋮) no canto superior direito',
+          detail: isSamsung
+            ? 'No menu inferior ou superior do Samsung Internet, toque nas três linhas (≡) ou no ícone "+" na barra.'
+            : 'Em tablets Android mais antigos (Android 6 a 10), o botão automático não aparece — a instalação fica dentro do menu ⋮.',
         },
         {
-          title: 'Toque em "Instalar aplicativo" ou "Adicionar à tela inicial"',
-          detail: 'Confirme em Instalar. O ícone do YESHUA aparecerá junto aos seus aplicativos.',
+          title: 'Escolha "Adicionar à tela inicial" (ou "Instalar app")',
+          detail:
+            'Confirme em "Adicionar" e depois "Adicionar automaticamente". O ícone do YESHUA ficará na tela inicial do tablet.',
         },
       ],
-      tip: 'Mesmo sem internet no culto, suas mensagens salvas localmente continuam abrindo normalmente.',
+      tip: 'No Samsung Internet, também funciona em Menu (≡) → Adicionar página a → Tela inicial.',
+      legacyAndroidNote:
+        'Tablets com Android 6 a 10 ou Chrome antigo criam o aplicativo pela opção "Adicionar à tela inicial" no menu ⋮ do navegador.',
     };
   }
 
@@ -171,6 +214,9 @@ export function usePWAInstall() {
     isIOS: false,
     isAndroid: false,
     isDesktop: true,
+    isLegacyAndroid: false,
+    androidVersion: null,
+    chromeVersion: null,
     browser: 'chrome-edge',
   }));
 
@@ -241,6 +287,9 @@ export function usePWAInstall() {
     isAndroid: detection.isAndroid,
     isDesktop: detection.isDesktop,
     isTablet: detection.isTablet,
+    isLegacyAndroid: detection.isLegacyAndroid,
+    androidVersion: detection.androidVersion,
+    chromeVersion: detection.chromeVersion,
     detectedPlatform: detection.platform,
     browser: detection.browser,
     install,

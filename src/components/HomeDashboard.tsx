@@ -20,11 +20,14 @@ import {
   Quote,
   Sparkles,
   Star,
+  Tablet,
   X,
 } from 'lucide-react';
 import heroArtwork from '../assets/images/preacher_hope_hero_1796843693617.jpg';
 import { QuickNote, ScheduleEvent, Sermon } from '../types';
 import type { WizardStartMode } from './AiPresentationWizardModal';
+import { usePWAInstall } from '../utils/pwaInstall';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface HomeDashboardProps {
   userName?: string | null;
@@ -100,6 +103,23 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
 }) => {
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [showFabMenu, setShowFabMenu] = useState(false);
+  const [installBannerDismissed, setInstallBannerDismissed] = useState(() => {
+    try {
+      return localStorage.getItem('yeshua_pwa_tablet_banner_dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const { isAndroid, isTablet, isInstalled } = usePWAInstall();
+
+  const handleDismissInstallBanner = () => {
+    setInstallBannerDismissed(true);
+    try {
+      localStorage.setItem('yeshua_pwa_tablet_banner_dismissed', '1');
+    } catch {
+      // Ignore storage failures
+    }
+  };
 
   const upperGreetingName = (userName || 'PREGADOR').trim().toUpperCase();
 
@@ -141,6 +161,32 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           <ChevronRight className="w-3.5 h-3.5 text-stone-400 shrink-0" />
         </button>
       </div>
+
+      {/* Tablet / Android Install Prompt Strip (visible only when running in browser on Android/Tablet) */}
+      {(isAndroid || isTablet) && !isInstalled && !installBannerDismissed && (
+        <div
+          data-testid="tablet-pwa-install-banner"
+          className="rounded-2xl border border-[#F5B700]/45 bg-[#FDF8EC] dark:bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <Tablet className="w-4 h-4 text-[#B8860B] dark:text-[#F5B700] shrink-0" />
+            <p className="text-xs font-semibold text-stone-800 dark:text-slate-100">
+              Usar YESHUA como app no Tablet / Celular (inclusive Android mais antigo)
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton variant="card" />
+            <button
+              type="button"
+              onClick={handleDismissInstallBanner}
+              aria-label="Ocultar aviso de instalação"
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-stone-500 hover:bg-stone-200/60 dark:text-slate-400 dark:hover:bg-slate-800 transition-colors"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Row 2: Featured Sermon Hero Card ("SUA PRÓXIMA PREGAÇÃO") */}
       <section className="relative overflow-hidden rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-[#FDF8EC] dark:bg-[#131926] shadow-sm min-h-[210px] flex items-center">

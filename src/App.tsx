@@ -31,6 +31,10 @@ import { DEFAULT_SERMONS } from './data/defaultSermons';
 import { parseScriptureReference } from './data/bibleData';
 import { fetchBibleChapter } from './utils/bibleClient';
 import { useProjectionHost } from './utils/projectionClient';
+import {
+  isValidProjectionRoomCode,
+  normalizeProjectionCode,
+} from './utils/projectionSync';
 import { useBluetoothProjectionHost } from './utils/bluetoothClient';
 import {
   buildSermonBackupBundle,
@@ -147,16 +151,19 @@ import {
 function readUrlReceiverParams(): { isReceiver: boolean; code: string } {
   if (typeof window === 'undefined') return { isReceiver: false, code: '' };
   const params = new URLSearchParams(window.location.search);
-  const telaoFlag = params.get('telao') || params.get('mode');
+  const telaoFlag = (params.get('telao') || params.get('mode') || '').trim().toLowerCase();
   const codeParam =
     params.get('codigo') || params.get('code') || params.get('sala') || params.get('room') || '';
-  const cleanCode = codeParam.replace(/\D/g, '').slice(0, 6);
+  const cleanCode = normalizeProjectionCode(codeParam);
+  const resolvedCode =
+    cleanCode || (telaoFlag === 'fixo' ? 'FIXO' : '');
   const isReceiver =
     telaoFlag === '1' ||
     telaoFlag === 'true' ||
     telaoFlag === 'telao' ||
-    cleanCode.length === 6;
-  return { isReceiver, code: cleanCode };
+    telaoFlag === 'fixo' ||
+    isValidProjectionRoomCode(cleanCode);
+  return { isReceiver, code: resolvedCode };
 }
 
 export default function App() {
@@ -448,6 +455,7 @@ function PreacherConsoleApp({
 
   const {
     pairingCode,
+    fixedChurchCode,
     isSocketConnected,
     isHttpFallbackActive,
     connectedDisplays,
@@ -464,6 +472,8 @@ function PreacherConsoleApp({
     receiverDirectUrl,
     publicReceiverDirectUrl,
     localPreviewBaseUrl,
+    fixedChurchReceiverUrl,
+    publicFixedChurchReceiverUrl,
   } = useProjectionHost({
     sermon: activeSermon,
     currentTopicIndex,
@@ -471,6 +481,7 @@ function PreacherConsoleApp({
     slideTheme,
     customVerseSlide,
     audioState: projectionAudioState,
+    hostIdentityUid: googleUser?.uid || null,
   });
 
   const bluetooth = useBluetoothProjectionHost({
@@ -2698,14 +2709,98 @@ function PreacherConsoleApp({
               </div>
 
               {transmissionMode === 'online' ? (
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                  {/* Left: Generated 6-Digit Pairing Code */}
-                  <div className="lg:col-span-5 flex flex-col justify-between gap-4 border-b lg:border-b-0 lg:border-r border-[#EFECE4] dark:border-slate-800 pb-5 lg:pb-0 lg:pr-6">
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-mono uppercase tracking-wider text-stone-500 dark:text-slate-400">
-                          Código do Seu Tablet / Púlpito
+                <div className="space-y-6">
+                  {/* Permanent Fixed Church Link Card (Igreja Local - Sem Código) */}
+                  <div
+                    data-testid="fixed-church-link-card"
+                    className="rounded-2xl border border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/20 p-4 sm:p-5 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                          <Tv className="w-4 h-4" />
                         </span>
+                        <div>
+                          <h3 className="text-sm font-extrabold text-stone-900 dark:text-white">
+                            Telão Fixo da Igreja Local (Link Permanente · Sem Código)
+                          </h3>
+                          <p className="text-[11px] text-stone-600 dark:text-slate-300">
+                            Salve nos favoritos do PC ou Smart TV da sua igreja. Toda semana basta abrir o app e pregar — libera automaticamente sem digitar código.
+                          </p>
+                        </div>
+                      </div>
+                      <span className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-bold text-emerald-800 dark:text-emerald-300">
+                        <Check className="w-3 h-3" />
+                        <span>Sempre Liberado</span>
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-500/30 bg-white dark:bg-slate-950 px-3.5 py-2.5">
+                      <LinkIcon className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <code
+                        data-testid="fixed-church-link-url"
+                        className="flex-1 font-mono text-xs text-stone-700 dark:text-slate-200 truncate min-w-[180px]"
+                      >
+                        {publicFixedChurchReceiverUrl || fixedChurchReceiverUrl}
+                      </code>
+
+                      <button
+                        type="button"
+                        data-testid="copy-fixed-church-link-btn"
+                        onClick={() =>
+                          handleCopyPairingValue(
+                            'fixedLink',
+                            publicFixedChurchReceiverUrl || fixedChurchReceiverUrl
+                          )
+                        }
+                        className="flex items-center gap-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-bold text-white transition-colors"
+                      >
+                        {copiedKey === 'fixedLink' ? (
+                          <Check className="w-3.5 h-3.5" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedKey === 'fixedLink' ? 'Link Fixo Copiado!' : 'Copiar Link Fixo'}</span>
+                      </button>
+
+                      <a
+                        href={fixedChurchReceiverUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-testid="open-fixed-church-link-btn"
+                        className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                        title="Abrir tela do Telão Fixo em nova aba"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Abrir Telão Fixo</span>
+                      </a>
+
+                      <button
+                        type="button"
+                        data-testid="download-fixed-standalone-telao"
+                        onClick={() => downloadStandaloneTelaoFile('fixed')}
+                        className="flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:border-emerald-500 transition-colors"
+                        title="Baixar arquivo único .html já configurado com o Telão Fixo da igreja local"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Fixo (.html)</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Guest / Non-Fixed Locations: Temporary 6-Digit Pairing Code */}
+                  <div className="space-y-2">
+                    <span className="inline-block text-[11px] font-mono uppercase tracking-wider text-stone-500 dark:text-slate-400">
+                      Outros Lugares / Igrejas Visitantes (Código Temporário de 6 Dígitos)
+                    </span>
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                      {/* Left: Generated 6-Digit Pairing Code */}
+                      <div className="lg:col-span-5 flex flex-col justify-start gap-4 border-b lg:border-b-0 lg:border-r border-[#EFECE4] dark:border-slate-800 pb-5 lg:pb-0 lg:pr-6">
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-mono uppercase tracking-wider text-stone-500 dark:text-slate-400">
+                              Código do Seu Tablet / Púlpito
+                            </span>
                         <span
                           className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-0.5 text-[11px] font-mono font-semibold border ${
                             connectedDisplays > 0 || cloudRelayActive
@@ -2851,7 +2946,7 @@ function PreacherConsoleApp({
                         <button
                           type="button"
                           data-testid="download-standalone-telao"
-                          onClick={downloadStandaloneTelaoFile}
+                          onClick={() => downloadStandaloneTelaoFile('temporary')}
                           className="flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-bold text-white transition-colors shrink-0"
                         >
                           <Download className="w-3.5 h-3.5" />
@@ -2908,6 +3003,8 @@ function PreacherConsoleApp({
                       </button>
                     </div>
                   </div>
+                </div>
+                </div>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6" data-testid="bluetooth-panel">
@@ -3194,6 +3291,9 @@ function PreacherConsoleApp({
         receiverBaseUrl={receiverBaseUrl}
         receiverDirectUrl={receiverDirectUrl}
         publicReceiverDirectUrl={publicReceiverDirectUrl}
+        fixedChurchCode={fixedChurchCode}
+        fixedChurchReceiverUrl={fixedChurchReceiverUrl}
+        publicFixedChurchReceiverUrl={publicFixedChurchReceiverUrl}
         isDevHost={isDevHost}
         publicUrlReachable={publicUrlReachable}
         onDownloadStandaloneHtml={downloadStandaloneTelaoFile}

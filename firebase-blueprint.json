@@ -361,10 +361,10 @@
       "properties": {
         "code": {
           "type": "string",
-          "description": "Código numérico de 6 dígitos da sessão de projeção.",
+          "description": "Código da sessão de projeção: 6 dígitos temporários para igrejas visitantes ou identificador permanente FIXO_<id> para a igreja local.",
           "minLength": 6,
-          "maxLength": 6,
-          "pattern": "^[0-9]{6}$"
+          "maxLength": 72,
+          "pattern": "^([0-9]{6}|FIXO_[a-zA-Z0-9_\\-]{4,64})$"
         },
         "hostUid": {
           "type": "string",
@@ -526,7 +526,7 @@
     },
     "/projectionRooms/{roomCode}": {
       "schema": { "$ref": "#/entities/ProjectionRoom" },
-      "description": "Salas ao vivo do Telão indexadas por código de 6 dígitos (leitura por código exato sem exigir o mesmo e-mail)."
+      "description": "Salas ao vivo do Telão indexadas por código temporário de 6 dígitos ou código permanente FIXO_<id> da igreja local (leitura por código exato sem exigir o mesmo e-mail)."
     }
   }
 }

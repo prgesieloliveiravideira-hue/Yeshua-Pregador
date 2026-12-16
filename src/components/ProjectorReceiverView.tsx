@@ -48,6 +48,7 @@ export const ProjectorReceiverView: React.FC<ProjectorReceiverViewProps> = ({
     inputCode,
     setInputCode,
     connectedCode,
+    isFixedMode,
     roomState,
     connectionStatus,
     errorMessage,
@@ -322,7 +323,11 @@ export const ProjectorReceiverView: React.FC<ProjectorReceiverViewProps> = ({
               <Loader2 className="w-3 h-3 animate-spin text-amber-400" />
             )}
             <span className="text-slate-300/90">
-              {connectionStatus === 'connected' ? `Sala ${connectedCode}` : 'Reconectando...'}
+              {connectionStatus === 'connected'
+                ? isFixedMode
+                  ? 'Telão Fixo da Igreja'
+                  : `Sala ${connectedCode}`
+                : 'Reconectando...'}
             </span>
             {roomState.audioState?.isPlaying && (
               <span
@@ -402,6 +407,75 @@ export const ProjectorReceiverView: React.FC<ProjectorReceiverViewProps> = ({
             <span>Aguardando reconexão do tablet...</span>
           </div>
         )}
+      </div>
+    );
+  }
+
+  // Fixed Local Church Standby Screen (waiting calmly before the pastor opens the sermon)
+  if (isFixedMode && (connectionStatus === 'waiting' || connectionStatus === 'connecting')) {
+    return (
+      <div
+        data-testid="fixed-church-waiting-screen"
+        className="min-h-screen bg-[#070A10] text-slate-100 flex flex-col justify-between p-4 sm:p-8 select-none"
+      >
+        <div className="flex items-center justify-between max-w-4xl w-full mx-auto">
+          <button
+            type="button"
+            onClick={onExitReceiverMode}
+            className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>Voltar ao App Principal</span>
+          </button>
+
+          <span className="font-mono text-xs uppercase tracking-wider text-amber-400">
+            YESHUA · Telão Fixo da Igreja Local
+          </span>
+        </div>
+
+        <div className="my-auto max-w-xl w-full mx-auto rounded-3xl border border-amber-500/30 bg-[#0E131E] p-8 sm:p-10 shadow-2xl text-center space-y-6">
+          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-amber-500/15 border border-amber-500/40 text-amber-400">
+            <Tv className="w-8 h-8" />
+          </div>
+
+          <div className="space-y-2">
+            <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-1 text-xs font-semibold text-emerald-300">
+              <Wifi className="w-3.5 h-3.5 animate-pulse" />
+              <span>Link Permanente Conectado · Sem Código</span>
+            </div>
+            <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-white pt-1">
+              Aguardando o Pregador Iniciar
+            </h1>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              Deixe esta página salva nos favoritos do computador ou Smart TV da igreja. Assim que você abrir a apresentação no celular ou tablet, os slides aparecerão aqui automaticamente.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className="inline-flex items-center gap-2 rounded-xl bg-amber-500 hover:bg-amber-400 px-5 py-2.5 text-xs font-bold text-slate-950 transition-colors"
+            >
+              {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+              <span>{isFullscreen ? 'Sair da Tela Cheia' : 'Deixar em Tela Cheia'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={disconnectDisplay}
+              data-testid="fixed-switch-to-guest-code"
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 px-4 py-2.5 text-xs font-semibold text-slate-300 transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Usar código de 6 dígitos</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="text-center text-xs font-mono text-slate-500">
+          Canal Fixo Ativo: {connectedCode}
+        </div>
       </div>
     );
   }

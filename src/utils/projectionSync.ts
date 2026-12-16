@@ -18,7 +18,54 @@ import { normalizeSlideAspectRatio } from './slideUtils';
 import { clampSlideFontScale } from './versePagination';
 import { sanitizeProjectionAudioState } from './audioSync';
 
-const ROOM_CODE_PATTERN = /^\d{6}$/;
+const TEMP_ROOM_CODE_PATTERN = /^\d{6}$/;
+export const FIXED_CHURCH_CODE_PATTERN = /^FIXO_[a-zA-Z0-9_-]{4,64}$/;
+const ROOM_CODE_PATTERN = /^(\d{6}|FIXO_[a-zA-Z0-9_-]{4,64})$/;
+
+export function isFixedChurchCode(code?: string | null): boolean {
+  const trimmed = String(code || '').trim();
+  return trimmed === 'FIXO' || FIXED_CHURCH_CODE_PATTERN.test(trimmed);
+}
+
+export function isValidProjectionRoomCode(code?: string | null): boolean {
+  const trimmed = String(code || '').trim();
+  return ROOM_CODE_PATTERN.test(trimmed);
+}
+
+export function normalizeProjectionCode(raw: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (/^fixo$/i.test(trimmed)) return 'FIXO';
+  if (/^fixo_/i.test(trimmed)) {
+    const cleanSuffix = trimmed
+      .slice(5)
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 64);
+    return cleanSuffix.length >= 4 ? `FIXO_${cleanSuffix}` : '';
+  }
+  return trimmed
+    .toUpperCase()
+    .replace(/^IDE-?/i, '')
+    .replace(/[^0-9]/g, '')
+    .slice(0, 6);
+}
+
+export function buildFixedChurchRoomCode(identityUid: string): string {
+  const cleaned = String(identityUid || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .replace(/^host_/, '');
+  const base = cleaned.slice(0, 32);
+  const safeSuffix = base.length >= 4 ? base : `${base}igreja_local`.slice(0, 16);
+  return `FIXO_${safeSuffix}`;
+}
+
+export function buildFixedChurchHostUid(identityUid: string): string {
+  const cleaned = String(identityUid || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!cleaned) return 'host_igreja_local_fixo';
+  const prefixed = cleaned.startsWith('host_') ? cleaned : `host_${cleaned}`;
+  const trimmed = prefixed.slice(0, 48);
+  return trimmed.length >= 12 ? trimmed : `${trimmed}_igreja_local`.slice(0, 48);
+}
 
 /**
  * Resolves the public/shared origin for Telão receiver links when running
@@ -49,9 +96,9 @@ export function isDevPreviewOrigin(origin: string): boolean {
   }
 }
 
-export function buildReceiverLink(
+export function buildFixedChurchReceiverLink(
   origin: string,
-  code?: string,
+  fixedCode?: string,
   options?: { preferPublicOrigin?: boolean }
 ): string {
   const cleanedOrigin = String(origin || '').trim();
@@ -61,8 +108,31 @@ export function buildReceiverLink(
     ? resolvePublicReceiverOrigin(cleanedOrigin)
     : cleanedOrigin.replace(/\/+$/, '');
 
-  const base = `${resolvedOrigin}/?telao=1`;
+  const trimmedCode = String(fixedCode || '').trim();
+  if (trimmedCode && isFixedChurchCode(trimmedCode) && trimmedCode !== 'FIXO') {
+    return `${resolvedOrigin}/?telao=fixo&sala=${encodeURIComponent(trimmedCode)}`;
+  }
+  return `${resolvedOrigin}/?telao=fixo`;
+}
+
+export function buildReceiverLink(
+  origin: string,
+  code?: string,
+  options?: { preferPublicOrigin?: boolean }
+): string {
+  const cleanedOrigin = String(origin || '').trim();
+  if (!cleanedOrigin) return '';
   const trimmedCode = String(code || '').trim();
+  if (trimmedCode && isFixedChurchCode(trimmedCode)) {
+    return buildFixedChurchReceiverLink(cleanedOrigin, trimmedCode, options);
+  }
+
+  const preferPublic = options?.preferPublicOrigin ?? true;
+  const resolvedOrigin = preferPublic
+    ? resolvePublicReceiverOrigin(cleanedOrigin)
+    : cleanedOrigin.replace(/\/+$/, '');
+
+  const base = `${resolvedOrigin}/?telao=1`;
   return trimmedCode ? `${base}&codigo=${encodeURIComponent(trimmedCode)}` : base;
 }
 
@@ -271,7 +341,7 @@ export function pickFreshRoomCode(
 ): string {
   for (let attempt = 0; attempt < 25; attempt++) {
     const candidate = String(Math.floor(100000 + randomFn() * 900000));
-    if (ROOM_CODE_PATTERN.test(candidate) && !excludedCodes.has(candidate)) {
+    if (TEMP_ROOM_CODE_PATTERN.test(candidate) && !excludedCodes.has(candidate)) {
       return candidate;
     }
   }

@@ -17,6 +17,10 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
     isInstallable,
     isInstalled,
     isEmbedded,
+    isTablet,
+    isLegacyAndroid,
+    androidVersion,
+    browser,
     detectedPlatform,
     install,
   } = usePWAInstall();
@@ -49,7 +53,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
     setIsModalOpen(true);
   };
 
-  const buttonLabel = isInstallable ? 'Instalar App' : 'Criar Atalho';
+  const buttonLabel = 'Instalar App';
 
   return (
     <>
@@ -58,7 +62,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
           type="button"
           onClick={() => void handleClick()}
           data-testid="header-install-btn"
-          title={`Criar atalho para ${getInstallPlatformLabel(detectedPlatform)}`}
+          title={`Instalar aplicativo para ${getInstallPlatformLabel(detectedPlatform)}`}
           aria-label="Instalar aplicativo ou criar atalho no dispositivo"
           className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 px-2.5 sm:px-3 py-1.5 text-xs font-bold text-stone-800 dark:text-slate-100 hover:border-[#F5B700] hover:bg-[#FDF8EC] dark:hover:bg-amber-500/10 transition-colors whitespace-nowrap shrink-0"
         >
@@ -73,7 +77,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
           className="inline-flex items-center gap-2 rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-4 py-2 text-xs font-bold text-stone-950 shadow-xs transition-colors whitespace-nowrap shrink-0"
         >
           <Download className="w-3.5 h-3.5 shrink-0" />
-          <span>{isInstallable ? 'Instalar Agora' : 'Instalar / Criar Atalho'}</span>
+          <span>{isInstallable ? 'Instalar Agora' : 'Instalar Aplicativo'}</span>
         </button>
       )}
 
@@ -83,6 +87,10 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
         initialPlatform={detectedPlatform}
         isInstallable={isInstallable}
         isEmbedded={isEmbedded}
+        isTablet={isTablet}
+        isLegacyAndroid={isLegacyAndroid}
+        androidVersion={androidVersion}
+        browser={browser}
         onNativeInstall={install}
       />
     </>
