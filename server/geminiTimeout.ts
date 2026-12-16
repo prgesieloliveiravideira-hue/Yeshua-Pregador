@@ -43,9 +43,8 @@ export interface GeminiAttemptConfig {
 
 export const DEFAULT_GEMINI_ATTEMPTS: GeminiAttemptConfig[] = [
   { model: 'gemini-3.5-flash-lite', timeoutMs: 26_000, delayBeforeMs: 0 },
-  { model: 'gemini-2.5-flash', timeoutMs: 26_000, delayBeforeMs: 200 },
-  { model: 'gemini-2.0-flash', timeoutMs: 24_000, delayBeforeMs: 300 },
   { model: 'gemini-4-hydrogen', timeoutMs: 32_000, delayBeforeMs: 400 },
+  { model: 'gemini-3.5-flash-lite', timeoutMs: 26_000, delayBeforeMs: 1_500 },
 ];
 
 export async function executeGeminiWithFallback<T>(params: {

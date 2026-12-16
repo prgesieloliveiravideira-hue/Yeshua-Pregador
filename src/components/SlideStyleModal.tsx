@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { toErrorMessage } from '../utils/errorMessage';
 import {
   Check,
   Edit2,
@@ -208,9 +209,7 @@ export const SlideStyleModal: React.FC<SlideStyleModalProps> = ({
       }
     } catch (err: unknown) {
       setUploadError(
-        err instanceof Error
-          ? err.message
-          : 'Não foi possível processar a imagem selecionada.'
+        toErrorMessage(err, 'Não foi possível processar a imagem selecionada.')
       );
     } finally {
       setIsUploading(false);
@@ -232,7 +231,7 @@ export const SlideStyleModal: React.FC<SlideStyleModalProps> = ({
       flashStatus(`Fundo "${asset.name}" salvo no banco e aplicado no Slide ${safeIndex + 1}.`);
     } catch (err: unknown) {
       setUploadError(
-        err instanceof Error ? err.message : 'URL inválida para imagem de fundo.'
+        toErrorMessage(err, 'URL inválida para imagem de fundo.')
       );
     }
   };

@@ -2,6 +2,7 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  */
+import { toErrorMessage } from './utils/errorMessage';
 
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import type { User } from 'firebase/auth';
@@ -717,9 +718,7 @@ function PreacherConsoleApp({
         setDriveError(err.message);
       } else {
         setDriveError(
-          err instanceof Error
-            ? err.message
-            : 'Não foi possível verificar sua pasta no Google Drive.'
+          toErrorMessage(err, 'Não foi possível verificar sua pasta no Google Drive.')
         );
       }
       return null;
@@ -1801,7 +1800,7 @@ function PreacherConsoleApp({
       }
     } catch (err: unknown) {
       setAuthNotice(
-        err instanceof Error ? err.message : 'Não foi possível conectar ao Google Drive.'
+        toErrorMessage(err, 'Não foi possível conectar ao Google Drive.')
       );
     } finally {
       setIsSigningInGoogle(false);
@@ -1856,7 +1855,7 @@ function PreacherConsoleApp({
         setDriveError(err.message);
       } else {
         setDriveError(
-          err instanceof Error ? err.message : 'Erro ao baixar dados do Google Drive.'
+          toErrorMessage(err, 'Erro ao baixar dados do Google Drive.')
         );
       }
     } finally {
@@ -2069,7 +2068,7 @@ function PreacherConsoleApp({
         setPendingDriveConfirmAction(null);
       } else {
         setDriveError(
-          err instanceof Error ? err.message : 'Erro ao atualizar arquivos no Google Drive.'
+          toErrorMessage(err, 'Erro ao atualizar arquivos no Google Drive.')
         );
       }
     } finally {
