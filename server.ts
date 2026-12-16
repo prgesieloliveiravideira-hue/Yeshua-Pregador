@@ -7,7 +7,7 @@ import { fileURLToPath } from 'url';
 import { ProjectionHub } from './server/projectionHub';
 import { createApiApp } from './server/app';
 
-dotenv.config();
+dotenv.config({ path: ['.env.local', '.env.development.local', '.env'] });
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
