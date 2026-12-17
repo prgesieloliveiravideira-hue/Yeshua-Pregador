@@ -3,14 +3,76 @@ import assert from 'node:assert/strict';
 import {
   applyInlineFormattingToSelection,
   collectOutlineVerses,
+  getFormatsAtRange,
   hasFormattingMarkers,
+  notesToStyledChars,
   outlineVerseToBibleVerse,
   parseRichInlineStyledRuns,
   parseRichInlineTokens,
   stripFormattingMarkers,
   stripOuterQuotes,
+  styledCharsToNotes,
+  toggleRichStyleOnRange,
 } from './sermonFormatting';
 import type { Sermon } from '../types';
+
+test('WYSIWYG StyledChar model toggles bold, highlight, and underline cleanly with overlapping/multi-line ranges', () => {
+  const initialNotes = [
+    'Quando olhamos para as tempestades do cotidiano.',
+    'Deus trabalha em todas as coisas.',
+  ];
+  let chars = notesToStyledChars(initialNotes);
+
+  // Highlight "tempestades" (index 23..34)
+  const text = chars.map((c) => c.ch).join('');
+  const tStart = text.indexOf('tempestades');
+  const tEnd = tStart + 'tempestades'.length;
+
+  let res = toggleRichStyleOnRange(chars, tStart, tEnd, 'highlight');
+  assert.equal(res.applied, true);
+  chars = res.nextChars;
+  assert.deepEqual(getFormatsAtRange(chars, tStart, tEnd), {
+    bold: false,
+    highlight: true,
+    underline: false,
+  });
+  assert.equal(
+    styledCharsToNotes(chars)[0],
+    'Quando olhamos para as ==tempestades== do cotidiano.'
+  );
+
+  // Partially overlap bold on "estades do" (crossing highlight boundary!)
+  const bStart = text.indexOf('estades do');
+  const bEnd = bStart + 'estades do'.length;
+  res = toggleRichStyleOnRange(chars, bStart, bEnd, 'bold');
+  assert.equal(res.applied, true);
+  chars = res.nextChars;
+
+  // Roundtrip through markup and back into StyledChar[] must preserve exact per-char flags
+  const roundtripped = notesToStyledChars(styledCharsToNotes(chars));
+  assert.deepEqual(roundtripped, chars);
+
+  // Toggle highlight OFF ("desgrifar") on "tempestades"
+  res = toggleRichStyleOnRange(chars, tStart, tEnd, 'highlight');
+  assert.equal(res.applied, false);
+  chars = res.nextChars;
+  assert.equal(
+    styledCharsToNotes(chars)[0],
+    'Quando olhamos para as temp**estades do** cotidiano.'
+  );
+  assert.equal(
+    stripFormattingMarkers(styledCharsToNotes(chars)[0]),
+    'Quando olhamos para as tempestades do cotidiano.'
+  );
+
+  // Multi-line underline across both lines
+  res = toggleRichStyleOnRange(chars, tStart, chars.length, 'underline');
+  assert.equal(res.applied, true);
+  const finalNotes = styledCharsToNotes(res.nextChars);
+  assert.equal(finalNotes.length, 2);
+  assert.equal(finalNotes[1], '__Deus trabalha em todas as coisas.__');
+  assert.deepEqual(notesToStyledChars(finalNotes), res.nextChars);
+});
 
 test('parseRichInlineTokens splits highlight, underline, and bold cleanly', () => {
   const tokens = parseRichInlineTokens(

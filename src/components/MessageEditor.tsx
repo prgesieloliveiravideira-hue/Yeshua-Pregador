@@ -48,9 +48,6 @@ import {
   SlideTheme,
 } from '../types';
 import {
-  applyInlineFormattingToSelection,
-  FormattingStyle,
-  hasFormattingMarkers,
   parseRichInlineStyledRuns,
   stripFormattingMarkers,
 } from '../utils/sermonFormatting';
@@ -77,6 +74,7 @@ import { parseScriptureReference } from '../data/bibleData';
 import { SlideCanvas } from './SlideCanvas';
 import { SlideStyleModal } from './SlideStyleModal';
 import { PreachedRecordsModal } from './PreachedRecordsModal';
+import { RichNotesEditor } from './RichNotesEditor';
 import type { WizardStartMode } from './AiPresentationWizardModal';
 import type { FolderHeaderConfig } from './Header';
 
@@ -221,8 +219,6 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
   const [isPreviewPlayingAudio, setIsPreviewPlayingAudio] = useState(false);
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
-  const notesTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const notesSelectionRef = useRef<{ topicId: string; start: number; end: number } | null>(null);
 
   // Folder & List controls
   const [folderSearchQuery, setFolderSearchQuery] = useState('');
@@ -1181,64 +1177,6 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
         );
       }
       return <React.Fragment key={idx}>{run.content}</React.Fragment>;
-    });
-  };
-
-  const captureNotesSelection = (topicId: string, el: HTMLTextAreaElement | null) => {
-    if (!el) return;
-    notesSelectionRef.current = {
-      topicId,
-      start: el.selectionStart ?? 0,
-      end: el.selectionEnd ?? 0,
-    };
-  };
-
-  const handleApplyNoteFormat = (topic: SermonTopic, style: FormattingStyle) => {
-    const el = notesTextareaRef.current;
-    const currentText = (topic.notes || []).join('\n');
-    const saved =
-      notesSelectionRef.current?.topicId === topic.id ? notesSelectionRef.current : null;
-
-    let start = currentText.length;
-    let end = currentText.length;
-
-    if (el) {
-      const isFocused = document.activeElement === el;
-      const elStart = typeof el.selectionStart === 'number' ? el.selectionStart : null;
-      const elEnd = typeof el.selectionEnd === 'number' ? el.selectionEnd : null;
-
-      if (isFocused && elStart !== null && elEnd !== null) {
-        start = elStart;
-        end = elEnd;
-      } else if (saved) {
-        start = Math.min(saved.start, currentText.length);
-        end = Math.min(saved.end, currentText.length);
-      } else if (elStart !== null && elEnd !== null) {
-        start = elStart;
-        end = elEnd;
-      }
-    } else if (saved) {
-      start = Math.min(saved.start, currentText.length);
-      end = Math.min(saved.end, currentText.length);
-    }
-
-    const result = applyInlineFormattingToSelection(currentText, start, end, style);
-    notesSelectionRef.current = {
-      topicId: topic.id,
-      start: result.nextSelectionStart,
-      end: result.nextSelectionEnd,
-    };
-
-    handleUpdateTopic({
-      ...topic,
-      notes: result.nextText.split('\n'),
-    });
-
-    requestAnimationFrame(() => {
-      const target = notesTextareaRef.current;
-      if (!target) return;
-      target.focus();
-      target.setSelectionRange(result.nextSelectionStart, result.nextSelectionEnd);
     });
   };
 
@@ -2519,104 +2457,16 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                             </select>
                           </div>
                         )}
-                        <div className="space-y-1.5">
-                          <div
-                            role="toolbar"
-                            aria-label="Formatação de notas"
-                            className="flex flex-wrap items-center gap-1.5 bg-[#FDF8EC] dark:bg-slate-900/90 border border-[#EFECE4] dark:border-slate-800 rounded-xl p-1.5 text-xs"
-                          >
-                            <span className="text-[10px] font-bold uppercase text-stone-500 dark:text-slate-400 px-1">
-                              Formatar:
-                            </span>
-                            <button
-                              type="button"
-                              aria-label="Negrito"
-                              onMouseDown={(e) => e.preventDefault()}
-                              onClick={() => handleApplyNoteFormat(topic, 'bold')}
-                              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 font-bold text-stone-800 dark:text-white hover:bg-amber-50 dark:hover:bg-slate-700 active:scale-95 transition-all shadow-2xs cursor-pointer"
-                              title="Negrito (**texto**) — Ctrl+B"
-                            >
-                              <b>B</b>
-                              <span>Negrito</span>
-                            </button>
-                            <button
-                              type="button"
-                              aria-label="Grifar / Destacar"
-                              onMouseDown={(e) => e.preventDefault()}
-                              onClick={() => handleApplyNoteFormat(topic, 'highlight')}
-                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-500/40 bg-amber-100/70 dark:bg-amber-500/20 px-2.5 py-1 font-medium text-amber-900 dark:text-amber-300 hover:bg-amber-200 active:scale-95 transition-all shadow-2xs cursor-pointer"
-                              title="Grifar / Destacar em amarelo (==texto==) — Ctrl+H"
-                            >
-                              <span className="bg-[#FEF000] px-1 rounded text-stone-900 font-bold">
-                                H
-                              </span>
-                              <span>Grifar / Destacar</span>
-                            </button>
-                            <button
-                              type="button"
-                              aria-label="Sublinhar"
-                              onMouseDown={(e) => e.preventDefault()}
-                              onClick={() => handleApplyNoteFormat(topic, 'underline')}
-                              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 underline text-stone-800 dark:text-white hover:bg-stone-100 dark:hover:bg-slate-700 active:scale-95 transition-all shadow-2xs cursor-pointer"
-                              title="Sublinhar (__texto__) — Ctrl+U"
-                            >
-                              <u>U</u>
-                              <span>Sublinhar</span>
-                            </button>
-                          </div>
-                          <textarea
-                            ref={notesTextareaRef}
-                            rows={4}
-                            aria-label="Notas do tópico"
-                            value={(topic.notes || []).join('\n')}
-                            onSelect={(e) => captureNotesSelection(topic.id, e.currentTarget)}
-                            onKeyUp={(e) => captureNotesSelection(topic.id, e.currentTarget)}
-                            onMouseUp={(e) => captureNotesSelection(topic.id, e.currentTarget)}
-                            onBlur={(e) => captureNotesSelection(topic.id, e.currentTarget)}
-                            onKeyDown={(e) => {
-                              if (!(e.ctrlKey || e.metaKey)) return;
-                              const key = e.key.toLowerCase();
-                              if (key === 'b') {
-                                e.preventDefault();
-                                handleApplyNoteFormat(topic, 'bold');
-                              } else if (key === 'h') {
-                                e.preventDefault();
-                                handleApplyNoteFormat(topic, 'highlight');
-                              } else if (key === 'u') {
-                                e.preventDefault();
-                                handleApplyNoteFormat(topic, 'underline');
-                              }
-                            }}
-                            onChange={(e) => {
-                              captureNotesSelection(topic.id, e.currentTarget);
-                              handleUpdateTopic({
-                                ...topic,
-                                notes: e.target.value.split('\n'),
-                              });
-                            }}
-                            placeholder="Escreva suas notas de púlpito (uma linha por ponto)..."
-                            className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 p-2.5 text-xs text-stone-800 dark:text-slate-200 focus:border-[#F5B700] focus:outline-none"
-                          />
-                          {hasFormattingMarkers((topic.notes || []).join('\n')) && (
-                            <div
-                              data-testid="notes-format-preview"
-                              className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-white/90 dark:bg-slate-950/60 px-3 py-2 space-y-1"
-                            >
-                              <span className="block text-[10px] font-bold uppercase tracking-wider text-stone-400 dark:text-slate-500">
-                                Pré-visualização com destaques:
-                              </span>
-                              <div className="space-y-1 text-xs text-stone-700 dark:text-slate-200 leading-relaxed">
-                                {(topic.notes || [])
-                                  .filter((line) => line.trim().length > 0)
-                                  .map((line, lineIdx) => (
-                                    <p key={lineIdx} className="break-words">
-                                      {renderFormattedNoteLine(line)}
-                                    </p>
-                                  ))}
-                              </div>
-                            </div>
-                          )}
-                        </div>
+                        <RichNotesEditor
+                          topicId={topic.id}
+                          notes={topic.notes || []}
+                          onChangeNotes={(nextNotes) =>
+                            handleUpdateTopic({
+                              ...topic,
+                              notes: nextNotes,
+                            })
+                          }
+                        />
                         <button
                           type="button"
                           onClick={() => {

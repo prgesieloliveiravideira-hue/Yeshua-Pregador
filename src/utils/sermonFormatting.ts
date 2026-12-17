@@ -226,12 +226,204 @@ export function parseRichInlineStyledRuns(
   return runs;
 }
 
+export interface StyledChar {
+  ch: string;
+  bold: boolean;
+  highlight: boolean;
+  underline: boolean;
+}
+
+export function notesToStyledChars(notes: string[]): StyledChar[] {
+  const safeNotes = Array.isArray(notes) && notes.length > 0 ? notes : [''];
+  const chars: StyledChar[] = [];
+  safeNotes.forEach((line, lineIdx) => {
+    if (lineIdx > 0) {
+      chars.push({ ch: '\n', bold: false, highlight: false, underline: false });
+    }
+    const runs = parseRichInlineStyledRuns(line || '');
+    for (const run of runs) {
+      for (let i = 0; i < run.content.length; i++) {
+        chars.push({
+          ch: run.content[i],
+          bold: run.bold,
+          highlight: run.highlight,
+          underline: run.underline,
+        });
+      }
+    }
+  });
+  return chars;
+}
+
+export function mergeRuns(runs: RichStyledRun[]): RichStyledRun[] {
+  const merged: RichStyledRun[] = [];
+  for (const run of runs) {
+    if (!run.content) continue;
+    const prev = merged[merged.length - 1];
+    if (
+      prev &&
+      prev.bold === run.bold &&
+      prev.highlight === run.highlight &&
+      prev.underline === run.underline
+    ) {
+      prev.content += run.content;
+    } else {
+      merged.push({ ...run });
+    }
+  }
+  return merged;
+}
+
+export function serializeStyledRunsToMarkup(runs: RichStyledRun[]): string {
+  const normalized = mergeRuns(runs);
+  if (normalized.length === 0) return '';
+
+  const first = normalized[0];
+  if (!first.bold && !first.underline && !first.highlight) {
+    return first.content + serializeStyledRunsToMarkup(normalized.slice(1));
+  }
+
+  const candidateStyles: Array<{ key: FormattingStyle; marker: string }> = [
+    { key: 'bold', marker: '**' },
+    { key: 'underline', marker: '__' },
+    { key: 'highlight', marker: '==' },
+  ];
+
+  let chosen = candidateStyles[0];
+  let bestSpan = 0;
+
+  for (const cand of candidateStyles) {
+    if (!first[cand.key]) continue;
+    let span = 0;
+    while (span < normalized.length && normalized[span][cand.key]) {
+      span++;
+    }
+    if (span > bestSpan) {
+      bestSpan = span;
+      chosen = cand;
+    }
+  }
+
+  const innerRuns = normalized.slice(0, bestSpan).map((r) => ({
+    ...r,
+    [chosen.key]: false,
+  }));
+  const restRuns = normalized.slice(bestSpan);
+
+  return (
+    chosen.marker +
+    serializeStyledRunsToMarkup(innerRuns) +
+    chosen.marker +
+    serializeStyledRunsToMarkup(restRuns)
+  );
+}
+
+export function styledCharsToNotes(chars: StyledChar[]): string[] {
+  const lines: string[] = [];
+  let currentRuns: RichStyledRun[] = [];
+
+  for (const item of chars) {
+    if (item.ch === '\n') {
+      lines.push(serializeStyledRunsToMarkup(currentRuns));
+      currentRuns = [];
+      continue;
+    }
+    const last = currentRuns[currentRuns.length - 1];
+    if (
+      last &&
+      last.bold === item.bold &&
+      last.highlight === item.highlight &&
+      last.underline === item.underline
+    ) {
+      last.content += item.ch;
+    } else {
+      currentRuns.push({
+        content: item.ch,
+        bold: item.bold,
+        highlight: item.highlight,
+        underline: item.underline,
+      });
+    }
+  }
+  lines.push(serializeStyledRunsToMarkup(currentRuns));
+  return lines;
+}
+
+export function toggleRichStyleOnRange(
+  chars: StyledChar[],
+  selectionStart: number,
+  selectionEnd: number,
+  style: FormattingStyle
+): { nextChars: StyledChar[]; applied: boolean } {
+  const start = Math.max(0, Math.min(chars.length, Math.min(selectionStart, selectionEnd)));
+  const end = Math.max(start, Math.min(chars.length, Math.max(selectionStart, selectionEnd)));
+
+  const targetIndices: number[] = [];
+  for (let i = start; i < end; i++) {
+    if (chars[i].ch !== '\n') {
+      targetIndices.push(i);
+    }
+  }
+
+  if (targetIndices.length === 0) {
+    return { nextChars: chars, applied: false };
+  }
+
+  const allAlreadyStyled = targetIndices.every((idx) => chars[idx][style]);
+  const nextVal = !allAlreadyStyled;
+  const nextChars = chars.map((c, idx) =>
+    idx >= start && idx < end && c.ch !== '\n' ? { ...c, [style]: nextVal } : c
+  );
+
+  return { nextChars, applied: nextVal };
+}
+
+export function getFormatsAtRange(
+  chars: StyledChar[],
+  selectionStart: number,
+  selectionEnd: number
+): Record<FormattingStyle, boolean> {
+  const start = Math.max(0, Math.min(chars.length, Math.min(selectionStart, selectionEnd)));
+  const end = Math.max(start, Math.min(chars.length, Math.max(selectionStart, selectionEnd)));
+
+  if (start === end) {
+    if (start > 0 && chars[start - 1]?.ch !== '\n') {
+      const prev = chars[start - 1];
+      return { bold: prev.bold, highlight: prev.highlight, underline: prev.underline };
+    }
+    return { bold: false, highlight: false, underline: false };
+  }
+
+  let hasAny = false;
+  let allBold = true;
+  let allHighlight = true;
+  let allUnderline = true;
+
+  for (let i = start; i < end; i++) {
+    const c = chars[i];
+    if (!c || c.ch === '\n') continue;
+    hasAny = true;
+    if (!c.bold) allBold = false;
+    if (!c.highlight) allHighlight = false;
+    if (!c.underline) allUnderline = false;
+  }
+
+  return hasAny
+    ? { bold: allBold, highlight: allHighlight, underline: allUnderline }
+    : { bold: false, highlight: false, underline: false };
+}
+
 export function stripFormattingMarkers(input: string): string {
-  return (input || '')
-    .replace(/==(.+?)==/g, '$1')
-    .replace(/__(.+?)__/g, '$1')
-    .replace(/\*\*(.+?)\*\*/g, '$1')
-    .trim();
+  let out = input || '';
+  for (let pass = 0; pass < 3; pass++) {
+    const next = out
+      .replace(/==(.+?)==/g, '$1')
+      .replace(/__(.+?)__/g, '$1')
+      .replace(/\*\*(.+?)\*\*/g, '$1');
+    if (next === out) break;
+    out = next;
+  }
+  return out.trim();
 }
 
 export function stripOuterQuotes(input: string): string {
