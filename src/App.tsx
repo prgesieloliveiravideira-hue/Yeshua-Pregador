@@ -95,6 +95,7 @@ import {
   pushEventToFirestore,
   pushPreferencesToFirestore,
   pushSermonToFirestore,
+  subscribeUserSermons,
 } from './utils/firestoreUserSync';
 import { isFirestoreQuotaPaused } from './firebase';
 import { clampSlideFontScale, clampVersesPerScreen } from './utils/versePagination';
@@ -890,6 +891,45 @@ function PreacherConsoleApp({
 
     return () => {
       cancelled = true;
+    };
+  }, [googleUser, hasHydratedLocalDb, defaultSermonIds]);
+
+  // Real-time Firestore onSnapshot subscription for sermons across all connected devices (PC, tablet, phone)
+  useEffect(() => {
+    if (!googleUser || !hasHydratedLocalDb) return;
+    const uid = sanitizeId(googleUser.uid, 'user');
+
+    const unsubscribe = subscribeUserSermons(uid, (cloudSermons) => {
+      if (cloudSermons.length === 0 || isApplyingRemoteSyncRef.current) return;
+      isApplyingRemoteSyncRef.current = true;
+      const cloudSermonById = new Map(
+        cloudSermons.map((cs) => [sanitizeId(cs.id, 'sermon'), cs])
+      );
+      setSermons((prevLocal) => {
+        const merged = mergeCloudAndLocalSermons({
+          cloudSermons,
+          localSermons: prevLocal,
+          defaultSermonIds,
+          allowKeepUnsyncedLocal: true,
+        });
+        for (const item of merged) {
+          const cleanId = sanitizeId(item.id, 'sermon');
+          if (cloudSermonById.get(cleanId) === item) {
+            syncedSermonRefsRef.current.set(cleanId, item);
+          }
+        }
+        return merged.length > 0 ? merged : prevLocal;
+      });
+      setCloudSyncStatus(isFirestoreQuotaPaused() ? 'quota-paused' : 'synced');
+      setLastCloudSyncAt(new Date().toISOString());
+
+      setTimeout(() => {
+        isApplyingRemoteSyncRef.current = false;
+      }, 150);
+    });
+
+    return () => {
+      unsubscribe();
     };
   }, [googleUser, hasHydratedLocalDb, defaultSermonIds]);
 

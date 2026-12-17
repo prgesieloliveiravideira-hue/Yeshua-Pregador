@@ -6,6 +6,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -485,4 +486,35 @@ export async function pushBackgroundToFirestore(
   } catch (err) {
     return handleFirestoreSyncFailure(err, OperationType.WRITE, docPath);
   }
+}
+
+export function subscribeUserSermons(
+  uidRaw: string,
+  callback: (sermons: Sermon[]) => void
+): () => void {
+  if (isFirestoreQuotaPaused()) return () => {};
+  const uid = sanitizeId(uidRaw, 'user');
+  const q = query(collection(db, 'users', uid, 'sermons'), limit(150));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const sermons: Sermon[] = [];
+      snapshot.forEach((d) => {
+        const data = d.data() as Record<string, unknown>;
+        const parsed = firestoreDocToSermon(data);
+        if (parsed) {
+          sermons.push(parsed);
+          const cleanId = sanitizeId(parsed.id, 'sermon');
+          if (!isLegacyOrInvalidFirestoreSermonDoc(data, uid, cleanId)) {
+            knownCloudDocPaths.add(`users/${uid}/sermons/${d.id}`);
+          }
+        }
+      });
+      callback(sermons);
+    },
+    (err) => {
+      handleFirestoreSyncFailure(err, OperationType.LIST, `users/${uid}/sermons`);
+    }
+  );
 }

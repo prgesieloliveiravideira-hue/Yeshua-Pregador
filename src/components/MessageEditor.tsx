@@ -2422,19 +2422,89 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                             </select>
                           </div>
                         )}
-                        <textarea
-                          rows={4}
-                          aria-label="Notas do tópico"
-                          value={(topic.notes || []).join('\n')}
-                          onChange={(e) =>
-                            handleUpdateTopic({
-                              ...topic,
-                              notes: e.target.value.split('\n'),
-                            })
-                          }
-                          placeholder="Escreva suas notas de púlpito (uma linha por ponto)..."
-                          className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 p-2.5 text-xs text-stone-800 dark:text-slate-200 focus:border-[#F5B700] focus:outline-none"
-                        />
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5 bg-[#FDF8EC] dark:bg-slate-900/90 border border-[#EFECE4] dark:border-slate-800 rounded-xl p-1.5 text-xs">
+                            <span className="text-[10px] font-bold uppercase text-stone-500 dark:text-slate-400 px-1">
+                              Formatar:
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const activeEl = document.activeElement as HTMLTextAreaElement | null;
+                                if (!activeEl || activeEl.tagName !== 'TEXTAREA') return;
+                                const start = activeEl.selectionStart;
+                                const end = activeEl.selectionEnd;
+                                const val = activeEl.value;
+                                const selected = val.slice(start, end) || 'texto em negrito';
+                                const nextVal = val.slice(0, start) + `**${selected}**` + val.slice(end);
+                                handleUpdateTopic({
+                                  ...topic,
+                                  notes: nextVal.split('\n'),
+                                });
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 font-bold text-stone-800 dark:text-white hover:bg-amber-50 dark:hover:bg-slate-700 transition-colors shadow-2xs"
+                              title="Negrito (**texto**)"
+                            >
+                              <b>B</b>
+                              <span>Negrito</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const activeEl = document.activeElement as HTMLTextAreaElement | null;
+                                if (!activeEl || activeEl.tagName !== 'TEXTAREA') return;
+                                const start = activeEl.selectionStart;
+                                const end = activeEl.selectionEnd;
+                                const val = activeEl.value;
+                                const selected = val.slice(start, end) || 'destaque importante';
+                                const nextVal = val.slice(0, start) + `==${selected}==` + val.slice(end);
+                                handleUpdateTopic({
+                                  ...topic,
+                                  notes: nextVal.split('\n'),
+                                });
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-500/40 bg-amber-100/70 dark:bg-amber-500/20 px-2.5 py-1 font-medium text-amber-900 dark:text-amber-300 hover:bg-amber-200 transition-colors shadow-2xs"
+                              title="Grifar / Destacar em amarelo (==texto==)"
+                            >
+                              <span className="bg-amber-300/80 px-1 rounded text-stone-900 font-bold">H</span>
+                              <span>Grifar</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const activeEl = document.activeElement as HTMLTextAreaElement | null;
+                                if (!activeEl || activeEl.tagName !== 'TEXTAREA') return;
+                                const start = activeEl.selectionStart;
+                                const end = activeEl.selectionEnd;
+                                const val = activeEl.value;
+                                const selected = val.slice(start, end) || 'texto sublinhado';
+                                const nextVal = val.slice(0, start) + `__${selected}__` + val.slice(end);
+                                handleUpdateTopic({
+                                  ...topic,
+                                  notes: nextVal.split('\n'),
+                                });
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 underline text-stone-800 dark:text-white hover:bg-stone-100 dark:hover:bg-slate-700 transition-colors shadow-2xs"
+                              title="Sublinhar (__texto__)"
+                            >
+                              <u>U</u>
+                              <span>Sublinhar</span>
+                            </button>
+                          </div>
+                          <textarea
+                            rows={4}
+                            aria-label="Notas do tópico"
+                            value={(topic.notes || []).join('\n')}
+                            onChange={(e) =>
+                              handleUpdateTopic({
+                                ...topic,
+                                notes: e.target.value.split('\n'),
+                              })
+                            }
+                            placeholder="Escreva suas notas de púlpito (uma linha por ponto)..."
+                            className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 p-2.5 text-xs text-stone-800 dark:text-slate-200 focus:border-[#F5B700] focus:outline-none"
+                          />
+                        </div>
                         <button
                           type="button"
                           onClick={() => {
