@@ -127,6 +127,13 @@ export interface ProjectionAudioState {
   commandSeq?: number;
 }
 
+export interface SermonPreachedRecord {
+  id: string;
+  date: string; // YYYY-MM-DD
+  locationNotes?: string;
+  createdAt?: string;
+}
+
 export interface Sermon {
   id: string;
   title: string;
@@ -146,6 +153,7 @@ export interface Sermon {
   presentationBackgroundMode?: SlideBackgroundMode;
   presentationVisualStyle?: SlideVisualStyle;
   audioTrack?: SermonAudioTrack;
+  preachedRecords?: SermonPreachedRecord[];
 }
 
 export interface ScheduleEvent {

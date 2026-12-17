@@ -14,6 +14,13 @@ export const DEFAULT_SERMONS: Sermon[] = [
     folder: 'Pregação',
     subFolder: 'Culto',
     isFavorite: true,
+    preachedRecords: [
+      {
+        id: 'rec-demo-1',
+        date: '2026-11-15',
+        locationNotes: 'Igreja Local - Culto de Domingo',
+      },
+    ],
     topics: [
       {
         id: 'top-1-1',

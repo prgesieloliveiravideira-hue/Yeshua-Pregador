@@ -133,6 +133,16 @@ service cloud.firestore {
         (!('commandSeq' in audio) || (audio.commandSeq is number && audio.commandSeq >= 0));
     }
 
+    function isValidPreachedRecord(rec) {
+      return rec is map &&
+        rec.keys().hasAll(['id', 'date']) &&
+        rec.keys().hasOnly(['id', 'date', 'locationNotes', 'createdAt']) &&
+        rec.id is string && rec.id.size() >= 1 && rec.id.size() <= 64 &&
+        rec.date is string && rec.date.size() >= 4 && rec.date.size() <= 30 &&
+        (!('locationNotes' in rec) || (rec.locationNotes is string && rec.locationNotes.size() <= 500)) &&
+        (!('createdAt' in rec) || (rec.createdAt is string && rec.createdAt.size() <= 50));
+    }
+
     function isValidSermonTopicEntry(topic) {
       return topic is map &&
         topic.keys().hasAll(['id', 'order', 'title', 'targetMinutes', 'notes']) &&
@@ -173,7 +183,7 @@ service cloud.firestore {
           'targetTotalMinutes', 'dateCreated', 'dateUpdated',
           'topics', 'speakerNotes', 'tags', 'folder', 'subFolder', 'isFavorite',
           'importAudit', 'presentationAspect', 'presentationBackgroundMode',
-          'presentationVisualStyle', 'audioTrack', 'createdAt', 'updatedAt'
+          'presentationVisualStyle', 'audioTrack', 'preachedRecords', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && isValidId(data.id) && data.id == sermonId &&
         data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
@@ -195,6 +205,7 @@ service cloud.firestore {
         (!('presentationBackgroundMode' in data) || (data.presentationBackgroundMode is string && data.presentationBackgroundMode.size() <= 20 && (data.presentationBackgroundMode in ['single', 'per-topic']))) &&
         (!('presentationVisualStyle' in data) || (data.presentationVisualStyle is string && data.presentationVisualStyle.size() <= 30 && (data.presentationVisualStyle in ['ai', 'original', 'cinematic', 'airy', 'dramatic', 'documentary', 'minimal_editorial']))) &&
         (!('audioTrack' in data) || data.audioTrack == null || isValidAudioTrack(data.audioTrack)) &&
+        (!('preachedRecords' in data) || (data.preachedRecords is list && data.preachedRecords.size() <= 100)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }

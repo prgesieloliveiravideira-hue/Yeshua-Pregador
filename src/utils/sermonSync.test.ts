@@ -26,7 +26,7 @@ import {
   shouldMigrateLocalSermonsForAccount,
 } from './sermonSync.ts';
 import { DEFAULT_SERMONS } from '../data/defaultSermons.ts';
-import { Sermon, SermonSlide } from '../types/index.ts';
+import { Sermon, SermonPreachedRecord, SermonSlide } from '../types/index.ts';
 
 describe('sermonSync payload sanitization and multi-device merge', () => {
   const ts = { createdAt: 'SERVER_TS', updatedAt: 'SERVER_TS' };
@@ -644,6 +644,60 @@ describe('sermonSync payload sanitization and multi-device merge', () => {
       name: 'Fundo Ouro',
     });
     assert.deepEqual(bgUpdate, { updatedAt: 'UPDATED', name: 'Fundo Ouro' });
+  });
+
+  it('sanitizes and preserves preachedRecords across Firestore roundtrip and multi-location history', () => {
+    const rawSermon: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-multi-preached',
+      title: 'O Poder da Fé',
+      preachedRecords: [
+        {
+          id: 'rec-1',
+          date: '2026-10-12',
+          locationNotes: 'Igreja Videira Sede - Culto de Domingo',
+          createdAt: '2026-10-12T20:00:00Z',
+        },
+        {
+          id: 'rec-2',
+          date: '2026-11-05',
+          locationNotes: 'Congresso de Jovens - Igreja Batista Central',
+        },
+        {
+          id: 'rec-3',
+          date: '2026-12-01',
+          locationNotes: '', // non-mandatory note
+        },
+      ],
+    };
+
+    const payload = sanitizeSermonForFirestore(rawSermon, 'user-12345', {
+      createdAt: 'CREATED',
+      updatedAt: 'UPDATED',
+    });
+
+    assert.equal(Array.isArray(payload.preachedRecords), true);
+    const records = payload.preachedRecords as SermonPreachedRecord[];
+    assert.equal(records.length, 3);
+    assert.equal(records[0].date, '2026-10-12');
+    assert.equal(records[0].locationNotes, 'Igreja Videira Sede - Culto de Domingo');
+    assert.equal(records[1].locationNotes, 'Congresso de Jovens - Igreja Batista Central');
+    assert.equal(records[2].date, '2026-12-01');
+    assert.equal(records[2].locationNotes, undefined);
+
+    const docData: Record<string, unknown> = {
+      ...payload,
+      id: 'sermon-multi-preached',
+      ownerId: 'user-12345',
+      dateCreated: '2026-10-01',
+      dateUpdated: '2026-12-01',
+    };
+
+    const restored = firestoreDocToSermon(docData);
+    assert.notEqual(restored, null);
+    assert.equal(restored?.preachedRecords?.length, 3);
+    assert.equal(restored?.preachedRecords?.[0].locationNotes, 'Igreja Videira Sede - Culto de Domingo');
+    assert.equal(restored?.preachedRecords?.[1].locationNotes, 'Congresso de Jovens - Igreja Batista Central');
   });
 });
 

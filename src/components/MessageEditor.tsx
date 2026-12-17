@@ -33,10 +33,14 @@ import {
   VolumeX,
   Repeat,
   Cloud,
+  CalendarCheck,
+  MapPin,
+  Church,
 } from 'lucide-react';
 import {
   BibleVersion,
   Sermon,
+  SermonPreachedRecord,
   SermonSlide,
   SermonTopic,
   SlideBackgroundAsset,
@@ -66,6 +70,7 @@ import { fetchBibleChapter } from '../utils/bibleClient';
 import { parseScriptureReference } from '../data/bibleData';
 import { SlideCanvas } from './SlideCanvas';
 import { SlideStyleModal } from './SlideStyleModal';
+import { PreachedRecordsModal } from './PreachedRecordsModal';
 import type { WizardStartMode } from './AiPresentationWizardModal';
 import type { FolderHeaderConfig } from './Header';
 
@@ -222,6 +227,16 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
   const [newFolderName, setNewFolderName] = useState('');
   const [isCreatingThemeFolder, setIsCreatingThemeFolder] = useState(false);
   const [newThemeFolderName, setNewThemeFolderName] = useState('');
+
+  // Preached records ("Já Ministrei") states
+  const [isPreachedModalOpen, setIsPreachedModalOpen] = useState(false);
+  const [modalSermon, setModalSermon] = useState<Sermon | null>(null);
+
+  // Inline editor state for active sermon
+  const [isInlineAddingPreached, setIsInlineAddingPreached] = useState(false);
+  const [inlineEditingPreachedId, setInlineEditingPreachedId] = useState<string | null>(null);
+  const [inlinePreachedDate, setInlinePreachedDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [inlinePreachedNotes, setInlinePreachedNotes] = useState('');
 
   const defaultThemeName = preachingThemes.includes('Culto')
     ? 'Culto'
@@ -575,7 +590,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                   {s.theme}
                 </p>
               )}
-              <div className="flex items-center gap-3.5 text-[11px] text-stone-400 dark:text-slate-500 font-medium tabular-nums pt-0.5">
+              <div className="flex flex-wrap items-center gap-2.5 sm:gap-3.5 text-[11px] text-stone-400 dark:text-slate-500 font-medium tabular-nums pt-0.5">
                 <span className="inline-flex items-center gap-1">
                   <Clock className="w-3 h-3 shrink-0" />
                   <span>{s.targetTotalMinutes} min</span>
@@ -584,6 +599,20 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                   <Folder className="w-3 h-3 shrink-0" />
                   <span>{s.topics.length} tópicos</span>
                 </span>
+                {Array.isArray(s.preachedRecords) && s.preachedRecords.length > 0 && (
+                  <span
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setModalSermon(s);
+                      setIsPreachedModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-full bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-400 px-2 py-0.5 text-[10px] font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-500/25 transition-colors cursor-pointer"
+                    title={`Ministrado ${s.preachedRecords.length} vez(es). Clique para gerenciar datas.`}
+                  >
+                    <CalendarCheck className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span>Já Ministrei ({s.preachedRecords.length}x)</span>
+                  </span>
+                )}
               </div>
             </div>
 
@@ -667,6 +696,18 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                     >
                       <Tv className="w-3.5 h-3.5 text-[#D99B00]" />
                       <span>Projetar no Telão</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenRowMenuId(null);
+                        setModalSermon(s);
+                        setIsPreachedModalOpen(true);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
+                    >
+                      <CalendarCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span>Já Ministrei (Datas)</span>
                     </button>
 
                     {sermonFolder === 'Pregação' && orderedThemeNames.length > 1 && (
@@ -1953,6 +1994,235 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
           )}
         </div>
 
+        {/* "Já Ministrei" - Histórico de Ministrações Card */}
+        <div
+          data-testid="sermon-preached-card"
+          className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 p-3.5 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 shrink-0">
+                <CalendarCheck className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-xs font-bold text-stone-900 dark:text-white">
+                    Já Ministrei (Histórico de Ministrações)
+                  </h3>
+                  {activeSermon.preachedRecords && activeSermon.preachedRecords.length > 0 ? (
+                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300">
+                      {activeSermon.preachedRecords.length} {activeSermon.preachedRecords.length === 1 ? 'vez' : 'vezes'}
+                    </span>
+                  ) : (
+                    <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-stone-200/70 dark:bg-slate-800 text-stone-500 dark:text-slate-400">
+                      Não ministrada ainda
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-stone-500 dark:text-slate-400">
+                  Salve onde e quando você ministrou esta mensagem (pode ter várias datas e locais).
+                </p>
+              </div>
+            </div>
+
+            {!isInlineAddingPreached && !inlineEditingPreachedId && (
+              <button
+                type="button"
+                data-testid="sermon-preached-add-btn"
+                onClick={() => {
+                  setInlinePreachedDate(new Date().toISOString().split('T')[0]);
+                  setInlinePreachedNotes('');
+                  setInlineEditingPreachedId(null);
+                  setIsInlineAddingPreached(true);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white shadow-2xs transition-colors shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>+ Já Ministrei</span>
+              </button>
+            )}
+          </div>
+
+          {/* Form for adding / editing inline */}
+          {(isInlineAddingPreached || inlineEditingPreachedId) && (
+            <div className="rounded-xl border border-emerald-500/30 bg-white dark:bg-slate-900 p-3.5 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 uppercase tracking-wider">
+                  {inlineEditingPreachedId ? 'Editar Data de Ministração' : 'Registrar Ministração'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsInlineAddingPreached(false);
+                    setInlineEditingPreachedId(null);
+                  }}
+                  className="text-xs text-stone-400 hover:text-stone-600 dark:hover:text-stone-200"
+                >
+                  Cancelar
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-stone-600 dark:text-slate-400 mb-1">
+                    Data em que Ministrou <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="date"
+                    value={inlinePreachedDate}
+                    onChange={(e) => setInlinePreachedDate(e.target.value)}
+                    className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-950 px-3 py-2 text-xs text-stone-900 dark:text-white focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-stone-600 dark:text-slate-400 mb-1">
+                    Onde Ministrou / Obs. (não obrigatório)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ex: Igreja Videira Sede, Congresso de Homens..."
+                    value={inlinePreachedNotes}
+                    onChange={(e) => setInlinePreachedNotes(e.target.value)}
+                    className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-950 px-3 py-2 text-xs text-stone-900 dark:text-white placeholder:text-stone-400 focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsInlineAddingPreached(false);
+                    setInlineEditingPreachedId(null);
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium text-stone-600 dark:text-slate-400 hover:bg-stone-100 dark:hover:bg-slate-800"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  data-testid="sermon-preached-save-btn"
+                  onClick={() => {
+                    if (!inlinePreachedDate.trim()) return;
+                    const existing = Array.isArray(activeSermon.preachedRecords)
+                      ? [...activeSermon.preachedRecords]
+                      : [];
+                    let updatedList: SermonPreachedRecord[];
+                    if (inlineEditingPreachedId) {
+                      updatedList = existing.map((r) =>
+                        r.id === inlineEditingPreachedId
+                          ? {
+                              ...r,
+                              date: inlinePreachedDate.trim(),
+                              locationNotes: inlinePreachedNotes.trim() || undefined,
+                            }
+                          : r
+                      );
+                    } else {
+                      const newRecord: SermonPreachedRecord = {
+                        id: `rec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                        date: inlinePreachedDate.trim(),
+                        locationNotes: inlinePreachedNotes.trim() || undefined,
+                        createdAt: new Date().toISOString(),
+                      };
+                      updatedList = [newRecord, ...existing];
+                    }
+                    onUpdateSermon({
+                      ...activeSermon,
+                      preachedRecords: updatedList,
+                      updatedAt: new Date().toISOString(),
+                    });
+                    setIsInlineAddingPreached(false);
+                    setInlineEditingPreachedId(null);
+                    setInlinePreachedNotes('');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>{inlineEditingPreachedId ? 'Salvar Alteração' : 'Confirmar'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Display records list */}
+          {activeSermon.preachedRecords && activeSermon.preachedRecords.length > 0 && (
+            <div className="divide-y divide-[#EFECE4] dark:divide-slate-800 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-slate-900/60 overflow-hidden">
+              {[...activeSermon.preachedRecords]
+                .sort((a, b) => b.date.localeCompare(a.date))
+                .map((rec) => (
+                  <div
+                    key={rec.id}
+                    className="p-2.5 sm:px-3 sm:py-2.5 flex items-center justify-between gap-3 hover:bg-[#FAF8F4] dark:hover:bg-slate-800/50 transition-colors"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="flex h-6 w-6 items-center justify-center rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 shrink-0">
+                        <CalendarCheck className="w-3.5 h-3.5" />
+                      </span>
+                      <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                        <span className="font-bold text-stone-900 dark:text-white">
+                          {(() => {
+                            const [y, m, d] = rec.date.split('-');
+                            return y && m && d ? `${d}/${m}/${y}` : rec.date;
+                          })()}
+                        </span>
+                        {rec.locationNotes ? (
+                          <span className="text-stone-600 dark:text-slate-300 flex items-center gap-1 text-[11px]">
+                            <span className="text-stone-300 dark:text-slate-600">•</span>
+                            <MapPin className="w-3 h-3 text-stone-400 shrink-0" />
+                            <span className="truncate">{rec.locationNotes}</span>
+                          </span>
+                        ) : (
+                          <span className="text-stone-400 dark:text-slate-500 text-[11px] italic">
+                            (Sem observação de local)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInlineEditingPreachedId(rec.id);
+                          setInlinePreachedDate(rec.date);
+                          setInlinePreachedNotes(rec.locationNotes || '');
+                          setIsInlineAddingPreached(false);
+                        }}
+                        className="p-1 rounded-md text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors"
+                        title="Editar data ou observação"
+                      >
+                        <Edit2 className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const existing = Array.isArray(activeSermon.preachedRecords)
+                            ? activeSermon.preachedRecords
+                            : [];
+                          const updated = existing.filter((r) => r.id !== rec.id);
+                          onUpdateSermon({
+                            ...activeSermon,
+                            preachedRecords: updated.length > 0 ? updated : undefined,
+                            updatedAt: new Date().toISOString(),
+                          });
+                          if (inlineEditingPreachedId === rec.id) {
+                            setInlineEditingPreachedId(null);
+                          }
+                        }}
+                        className="p-1 rounded-md text-stone-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+                        title="Excluir data"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+
         {activeSermon.importAudit && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#EFECE4] dark:border-slate-800 pt-3 text-xs text-stone-700 dark:text-slate-300">
             <span className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300 font-medium">
@@ -2546,6 +2816,21 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
         onAddBackgroundAssets={onAddBackgroundAssets || (() => {})}
         onRenameBackgroundAsset={onRenameBackgroundAsset || (() => {})}
         onDeleteBackgroundAsset={onDeleteBackgroundAsset || (() => {})}
+      />
+
+      <PreachedRecordsModal
+        isOpen={isPreachedModalOpen}
+        onClose={() => {
+          setIsPreachedModalOpen(false);
+          setModalSermon(null);
+        }}
+        sermon={modalSermon || activeSermon}
+        onUpdateSermon={(updated) => {
+          onUpdateSermon(updated);
+          if (modalSermon && modalSermon.id === updated.id) {
+            setModalSermon(updated);
+          }
+        }}
       />
     </div>
   );

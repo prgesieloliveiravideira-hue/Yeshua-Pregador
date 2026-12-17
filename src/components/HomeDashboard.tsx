@@ -22,6 +22,7 @@ import {
   Star,
   Tablet,
   X,
+  CalendarCheck,
 } from 'lucide-react';
 import heroArtwork from '../assets/images/preacher_hope_hero_1796843693617.jpg';
 import { QuickNote, ScheduleEvent, Sermon } from '../types';
@@ -205,9 +206,17 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
 
         {/* Left text content & CTA */}
         <div className="relative z-10 max-w-lg p-6 sm:p-8 space-y-4">
-          <span className="block text-[11px] font-bold uppercase tracking-[0.12em] text-[#B8860B] dark:text-[#F5B700]">
-            SUA PRÓXIMA PREGAÇÃO
-          </span>
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="block text-[11px] font-bold uppercase tracking-[0.12em] text-[#B8860B] dark:text-[#F5B700]">
+              SUA PRÓXIMA PREGAÇÃO
+            </span>
+            {Array.isArray(activeSermon.preachedRecords) && activeSermon.preachedRecords.length > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-400 px-2 py-0.5 text-[10px] font-semibold">
+                <CalendarCheck className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span>Já Ministrada ({activeSermon.preachedRecords.length}x)</span>
+              </span>
+            )}
+          </div>
 
           <h2 className="font-display text-2xl sm:text-[28px] font-extrabold tracking-tight text-stone-950 dark:text-white leading-[1.15]">
             {activeSermon.title}
@@ -375,9 +384,17 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
           </div>
 
           <div className="flex-1 min-w-0 space-y-1.5">
-            <h3 className="font-display text-sm sm:text-base font-bold text-stone-900 dark:text-white truncate">
-              {activeSermon.title}
-            </h3>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="font-display text-sm sm:text-base font-bold text-stone-900 dark:text-white truncate">
+                {activeSermon.title}
+              </h3>
+              {Array.isArray(activeSermon.preachedRecords) && activeSermon.preachedRecords.length > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-400 px-2 py-0.5 text-[10px] font-semibold">
+                  <CalendarCheck className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>Ministrada ({activeSermon.preachedRecords.length}x)</span>
+                </span>
+              )}
+            </div>
             <p className="text-xs text-stone-500 dark:text-slate-400 truncate">
               {activeSermon.theme || activeSermon.mainPassage}
             </p>

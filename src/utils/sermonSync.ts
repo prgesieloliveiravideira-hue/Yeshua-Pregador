@@ -5,6 +5,7 @@ import {
   QuickNote,
   ScheduleEvent,
   Sermon,
+  SermonPreachedRecord,
   SermonSlide,
   SermonTopic,
   SlideBackgroundAsset,
@@ -239,6 +240,29 @@ function sanitizeImportAudit(audit: OutlineImportAudit): Record<string, unknown>
   };
 }
 
+export function sanitizePreachedRecord(raw: unknown): SermonPreachedRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const dateStr = typeof r.date === 'string' ? clampString(r.date.trim(), 30) : '';
+  if (!dateStr) return null;
+  const idStr =
+    typeof r.id === 'string' && r.id.trim()
+      ? clampString(r.id.trim(), 64)
+      : `rec-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  const result: SermonPreachedRecord = {
+    id: idStr,
+    date: dateStr,
+  };
+  if (typeof r.locationNotes === 'string' && r.locationNotes.trim()) {
+    result.locationNotes = clampString(r.locationNotes.trim(), 500);
+  }
+  if (typeof r.createdAt === 'string' && r.createdAt.trim()) {
+    result.createdAt = clampString(r.createdAt.trim(), 50);
+  }
+  return result;
+}
+
 export function sanitizeSermonForFirestore(
   sermon: Sermon,
   ownerId: string,
@@ -318,6 +342,15 @@ export function sanitizeSermonForFirestore(
   if (cleanAudio) {
     payload.audioTrack = cleanAudio;
   }
+  if (Array.isArray(sermon.preachedRecords) && sermon.preachedRecords.length > 0) {
+    const cleanRecords = sermon.preachedRecords
+      .slice(0, 100)
+      .map(sanitizePreachedRecord)
+      .filter((r): r is SermonPreachedRecord => r !== null);
+    if (cleanRecords.length > 0) {
+      payload.preachedRecords = cleanRecords;
+    }
+  }
 
   return payload;
 }
@@ -396,6 +429,11 @@ export function firestoreDocToSermon(data: Record<string, unknown>): Sermon | nu
     audioTrack: sanitizeSermonAudioTrack(
       data.audioTrack as Sermon['audioTrack']
     ),
+    preachedRecords: Array.isArray(data.preachedRecords)
+      ? (data.preachedRecords as unknown[])
+          .map(sanitizePreachedRecord)
+          .filter((r): r is SermonPreachedRecord => r !== null)
+      : undefined,
   };
 }
 
@@ -666,6 +704,7 @@ export function isSermonDifferentFromTemplate(
   if ((localSermon.subFolder || '') !== (templateSermon.subFolder || '')) return true;
   if (Boolean(localSermon.isFavorite) !== Boolean(templateSermon.isFavorite)) return true;
   if ((localSermon.audioTrack?.url || '') !== (templateSermon.audioTrack?.url || '')) return true;
+  if ((localSermon.preachedRecords?.length || 0) !== (templateSermon.preachedRecords?.length || 0)) return true;
   if (localSermon.updatedAt !== templateSermon.updatedAt) return true;
   if (localSermon.topics.length !== templateSermon.topics.length) return true;
   return localSermon.topics.some((t, idx) => {
@@ -848,7 +887,9 @@ export function mergeCloudAndLocalSermons(params: {
     });
 
     const keepLocalAudio = !cloudSermon.audioTrack && Boolean(localCandidate.audioTrack);
-    if (!changed && !keepLocalAudio) {
+    const localRecords = Array.isArray(localCandidate.preachedRecords) ? localCandidate.preachedRecords : [];
+    const keepLocalRecords = !cloudSermon.preachedRecords && localRecords.length > 0;
+    if (!changed && !keepLocalAudio && !keepLocalRecords) {
       return cloudSermon;
     }
 
@@ -856,6 +897,7 @@ export function mergeCloudAndLocalSermons(params: {
       ...cloudSermon,
       topics: changed ? mergedTopics : cloudSermon.topics,
       ...(keepLocalAudio ? { audioTrack: localCandidate.audioTrack } : {}),
+      ...(keepLocalRecords ? { preachedRecords: localRecords } : {}),
     };
   };
 
@@ -990,6 +1032,11 @@ export function parseStoredSermons(raw: string | null, fallback: Sermon[]): Serm
                   notes: ['Ponto principal da mensagem.'],
                 },
               ],
+        preachedRecords: Array.isArray(s.preachedRecords)
+          ? s.preachedRecords
+              .map(sanitizePreachedRecord)
+              .filter((r): r is SermonPreachedRecord => r !== null)
+          : undefined,
       }));
     return valid.length > 0 ? valid : fallback;
   } catch {
@@ -1194,6 +1241,7 @@ const SERMON_DOC_ALLOWED_KEYS = new Set([
   'presentationBackgroundMode',
   'presentationVisualStyle',
   'audioTrack',
+  'preachedRecords',
   'createdAt',
   'updatedAt',
 ]);
