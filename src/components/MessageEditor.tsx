@@ -47,7 +47,13 @@ import {
   SlideLayoutType,
   SlideTheme,
 } from '../types';
-import { stripFormattingMarkers } from '../utils/sermonFormatting';
+import {
+  applyInlineFormattingToSelection,
+  FormattingStyle,
+  hasFormattingMarkers,
+  parseRichInlineStyledRuns,
+  stripFormattingMarkers,
+} from '../utils/sermonFormatting';
 import {
   getSlideLayoutLabel,
   mergeSlidesIntoTopics,
@@ -215,6 +221,8 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
   const [isPreviewPlayingAudio, setIsPreviewPlayingAudio] = useState(false);
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const notesTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const notesSelectionRef = useRef<{ topicId: string; start: number; end: number } | null>(null);
 
   // Folder & List controls
   const [folderSearchQuery, setFolderSearchQuery] = useState('');
@@ -1142,6 +1150,95 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
       ...activeSermon,
       topics: updatedTopics,
       updatedAt: new Date().toISOString().split('T')[0],
+    });
+  };
+
+  const renderFormattedNoteLine = (text: string): React.ReactNode => {
+    const runs = parseRichInlineStyledRuns(text);
+    return runs.map((run, idx) => {
+      const cls = [
+        run.bold ? 'font-bold text-stone-950 dark:text-white' : '',
+        run.underline ? 'underline decoration-stone-800 dark:decoration-amber-400/80 decoration-2 underline-offset-4' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+
+      if (run.highlight) {
+        return (
+          <mark
+            key={idx}
+            className={`bg-[#FEF000] dark:bg-amber-400/90 text-stone-950 px-1 py-0.5 rounded-[3px] font-semibold ${cls}`.trim()}
+          >
+            {run.content}
+          </mark>
+        );
+      }
+      if (cls) {
+        return (
+          <span key={idx} className={cls}>
+            {run.content}
+          </span>
+        );
+      }
+      return <React.Fragment key={idx}>{run.content}</React.Fragment>;
+    });
+  };
+
+  const captureNotesSelection = (topicId: string, el: HTMLTextAreaElement | null) => {
+    if (!el) return;
+    notesSelectionRef.current = {
+      topicId,
+      start: el.selectionStart ?? 0,
+      end: el.selectionEnd ?? 0,
+    };
+  };
+
+  const handleApplyNoteFormat = (topic: SermonTopic, style: FormattingStyle) => {
+    const el = notesTextareaRef.current;
+    const currentText = (topic.notes || []).join('\n');
+    const saved =
+      notesSelectionRef.current?.topicId === topic.id ? notesSelectionRef.current : null;
+
+    let start = currentText.length;
+    let end = currentText.length;
+
+    if (el) {
+      const isFocused = document.activeElement === el;
+      const elStart = typeof el.selectionStart === 'number' ? el.selectionStart : null;
+      const elEnd = typeof el.selectionEnd === 'number' ? el.selectionEnd : null;
+
+      if (isFocused && elStart !== null && elEnd !== null) {
+        start = elStart;
+        end = elEnd;
+      } else if (saved) {
+        start = Math.min(saved.start, currentText.length);
+        end = Math.min(saved.end, currentText.length);
+      } else if (elStart !== null && elEnd !== null) {
+        start = elStart;
+        end = elEnd;
+      }
+    } else if (saved) {
+      start = Math.min(saved.start, currentText.length);
+      end = Math.min(saved.end, currentText.length);
+    }
+
+    const result = applyInlineFormattingToSelection(currentText, start, end, style);
+    notesSelectionRef.current = {
+      topicId: topic.id,
+      start: result.nextSelectionStart,
+      end: result.nextSelectionEnd,
+    };
+
+    handleUpdateTopic({
+      ...topic,
+      notes: result.nextText.split('\n'),
+    });
+
+    requestAnimationFrame(() => {
+      const target = notesTextareaRef.current;
+      if (!target) return;
+      target.focus();
+      target.setSelectionRange(result.nextSelectionStart, result.nextSelectionEnd);
     });
   };
 
@@ -2423,87 +2520,102 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                           </div>
                         )}
                         <div className="space-y-1.5">
-                          <div className="flex flex-wrap items-center gap-1.5 bg-[#FDF8EC] dark:bg-slate-900/90 border border-[#EFECE4] dark:border-slate-800 rounded-xl p-1.5 text-xs">
+                          <div
+                            role="toolbar"
+                            aria-label="Formatação de notas"
+                            className="flex flex-wrap items-center gap-1.5 bg-[#FDF8EC] dark:bg-slate-900/90 border border-[#EFECE4] dark:border-slate-800 rounded-xl p-1.5 text-xs"
+                          >
                             <span className="text-[10px] font-bold uppercase text-stone-500 dark:text-slate-400 px-1">
                               Formatar:
                             </span>
                             <button
                               type="button"
-                              onClick={() => {
-                                const activeEl = document.activeElement as HTMLTextAreaElement | null;
-                                if (!activeEl || activeEl.tagName !== 'TEXTAREA') return;
-                                const start = activeEl.selectionStart;
-                                const end = activeEl.selectionEnd;
-                                const val = activeEl.value;
-                                const selected = val.slice(start, end) || 'texto em negrito';
-                                const nextVal = val.slice(0, start) + `**${selected}**` + val.slice(end);
-                                handleUpdateTopic({
-                                  ...topic,
-                                  notes: nextVal.split('\n'),
-                                });
-                              }}
-                              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 font-bold text-stone-800 dark:text-white hover:bg-amber-50 dark:hover:bg-slate-700 transition-colors shadow-2xs"
-                              title="Negrito (**texto**)"
+                              aria-label="Negrito"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => handleApplyNoteFormat(topic, 'bold')}
+                              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 font-bold text-stone-800 dark:text-white hover:bg-amber-50 dark:hover:bg-slate-700 active:scale-95 transition-all shadow-2xs cursor-pointer"
+                              title="Negrito (**texto**) — Ctrl+B"
                             >
                               <b>B</b>
                               <span>Negrito</span>
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
-                                const activeEl = document.activeElement as HTMLTextAreaElement | null;
-                                if (!activeEl || activeEl.tagName !== 'TEXTAREA') return;
-                                const start = activeEl.selectionStart;
-                                const end = activeEl.selectionEnd;
-                                const val = activeEl.value;
-                                const selected = val.slice(start, end) || 'destaque importante';
-                                const nextVal = val.slice(0, start) + `==${selected}==` + val.slice(end);
-                                handleUpdateTopic({
-                                  ...topic,
-                                  notes: nextVal.split('\n'),
-                                });
-                              }}
-                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-500/40 bg-amber-100/70 dark:bg-amber-500/20 px-2.5 py-1 font-medium text-amber-900 dark:text-amber-300 hover:bg-amber-200 transition-colors shadow-2xs"
-                              title="Grifar / Destacar em amarelo (==texto==)"
+                              aria-label="Grifar / Destacar"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => handleApplyNoteFormat(topic, 'highlight')}
+                              className="inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-500/40 bg-amber-100/70 dark:bg-amber-500/20 px-2.5 py-1 font-medium text-amber-900 dark:text-amber-300 hover:bg-amber-200 active:scale-95 transition-all shadow-2xs cursor-pointer"
+                              title="Grifar / Destacar em amarelo (==texto==) — Ctrl+H"
                             >
-                              <span className="bg-amber-300/80 px-1 rounded text-stone-900 font-bold">H</span>
-                              <span>Grifar</span>
+                              <span className="bg-[#FEF000] px-1 rounded text-stone-900 font-bold">
+                                H
+                              </span>
+                              <span>Grifar / Destacar</span>
                             </button>
                             <button
                               type="button"
-                              onClick={() => {
-                                const activeEl = document.activeElement as HTMLTextAreaElement | null;
-                                if (!activeEl || activeEl.tagName !== 'TEXTAREA') return;
-                                const start = activeEl.selectionStart;
-                                const end = activeEl.selectionEnd;
-                                const val = activeEl.value;
-                                const selected = val.slice(start, end) || 'texto sublinhado';
-                                const nextVal = val.slice(0, start) + `__${selected}__` + val.slice(end);
-                                handleUpdateTopic({
-                                  ...topic,
-                                  notes: nextVal.split('\n'),
-                                });
-                              }}
-                              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 underline text-stone-800 dark:text-white hover:bg-stone-100 dark:hover:bg-slate-700 transition-colors shadow-2xs"
-                              title="Sublinhar (__texto__)"
+                              aria-label="Sublinhar"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => handleApplyNoteFormat(topic, 'underline')}
+                              className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 underline text-stone-800 dark:text-white hover:bg-stone-100 dark:hover:bg-slate-700 active:scale-95 transition-all shadow-2xs cursor-pointer"
+                              title="Sublinhar (__texto__) — Ctrl+U"
                             >
                               <u>U</u>
                               <span>Sublinhar</span>
                             </button>
                           </div>
                           <textarea
+                            ref={notesTextareaRef}
                             rows={4}
                             aria-label="Notas do tópico"
                             value={(topic.notes || []).join('\n')}
-                            onChange={(e) =>
+                            onSelect={(e) => captureNotesSelection(topic.id, e.currentTarget)}
+                            onKeyUp={(e) => captureNotesSelection(topic.id, e.currentTarget)}
+                            onMouseUp={(e) => captureNotesSelection(topic.id, e.currentTarget)}
+                            onBlur={(e) => captureNotesSelection(topic.id, e.currentTarget)}
+                            onKeyDown={(e) => {
+                              if (!(e.ctrlKey || e.metaKey)) return;
+                              const key = e.key.toLowerCase();
+                              if (key === 'b') {
+                                e.preventDefault();
+                                handleApplyNoteFormat(topic, 'bold');
+                              } else if (key === 'h') {
+                                e.preventDefault();
+                                handleApplyNoteFormat(topic, 'highlight');
+                              } else if (key === 'u') {
+                                e.preventDefault();
+                                handleApplyNoteFormat(topic, 'underline');
+                              }
+                            }}
+                            onChange={(e) => {
+                              captureNotesSelection(topic.id, e.currentTarget);
                               handleUpdateTopic({
                                 ...topic,
                                 notes: e.target.value.split('\n'),
-                              })
-                            }
+                              });
+                            }}
                             placeholder="Escreva suas notas de púlpito (uma linha por ponto)..."
                             className="w-full rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 p-2.5 text-xs text-stone-800 dark:text-slate-200 focus:border-[#F5B700] focus:outline-none"
                           />
+                          {hasFormattingMarkers((topic.notes || []).join('\n')) && (
+                            <div
+                              data-testid="notes-format-preview"
+                              className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-white/90 dark:bg-slate-950/60 px-3 py-2 space-y-1"
+                            >
+                              <span className="block text-[10px] font-bold uppercase tracking-wider text-stone-400 dark:text-slate-500">
+                                Pré-visualização com destaques:
+                              </span>
+                              <div className="space-y-1 text-xs text-stone-700 dark:text-slate-200 leading-relaxed">
+                                {(topic.notes || [])
+                                  .filter((line) => line.trim().length > 0)
+                                  .map((line, lineIdx) => (
+                                    <p key={lineIdx} className="break-words">
+                                      {renderFormattedNoteLine(line)}
+                                    </p>
+                                  ))}
+                              </div>
+                            </div>
+                          )}
                         </div>
                         <button
                           type="button"
@@ -2700,7 +2812,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                               >
                                 <div className="flex items-start gap-2 min-w-0">
                                   <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-stone-400 dark:bg-slate-500 shrink-0" />
-                                  <span className="break-words">{stripFormattingMarkers(n)}</span>
+                                  <span className="break-words">{renderFormattedNoteLine(n)}</span>
                                 </div>
                                 <div className="flex items-center gap-1 opacity-90 sm:opacity-0 group-hover/note:opacity-100 transition-opacity shrink-0">
                                   <button

@@ -50,7 +50,7 @@ import {
   collectOutlineVerses,
   OutlineVerseItem,
   outlineVerseToBibleVerse,
-  parseRichInlineTokens,
+  parseRichInlineStyledRuns,
   stripOuterQuotes,
 } from '../utils/sermonFormatting';
 import {
@@ -103,44 +103,41 @@ interface PulpitViewProps {
 }
 
 function renderEditorialLine(text: string, isDark: boolean): React.ReactNode {
-  const tokens = parseRichInlineTokens(text);
-  return tokens.map((tok, i) => {
-    if (tok.type === 'highlight') {
+  const runs = parseRichInlineStyledRuns(text);
+  return runs.map((run, i) => {
+    const cls = [
+      run.bold ? (isDark ? 'font-bold text-white' : 'font-bold text-stone-950') : '',
+      run.underline
+        ? isDark
+          ? 'underline decoration-amber-400/80 decoration-2 underline-offset-4'
+          : 'underline decoration-stone-800 decoration-2 underline-offset-4'
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    if (run.highlight) {
       return (
         <mark
           key={i}
-          className={
+          className={`${
             isDark
               ? 'bg-amber-400/90 text-slate-950 px-1 py-0.5 rounded-[2px] font-semibold'
               : 'bg-[#FEF000] text-stone-950 px-1 py-0.5 rounded-[2px] font-semibold'
-          }
+          } ${cls}`.trim()}
         >
-          {tok.content}
+          {run.content}
         </mark>
       );
     }
-    if (tok.type === 'underline') {
+    if (cls) {
       return (
-        <span
-          key={i}
-          className={
-            isDark
-              ? 'underline decoration-amber-400/80 decoration-1 underline-offset-4'
-              : 'underline decoration-stone-800 decoration-1 underline-offset-4'
-          }
-        >
-          {tok.content}
+        <span key={i} className={cls}>
+          {run.content}
         </span>
       );
     }
-    if (tok.type === 'bold') {
-      return (
-        <strong key={i} className={isDark ? 'font-bold text-white' : 'font-bold text-stone-950'}>
-          {tok.content}
-        </strong>
-      );
-    }
-    return <React.Fragment key={i}>{tok.content}</React.Fragment>;
+    return <React.Fragment key={i}>{run.content}</React.Fragment>;
   });
 }
 

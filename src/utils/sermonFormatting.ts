@@ -54,6 +54,178 @@ export function parseRichInlineTokens(input: string): InlineToken[] {
   return tokens;
 }
 
+export type FormattingStyle = 'bold' | 'highlight' | 'underline';
+
+export interface InlineFormatResult {
+  nextText: string;
+  nextSelectionStart: number;
+  nextSelectionEnd: number;
+}
+
+const FORMAT_MARKERS: Record<FormattingStyle, { marker: string; placeholder: string }> = {
+  bold: { marker: '**', placeholder: 'texto em negrito' },
+  highlight: { marker: '==', placeholder: 'destaque importante' },
+  underline: { marker: '__', placeholder: 'texto sublinhado' },
+};
+
+export function hasFormattingMarkers(input: string): boolean {
+  return /(==.+?==|__.+?__|\*\*.+?\*\*)/.test(input || '');
+}
+
+/**
+ * Applies or toggles inline editorial formatting (**bold**, ==highlight==, __underline__)
+ * on a textarea selection, safely handling collapsed cursors, leading/trailing spaces,
+ * toggle-off (inner or outer selection), and multi-line selections.
+ */
+export function applyInlineFormattingToSelection(
+  text: string,
+  selectionStart: number,
+  selectionEnd: number,
+  style: FormattingStyle
+): InlineFormatResult {
+  const { marker, placeholder } = FORMAT_MARKERS[style];
+  const mLen = marker.length;
+  const start = Math.max(0, Math.min(text.length, Math.min(selectionStart, selectionEnd)));
+  const end = Math.max(start, Math.min(text.length, Math.max(selectionStart, selectionEnd)));
+
+  const rawSelected = text.slice(start, end);
+  const wsMatch = rawSelected.match(/^(\s*)([\s\S]*?)(\s*)$/);
+  const leadingWs = wsMatch ? wsMatch[1] : '';
+  const core = wsMatch ? wsMatch[2] : rawSelected;
+  const trailingWs = wsMatch ? wsMatch[3] : '';
+
+  // Collapsed cursor or whitespace-only selection: insert placeholder and select it
+  if (start === end || core.length === 0) {
+    const insertAt = end;
+    const inserted = `${marker}${placeholder}${marker}`;
+    return {
+      nextText: text.slice(0, insertAt) + inserted + text.slice(insertAt),
+      nextSelectionStart: insertAt + mLen,
+      nextSelectionEnd: insertAt + mLen + placeholder.length,
+    };
+  }
+
+  const coreStart = start + leadingWs.length;
+  const coreEnd = end - trailingWs.length;
+
+  // Toggle off if selection itself includes the matching markers (e.g. **palavra**)
+  if (
+    !core.includes('\n') &&
+    core.length > mLen * 2 &&
+    core.startsWith(marker) &&
+    core.endsWith(marker)
+  ) {
+    const unwrapped = core.slice(mLen, -mLen);
+    return {
+      nextText: text.slice(0, coreStart) + unwrapped + text.slice(coreEnd),
+      nextSelectionStart: coreStart,
+      nextSelectionEnd: coreStart + unwrapped.length,
+    };
+  }
+
+  // Toggle off if matching markers immediately wrap the selection (e.g. cursor selected "palavra" inside **palavra**)
+  if (
+    !core.includes('\n') &&
+    coreStart >= mLen &&
+    text.slice(coreStart - mLen, coreStart) === marker &&
+    text.slice(coreEnd, coreEnd + mLen) === marker
+  ) {
+    return {
+      nextText: text.slice(0, coreStart - mLen) + core + text.slice(coreEnd + mLen),
+      nextSelectionStart: coreStart - mLen,
+      nextSelectionEnd: coreStart - mLen + core.length,
+    };
+  }
+
+  // Multi-line selection: wrap each non-empty line independently so notes.split('\n') stays valid
+  if (core.includes('\n')) {
+    const wrapped = core
+      .split('\n')
+      .map((line) => {
+        const lineMatch = line.match(/^(\s*)(.*?)(\s*)$/);
+        if (!lineMatch || !lineMatch[2]) return line;
+        const inner = lineMatch[2];
+        if (inner.length > mLen * 2 && inner.startsWith(marker) && inner.endsWith(marker)) {
+          return `${lineMatch[1]}${inner.slice(mLen, -mLen)}${lineMatch[3]}`;
+        }
+        return `${lineMatch[1]}${marker}${inner}${marker}${lineMatch[3]}`;
+      })
+      .join('\n');
+
+    return {
+      nextText: text.slice(0, coreStart) + wrapped + text.slice(coreEnd),
+      nextSelectionStart: coreStart,
+      nextSelectionEnd: coreStart + wrapped.length,
+    };
+  }
+
+  // Single-line selection: wrap core and keep inner text selected for easy toggle or stacking
+  const wrapped = `${marker}${core}${marker}`;
+  return {
+    nextText: text.slice(0, coreStart) + wrapped + text.slice(coreEnd),
+    nextSelectionStart: coreStart + mLen,
+    nextSelectionEnd: coreStart + mLen + core.length,
+  };
+}
+
+export interface RichStyledRun {
+  content: string;
+  bold: boolean;
+  highlight: boolean;
+  underline: boolean;
+}
+
+/**
+ * Parses nested/combined inline markers (**bold**, ==highlight==, __underline__) into flat styled runs
+ * without HTML injection.
+ */
+export function parseRichInlineStyledRuns(
+  input: string,
+  inherited: { bold: boolean; highlight: boolean; underline: boolean } = {
+    bold: false,
+    highlight: false,
+    underline: false,
+  }
+): RichStyledRun[] {
+  if (!input) return [];
+  const runs: RichStyledRun[] = [];
+  const regex = /(==.+?==|__.+?__|\*\*.+?\*\*)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = regex.exec(input)) !== null) {
+    if (match.index > lastIndex) {
+      runs.push({
+        content: input.slice(lastIndex, match.index),
+        ...inherited,
+      });
+    }
+
+    const raw = match[0];
+    const inner = raw.slice(2, -2);
+    const nextFlags = { ...inherited };
+    if (raw.startsWith('==') && raw.endsWith('==')) {
+      nextFlags.highlight = true;
+    } else if (raw.startsWith('__') && raw.endsWith('__')) {
+      nextFlags.underline = true;
+    } else if (raw.startsWith('**') && raw.endsWith('**')) {
+      nextFlags.bold = true;
+    }
+
+    runs.push(...parseRichInlineStyledRuns(inner, nextFlags));
+    lastIndex = match.index + raw.length;
+  }
+
+  if (lastIndex < input.length) {
+    runs.push({
+      content: input.slice(lastIndex),
+      ...inherited,
+    });
+  }
+
+  return runs;
+}
+
 export function stripFormattingMarkers(input: string): string {
   return (input || '')
     .replace(/==(.+?)==/g, '$1')

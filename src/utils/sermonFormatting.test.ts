@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyInlineFormattingToSelection,
   collectOutlineVerses,
+  hasFormattingMarkers,
   outlineVerseToBibleVerse,
+  parseRichInlineStyledRuns,
   parseRichInlineTokens,
   stripFormattingMarkers,
   stripOuterQuotes,
@@ -22,6 +25,74 @@ test('parseRichInlineTokens splits highlight, underline, and bold cleanly', () =
     { type: 'text', content: '. ' },
     { type: 'bold', content: 'Amém' },
     { type: 'text', content: '!' },
+  ]);
+});
+
+test('applyInlineFormattingToSelection wraps, toggles, stacks, and handles collapsed cursors and multi-line selections', () => {
+  // 1. Wrap selected word (preserving outer trailing space)
+  const base = 'A prosperidade bíblica vai além';
+  const boldRes = applyInlineFormattingToSelection(base, 2, 15, 'bold'); // "prosperidade "
+  assert.equal(boldRes.nextText, 'A **prosperidade** bíblica vai além');
+  assert.equal(
+    boldRes.nextText.slice(boldRes.nextSelectionStart, boldRes.nextSelectionEnd),
+    'prosperidade'
+  );
+
+  // 2. Stack highlight onto the same kept selection
+  const stackedRes = applyInlineFormattingToSelection(
+    boldRes.nextText,
+    boldRes.nextSelectionStart,
+    boldRes.nextSelectionEnd,
+    'highlight'
+  );
+  assert.equal(stackedRes.nextText, 'A **==prosperidade==** bíblica vai além');
+  assert.equal(
+    stackedRes.nextText.slice(stackedRes.nextSelectionStart, stackedRes.nextSelectionEnd),
+    'prosperidade'
+  );
+
+  // 3. Toggle highlight back off when inner word is selected
+  const toggledOffHighlight = applyInlineFormattingToSelection(
+    stackedRes.nextText,
+    stackedRes.nextSelectionStart,
+    stackedRes.nextSelectionEnd,
+    'highlight'
+  );
+  assert.equal(toggledOffHighlight.nextText, 'A **prosperidade** bíblica vai além');
+
+  // 4. Toggle bold off when outer **prosperidade** is selected
+  const toggledOffOuter = applyInlineFormattingToSelection(
+    toggledOffHighlight.nextText,
+    2,
+    18,
+    'bold'
+  );
+  assert.equal(toggledOffOuter.nextText, 'A prosperidade bíblica vai além');
+
+  // 5. Collapsed cursor inserts placeholder and selects it
+  const collapsed = applyInlineFormattingToSelection('Deus é bom.', 11, 11, 'underline');
+  assert.equal(collapsed.nextText, 'Deus é bom.__texto sublinhado__');
+  assert.equal(
+    collapsed.nextText.slice(collapsed.nextSelectionStart, collapsed.nextSelectionEnd),
+    'texto sublinhado'
+  );
+
+  // 6. Multi-line selection wraps each non-empty line independently
+  const multi = applyInlineFormattingToSelection('Linha 1\n\nLinha 2', 0, 16, 'highlight');
+  assert.equal(multi.nextText, '==Linha 1==\n\n==Linha 2==');
+});
+
+test('parseRichInlineStyledRuns and hasFormattingMarkers handle combined and nested styles', () => {
+  assert.equal(hasFormattingMarkers('Texto simples'), false);
+  assert.equal(hasFormattingMarkers('Texto ==destacado=='), true);
+
+  const runs = parseRichInlineStyledRuns('Palavra **==viva== e __forte__**!');
+  assert.deepEqual(runs, [
+    { content: 'Palavra ', bold: false, highlight: false, underline: false },
+    { content: 'viva', bold: true, highlight: true, underline: false },
+    { content: ' e ', bold: true, highlight: false, underline: false },
+    { content: 'forte', bold: true, highlight: false, underline: true },
+    { content: '!', bold: false, highlight: false, underline: false },
   ]);
 });
 
