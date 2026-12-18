@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
@@ -425,8 +425,18 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
     });
   };
 
+  const wasOpenRef = useRef(false);
+
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) {
+      return;
+    }
+    wasOpenRef.current = true;
+
     setErrorMsg(null);
     setInfoNote(null);
     setGeneratedSlides([]);
@@ -914,7 +924,8 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
   };
 
   const handleFinalizePresentation = (openProjectionAfter: boolean) => {
-    const today = new Date().toISOString().split('T')[0];
+    const nowIso = new Date().toISOString();
+    const today = nowIso.split('T')[0];
     const mergedTopics = mergeSlidesIntoTopics(draftTopics, generatedSlides);
 
     if (sourceMode === 'active-sermon' && activeSermon) {
@@ -927,7 +938,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
         presentationAspect: effectiveAspectRatio,
         presentationBackgroundMode: backgroundMode,
         presentationVisualStyle: visualStyle,
-        updatedAt: today,
+        updatedAt: nowIso,
       };
       onApplyToActiveSermon(updatedSermon, openProjectionAfter);
       onClose();
@@ -944,7 +955,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
       mainPassage: draftPassage.trim() || passage.trim() || 'Escrituras Sagradas',
       targetTotalMinutes: totalMins,
       createdAt: today,
-      updatedAt: today,
+      updatedAt: nowIso,
       speakerNotes:
         sourceMode === 'dual-pdf' && slidesPdf && messagePdf
           ? `Cruzado a partir de ${slidesPdf.fileName} e ${messagePdf.fileName}.`

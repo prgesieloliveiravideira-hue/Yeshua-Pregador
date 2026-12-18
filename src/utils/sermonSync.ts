@@ -244,7 +244,7 @@ export function sanitizePreachedRecord(raw: unknown): SermonPreachedRecord | nul
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
   const dateStr = typeof r.date === 'string' ? clampString(r.date.trim(), 30) : '';
-  if (!dateStr) return null;
+  if (!dateStr || dateStr.length < 4) return null;
   const idStr =
     typeof r.id === 'string' && r.id.trim()
       ? clampString(r.id.trim(), 64)
@@ -700,6 +700,57 @@ export function fitSermonPayloadToFirestoreLimit(
         }
       }
       if (estimateUtf8Bytes(working) <= maxBytes) return restoreTimestamps(working);
+    }
+
+    // Step 5: Compact supportingScriptures, slide metadata, and importAudit if still oversized
+    delete working.importAudit;
+    delete working.speakerNotes;
+    for (const rawTopic of working.topics) {
+      if (!rawTopic || typeof rawTopic !== 'object') continue;
+      const t = rawTopic as Record<string, unknown>;
+      delete t.supportingScriptures;
+      delete t.customBackgroundUrl;
+      if (typeof t.scriptureText === 'string' && t.scriptureText.length > 300) {
+        t.scriptureText = t.scriptureText.slice(0, 300);
+      }
+      if (Array.isArray(t.notes)) {
+        t.notes = t.notes
+          .slice(0, 4)
+          .map((n) => (typeof n === 'string' ? n.slice(0, 280) : ''))
+          .filter((n) => n.length > 0);
+      }
+      if (t.slide && typeof t.slide === 'object') {
+        const s = t.slide as Record<string, unknown>;
+        delete s.customBackgroundUrl;
+        if (typeof s.scriptureText === 'string' && s.scriptureText.length > 250) {
+          s.scriptureText = s.scriptureText.slice(0, 250);
+        }
+        if (Array.isArray(s.keyPoints)) {
+          s.keyPoints = s.keyPoints
+            .slice(0, 3)
+            .map((p) => (typeof p === 'string' ? p.slice(0, 120) : ''))
+            .filter((p) => p.length > 0);
+        }
+      }
+    }
+    if (estimateUtf8Bytes(working) <= maxBytes) return restoreTimestamps(working);
+
+    // Step 6: Hard guarantee — aggressively trim notes/slides while preserving >= 1 topic
+    for (const rawTopic of working.topics) {
+      if (!rawTopic || typeof rawTopic !== 'object') continue;
+      const t = rawTopic as Record<string, unknown>;
+      t.notes = Array.isArray(t.notes) && typeof t.notes[0] === 'string'
+        ? [t.notes[0].slice(0, 120)]
+        : [];
+      delete t.scriptureText;
+      delete t.slide;
+      delete t.slideKeyPoints;
+      delete t.slideSubtitle;
+      if (estimateUtf8Bytes(working) <= maxBytes) return restoreTimestamps(working);
+    }
+
+    while (working.topics.length > 1 && estimateUtf8Bytes(working) > maxBytes) {
+      working.topics.pop();
     }
   }
 

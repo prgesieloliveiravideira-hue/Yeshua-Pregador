@@ -58,14 +58,15 @@ export const FlourishModal: React.FC<FlourishModalProps> = ({
 
       if (data.success && data.outline) {
         const generated = data.outline;
+        const nowIso = new Date().toISOString();
         const newSermon: Sermon = {
           id: `sermon-ai-${Date.now()}`,
           title: generated.title || idea,
           theme: generated.theme || idea,
           mainPassage: generated.mainScripture || passage || 'Passagem selecionada',
           targetTotalMinutes: targetMinutes,
-          createdAt: new Date().toISOString().split('T')[0],
-          updatedAt: new Date().toISOString().split('T')[0],
+          createdAt: nowIso.split('T')[0],
+          updatedAt: nowIso,
           speakerNotes: generated.conclusionAction || 'Esboço estruturado com IA de alta qualidade',
           tags: ['IA Homilética', 'PowerPoint Telão'],
           topics: (generated.topics || []).map((t: any, index: number) => {
@@ -140,6 +141,7 @@ export const FlourishModal: React.FC<FlourishModalProps> = ({
     const passageName = userPassage || 'Romanos 12:1-2';
     const timeSlot = Math.floor(minutes / 4);
     const cleanTitle = `${userIdea.charAt(0).toUpperCase() + userIdea.slice(1)}`;
+    const nowIso = new Date().toISOString();
 
     return {
       id: `sermon-flourish-${Date.now()}`,
@@ -147,8 +149,8 @@ export const FlourishModal: React.FC<FlourishModalProps> = ({
       theme: `Direção bíblica e prática para viver o propósito de Deus em ${userIdea.toLowerCase()}`,
       mainPassage: passageName,
       targetTotalMinutes: minutes,
-      createdAt: new Date().toISOString().split('T')[0],
-      updatedAt: new Date().toISOString().split('T')[0],
+      createdAt: nowIso.split('T')[0],
+      updatedAt: nowIso,
       speakerNotes: 'Esboço estruturado via Florescer uma Ideia para púlpito e slides PowerPoint.',
       tags: ['Pregação', 'PowerPoint Telão'],
       topics: [

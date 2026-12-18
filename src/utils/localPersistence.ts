@@ -16,6 +16,7 @@ export const LOCAL_DB_VERSION = 1;
 export const APP_STATE_STORE = 'appState';
 export const AUDIO_BLOBS_STORE = 'audioBlobs';
 export const MAIN_SNAPSHOT_KEY = 'yeshua_main_snapshot';
+export const LOCAL_UPDATED_AT_KEY = 'ide_app_local_updated_at';
 
 export interface LocalAppSnapshot {
   version: 1;
@@ -92,6 +93,14 @@ export function readLocalStorageSnapshotFallback(
     const rawSermons = storage.getItem('ide_app_sermons');
     if (rawSermons) {
       result.sermons = parseStoredSermons(rawSermons, defaultSermons);
+    }
+  } catch {}
+
+  try {
+    const rawUpdatedAt = storage.getItem(LOCAL_UPDATED_AT_KEY);
+    const parsedUpdatedAt = rawUpdatedAt ? Number(rawUpdatedAt) : NaN;
+    if (Number.isFinite(parsedUpdatedAt) && parsedUpdatedAt > 0) {
+      result.updatedAt = parsedUpdatedAt;
     }
   } catch {}
 
@@ -201,6 +210,42 @@ export function hasCustomLocalContent(
   return false;
 }
 
+function preserveInlineMediaFromIndexedDb(
+  newerSermons: Sermon[],
+  idbSermons: Sermon[]
+): Sermon[] {
+  const idbById = new Map(idbSermons.map((s) => [s.id, s]));
+  return newerSermons.map((s) => {
+    const prev = idbById.get(s.id);
+    if (!prev) return s;
+    const prevTopicsById = new Map(prev.topics.map((t) => [t.id, t]));
+    return {
+      ...s,
+      topics: s.topics.map((topic) => {
+        const prevTopic = prevTopicsById.get(topic.id);
+        if (!prevTopic) return topic;
+        const topicBg = topic.customBackgroundUrl || prevTopic.customBackgroundUrl;
+        const slideObj = topic.slide
+          ? {
+              ...topic.slide,
+              ...(topic.slide.customBackgroundUrl || prevTopic.slide?.customBackgroundUrl
+                ? {
+                    customBackgroundUrl:
+                      topic.slide.customBackgroundUrl || prevTopic.slide?.customBackgroundUrl,
+                  }
+                : {}),
+            }
+          : undefined;
+        return {
+          ...topic,
+          ...(topicBg ? { customBackgroundUrl: topicBg } : {}),
+          ...(slideObj ? { slide: slideObj } : {}),
+        };
+      }),
+    };
+  });
+}
+
 export function pickHydratedLocalSnapshot(params: {
   indexedDbSnapshot: LocalAppSnapshot | null;
   localStorageSnapshot: Partial<LocalAppSnapshot>;
@@ -208,6 +253,33 @@ export function pickHydratedLocalSnapshot(params: {
 }): LocalAppSnapshot | null {
   const { indexedDbSnapshot, localStorageSnapshot, defaultSermonIds } = params;
   if (indexedDbSnapshot && Array.isArray(indexedDbSnapshot.sermons)) {
+    const lsUpdatedAt =
+      typeof localStorageSnapshot.updatedAt === 'number' &&
+      Number.isFinite(localStorageSnapshot.updatedAt)
+        ? localStorageSnapshot.updatedAt
+        : 0;
+    const idbUpdatedAt =
+      typeof indexedDbSnapshot.updatedAt === 'number' &&
+      Number.isFinite(indexedDbSnapshot.updatedAt)
+        ? indexedDbSnapshot.updatedAt
+        : 0;
+    if (
+      lsUpdatedAt > idbUpdatedAt &&
+      Array.isArray(localStorageSnapshot.sermons) &&
+      localStorageSnapshot.sermons.length > 0
+    ) {
+      return {
+        ...indexedDbSnapshot,
+        updatedAt: lsUpdatedAt,
+        sermons: preserveInlineMediaFromIndexedDb(
+          localStorageSnapshot.sermons,
+          indexedDbSnapshot.sermons
+        ),
+        ...(localStorageSnapshot.activeSermonId
+          ? { activeSermonId: localStorageSnapshot.activeSermonId }
+          : {}),
+      };
+    }
     return indexedDbSnapshot;
   }
   if (hasCustomLocalContent(localStorageSnapshot, defaultSermonIds)) {

@@ -59,6 +59,7 @@ import {
   saveStoredBackgrounds,
 } from './utils/backgroundLibrary';
 import {
+  LOCAL_UPDATED_AT_KEY,
   loadAudioBlobLocally,
   loadSnapshotFromIndexedDb,
   pickHydratedLocalSnapshot,
@@ -96,6 +97,7 @@ import {
   deleteSermonFromFirestore,
   ensureUserAccountDocs,
   fetchUserCloudStateFromFirestore,
+  type FirestoreWriteResult,
   pushBackgroundToFirestore,
   pushEventToFirestore,
   pushPreferencesToFirestore,
@@ -550,6 +552,7 @@ function PreacherConsoleApp({
   const syncedBgRefsRef = useRef<Map<string, SlideBackgroundAsset>>(new Map());
   const syncedPrefsSigRef = useRef<string>('');
   const pendingLocalSermonIdsRef = useRef<Map<string, number>>(new Map());
+  const unsyncedLocalSermonIdsRef = useRef<Set<string>>(new Set());
   const pendingDeleteSermonIdsRef = useRef<Set<string>>(new Set());
   const pendingDeleteEventIdsRef = useRef<Set<string>>(new Set());
   const syncedSermonIdsRef = useRef<Set<string>>(new Set());
@@ -561,15 +564,25 @@ function PreacherConsoleApp({
     const now = Date.now();
     pendingLocalSermonIdsRef.current.set(cleanId, now);
     pendingLocalSermonIdsRef.current.set(sermonId, now);
+    unsyncedLocalSermonIdsRef.current.add(cleanId);
+    unsyncedLocalSermonIdsRef.current.add(sermonId);
     pendingDeleteSermonIdsRef.current.delete(cleanId);
     pendingDeleteSermonIdsRef.current.delete(sermonId);
   }, []);
 
+  const clearLocalSermonPending = useCallback((sermonId: string) => {
+    const cleanId = sanitizeId(sermonId, 'sermon');
+    pendingLocalSermonIdsRef.current.delete(cleanId);
+    pendingLocalSermonIdsRef.current.delete(sermonId);
+    unsyncedLocalSermonIdsRef.current.delete(cleanId);
+    unsyncedLocalSermonIdsRef.current.delete(sermonId);
+  }, []);
+
   const getActiveProtectedSermonIds = useCallback(() => {
     const now = Date.now();
-    const active = new Set<string>();
+    const active = new Set<string>(unsyncedLocalSermonIdsRef.current);
     for (const [id, ts] of pendingLocalSermonIdsRef.current.entries()) {
-      if (now - ts < 6000) {
+      if (now - ts < 15000) {
         active.add(id);
       } else {
         pendingLocalSermonIdsRef.current.delete(id);
@@ -577,6 +590,40 @@ function PreacherConsoleApp({
     }
     return active;
   }, []);
+
+  const commitLocalSermons = useCallback((updater: (prev: Sermon[]) => Sermon[]): Sermon[] => {
+    const next = updater(sermonsRef.current);
+    sermonsRef.current = next;
+    setSermons(next);
+    return next;
+  }, []);
+
+  const flushCreatedSermonImmediately = useCallback(
+    (uidRaw: string | null | undefined, targetSermon: Sermon) => {
+      if (!uidRaw || isFirestoreQuotaPaused()) return;
+      const uid = sanitizeId(uidRaw, 'user');
+      if (firestorePulledUidRef.current !== uid) return;
+      const cleanId = sanitizeId(targetSermon.id, 'sermon');
+      syncedSermonRefsRef.current.delete(cleanId);
+      setCloudSyncStatus('syncing');
+      void pushSermonToFirestore(uid, targetSermon).then((res) => {
+        if (res.ok) {
+          syncedSermonRefsRef.current.set(cleanId, targetSermon);
+          syncedSermonIdsRef.current.add(cleanId);
+          clearLocalSermonPending(targetSermon.id);
+          writeSyncedIdsForUid('sermons', uid, syncedSermonIdsRef.current);
+          setCloudSyncStatus('synced');
+          setLastCloudSyncAt(new Date().toISOString());
+        } else {
+          syncedSermonRefsRef.current.delete(cleanId);
+          setCloudSyncStatus(
+            res.quotaPaused || isFirestoreQuotaPaused() ? 'quota-paused' : 'idle'
+          );
+        }
+      });
+    },
+    [clearLocalSermonPending]
+  );
 
   const {
     transmissionTarget,
@@ -645,7 +692,17 @@ function PreacherConsoleApp({
       if (hydrated) {
         isApplyingRemoteSyncRef.current = true;
         if (hydrated.sermons.length > 0) {
-          setSermons(hydrated.sermons);
+          const protectedIds = getActiveProtectedSermonIds();
+          commitLocalSermons((current) => {
+            if (protectedIds.size === 0) return hydrated.sermons;
+            const hydratedIds = new Set(
+              hydrated.sermons.map((s) => sanitizeId(s.id, 'sermon'))
+            );
+            const extras = current.filter(
+              (s) => protectedIds.has(s.id) && !hydratedIds.has(sanitizeId(s.id, 'sermon'))
+            );
+            return extras.length > 0 ? [...extras, ...hydrated.sermons] : hydrated.sermons;
+          });
         }
         if (Array.isArray(hydrated.folders) && hydrated.folders.length > 0) {
           setFolders(hydrated.folders);
@@ -777,12 +834,16 @@ function PreacherConsoleApp({
       }
 
       if (lastPersistedSermonsRef.current !== sermons) {
+        const hadPriorPersistedRef = lastPersistedSermonsRef.current !== null;
         lastPersistedSermonsRef.current = sermons;
         const sermonsRes = safeLocalStorageSetItem(
           storage,
           'ide_app_sermons',
           JSON.stringify(sermons)
         );
+        if (sermonsRes.ok && hadPriorPersistedRef && hasHydratedLocalDbRef.current) {
+          safeLocalStorageSetItem(storage, LOCAL_UPDATED_AT_KEY, String(Date.now()));
+        }
         if (sermonsRes.quotaExceeded) {
           setLocalStorageHealth((prev) =>
             prev.localStorageQuotaHit ? prev : { ...prev, localStorageQuotaHit: true }
@@ -1084,16 +1145,18 @@ function PreacherConsoleApp({
 
       // Immediately push any new/newer local sermons and unsynced events to the unified cloud
       if (!isFirestoreQuotaPaused() && (reconciled.sermonsToUpload.length > 0 || eventsToUpload.length > 0)) {
-        const uploadTasks: Array<Promise<{ quotaPaused?: boolean }>> = [];
+        const uploadTasks: Array<Promise<FirestoreWriteResult>> = [];
         for (const s of reconciled.sermonsToUpload) {
           const cleanId = sanitizeId(s.id, 'sermon');
-          syncedSermonRefsRef.current.set(cleanId, s);
+          syncedSermonRefsRef.current.delete(cleanId);
           uploadTasks.push(
             pushSermonToFirestore(uid, s).then((res) => {
-              if (!res?.quotaPaused) {
+              if (res.ok) {
+                syncedSermonRefsRef.current.set(cleanId, s);
                 syncedSermonIdsRef.current.add(cleanId);
-                pendingLocalSermonIdsRef.current.delete(cleanId);
-                pendingLocalSermonIdsRef.current.delete(s.id);
+                clearLocalSermonPending(s.id);
+              } else {
+                syncedSermonRefsRef.current.delete(cleanId);
               }
               return res;
             })
@@ -1101,11 +1164,14 @@ function PreacherConsoleApp({
         }
         for (const ev of eventsToUpload) {
           const cleanId = sanitizeId(ev.id, 'event');
-          syncedEventRefsRef.current.set(cleanId, ev);
+          syncedEventRefsRef.current.delete(cleanId);
           uploadTasks.push(
             pushEventToFirestore(uid, ev).then((res) => {
-              if (!res?.quotaPaused) {
+              if (res.ok) {
+                syncedEventRefsRef.current.set(cleanId, ev);
                 syncedEventIdsRef.current.add(cleanId);
+              } else {
+                syncedEventRefsRef.current.delete(cleanId);
               }
               return res;
             })
@@ -1116,8 +1182,9 @@ function PreacherConsoleApp({
           writeSyncedIdsForUid('sermons', uid, syncedSermonIdsRef.current);
           writeSyncedIdsForUid('events', uid, syncedEventIdsRef.current);
           const hitQuota = results.some((r) => r?.quotaPaused) || isFirestoreQuotaPaused();
-          setCloudSyncStatus(hitQuota ? 'quota-paused' : 'synced');
-          if (!hitQuota) {
+          const allOk = results.every((r) => r?.ok);
+          setCloudSyncStatus(hitQuota ? 'quota-paused' : allOk ? 'synced' : 'idle');
+          if (!hitQuota && allOk) {
             setLastCloudSyncAt(new Date().toISOString());
           }
         });
@@ -1134,7 +1201,7 @@ function PreacherConsoleApp({
     return () => {
       cancelled = true;
     };
-  }, [googleUser, hasHydratedLocalDb, defaultSermonIds]);
+  }, [googleUser, hasHydratedLocalDb, defaultSermonIds, clearLocalSermonPending]);
 
   // Real-time Firestore onSnapshot subscriptions across all connected devices (PC, tablet, phone)
   useEffect(() => {
@@ -1171,15 +1238,39 @@ function PreacherConsoleApp({
       const cloudSermonById = new Map(
         cloudSermons.map((cs) => [sanitizeId(cs.id, 'sermon'), cs])
       );
+      const uploadIdSet = new Set(
+        reconciled.sermonsToUpload.map((s) => sanitizeId(s.id, 'sermon'))
+      );
       for (const item of reconciled.sermons) {
         const cleanId = sanitizeId(item.id, 'sermon');
-        if (cloudSermonById.get(cleanId) === item) {
+        if (cloudSermonById.get(cleanId) === item && !uploadIdSet.has(cleanId)) {
           syncedSermonRefsRef.current.set(cleanId, item);
+          if (!fromCache) {
+            clearLocalSermonPending(item.id);
+          }
         }
       }
-      setSermons(reconciled.sermons);
+
+      sermonsRef.current = reconciled.sermons;
+      setSermons((prev) => {
+        // Pure safety guard: if a concurrent local creation wasn't yet in sermonsRef during snapshot tick, preserve it
+        const seen = new Set(reconciled.sermons.map((s) => sanitizeId(s.id, 'sermon')));
+        const missedLocal = prev.filter((p) => {
+          const cleanId = sanitizeId(p.id, 'sermon');
+          return (
+            !seen.has(cleanId) &&
+            (unsyncedLocalSermonIdsRef.current.has(cleanId) ||
+              unsyncedLocalSermonIdsRef.current.has(p.id))
+          );
+        });
+        if (missedLocal.length === 0) return reconciled.sermons;
+        const combined = [...missedLocal, ...reconciled.sermons];
+        sermonsRef.current = combined;
+        return combined;
+      });
 
       if (!fromCache) {
+        // Preserve only verified cloud IDs + currently unsynced pending IDs remain untracked until upload returns ok:true
         syncedSermonIdsRef.current = reconciled.nextSyncedIds;
         writeSyncedIdsForUid('sermons', uid, reconciled.nextSyncedIds);
       }
@@ -1283,9 +1374,9 @@ function PreacherConsoleApp({
     };
   }, [googleUser, hasHydratedLocalDb, defaultSermonIds, getActiveProtectedSermonIds]);
 
-  // Background Firestore sync for sermons, events, and backgrounds (reference-tracked: 0ms on unchanged items)
+  // Background Firestore sync for sermons, events, and backgrounds (never skipped during remote settle window)
   useEffect(() => {
-    if (!googleUser || !hasHydratedLocalDb || isApplyingRemoteSyncRef.current) return;
+    if (!googleUser || !hasHydratedLocalDb) return;
     if (firestorePulledUidRef.current !== sanitizeId(googleUser.uid, 'user')) return;
     if (isFirestoreQuotaPaused()) {
       setCloudSyncStatus('quota-paused');
@@ -1294,21 +1385,26 @@ function PreacherConsoleApp({
     const uid = sanitizeId(googleUser.uid, 'user');
 
     const timer = setTimeout(() => {
-      const pendingTasks: Array<Promise<{ quotaPaused?: boolean }>> = [];
+      const pendingTasks: Array<Promise<FirestoreWriteResult>> = [];
       let uploadedSermonIdsChanged = false;
       let uploadedEventIdsChanged = false;
 
       for (const s of sermons) {
         const cleanId = sanitizeId(s.id, 'sermon');
-        if (syncedSermonRefsRef.current.get(cleanId) !== s) {
-          syncedSermonRefsRef.current.set(cleanId, s);
+        const needsUpload =
+          syncedSermonRefsRef.current.get(cleanId) !== s ||
+          unsyncedLocalSermonIdsRef.current.has(cleanId) ||
+          unsyncedLocalSermonIdsRef.current.has(s.id);
+        if (needsUpload) {
           pendingTasks.push(
             pushSermonToFirestore(uid, s).then((res) => {
-              if (!res?.quotaPaused) {
+              if (res.ok) {
+                syncedSermonRefsRef.current.set(cleanId, s);
                 syncedSermonIdsRef.current.add(cleanId);
                 uploadedSermonIdsChanged = true;
-                pendingLocalSermonIdsRef.current.delete(cleanId);
-                pendingLocalSermonIdsRef.current.delete(s.id);
+                clearLocalSermonPending(s.id);
+              } else {
+                syncedSermonRefsRef.current.delete(cleanId);
               }
               return res;
             })
@@ -1319,12 +1415,14 @@ function PreacherConsoleApp({
       for (const ev of events) {
         const cleanId = sanitizeId(ev.id, 'event');
         if (syncedEventRefsRef.current.get(cleanId) !== ev) {
-          syncedEventRefsRef.current.set(cleanId, ev);
           pendingTasks.push(
             pushEventToFirestore(uid, ev).then((res) => {
-              if (!res?.quotaPaused) {
+              if (res.ok) {
+                syncedEventRefsRef.current.set(cleanId, ev);
                 syncedEventIdsRef.current.add(cleanId);
                 uploadedEventIdsChanged = true;
+              } else {
+                syncedEventRefsRef.current.delete(cleanId);
               }
               return res;
             })
@@ -1335,8 +1433,16 @@ function PreacherConsoleApp({
       for (const bg of backgroundAssets) {
         const cleanId = sanitizeId(bg.id, 'bg');
         if (syncedBgRefsRef.current.get(cleanId) !== bg) {
-          syncedBgRefsRef.current.set(cleanId, bg);
-          pendingTasks.push(pushBackgroundToFirestore(uid, bg));
+          pendingTasks.push(
+            pushBackgroundToFirestore(uid, bg).then((res) => {
+              if (res.ok) {
+                syncedBgRefsRef.current.set(cleanId, bg);
+              } else {
+                syncedBgRefsRef.current.delete(cleanId);
+              }
+              return res;
+            })
+          );
         }
       }
 
@@ -1351,19 +1457,20 @@ function PreacherConsoleApp({
           writeSyncedIdsForUid('events', uid, syncedEventIdsRef.current);
         }
         const hitQuota = results.some((r) => r?.quotaPaused) || isFirestoreQuotaPaused();
-        setCloudSyncStatus(hitQuota ? 'quota-paused' : 'synced');
-        if (!hitQuota) {
+        const allOk = results.every((r) => r?.ok);
+        setCloudSyncStatus(hitQuota ? 'quota-paused' : allOk ? 'synced' : 'idle');
+        if (!hitQuota && allOk) {
           setLastCloudSyncAt(new Date().toISOString());
         }
       });
-    }, 700);
+    }, 500);
 
     return () => clearTimeout(timer);
-  }, [googleUser, hasHydratedLocalDb, sermons, events, backgroundAssets]);
+  }, [googleUser, hasHydratedLocalDb, sermons, events, backgroundAssets, clearLocalSermonPending]);
 
   // Lightweight Preferences Firestore sync (isolated from multi-MB sermons)
   useEffect(() => {
-    if (!googleUser || !hasHydratedLocalDb || isApplyingRemoteSyncRef.current) return;
+    if (!googleUser || !hasHydratedLocalDb) return;
     if (firestorePulledUidRef.current !== sanitizeId(googleUser.uid, 'user')) return;
     if (isFirestoreQuotaPaused()) return;
     const uid = sanitizeId(googleUser.uid, 'user');
@@ -1381,13 +1488,15 @@ function PreacherConsoleApp({
       };
       const prefsSig = JSON.stringify(prefsPayload);
       if (syncedPrefsSigRef.current !== prefsSig) {
-        syncedPrefsSigRef.current = prefsSig;
         void pushPreferencesToFirestore(uid, prefsPayload).then((res) => {
-          if (res?.quotaPaused || isFirestoreQuotaPaused()) {
-            setCloudSyncStatus('quota-paused');
-          } else {
+          if (res.ok) {
+            syncedPrefsSigRef.current = prefsSig;
             setCloudSyncStatus('synced');
             setLastCloudSyncAt(new Date().toISOString());
+          } else if (res?.quotaPaused || isFirestoreQuotaPaused()) {
+            setCloudSyncStatus('quota-paused');
+          } else {
+            setCloudSyncStatus('idle');
           }
         });
       }
@@ -1632,7 +1741,28 @@ function PreacherConsoleApp({
       ],
     };
     markLocalSermonPending(newS.id);
-    setSermons((prev) => [newS, ...prev]);
+    const nextSermonsList = commitLocalSermons((prev) => [newS, ...prev]);
+    const nowMs = Date.now();
+    if (typeof window !== 'undefined') {
+      const saveRes = safeLocalStorageSetItem(
+        window.localStorage,
+        'ide_app_sermons',
+        JSON.stringify(nextSermonsList)
+      );
+      if (saveRes.ok) {
+        safeLocalStorageSetItem(window.localStorage, LOCAL_UPDATED_AT_KEY, String(nowMs));
+        safeLocalStorageSetItem(window.localStorage, 'ide_app_active_sermon_id', newS.id);
+      }
+    }
+    if (hasHydratedLocalDbRef.current) {
+      void saveSnapshotToIndexedDb({
+        ...buildCurrentLocalSnapshot(),
+        updatedAt: nowMs,
+        sermons: nextSermonsList,
+        activeSermonId: newS.id,
+      });
+    }
+    flushCreatedSermonImmediately(googleUser?.uid, newS);
     setActiveSermonId(newS.id);
     if (!folders.includes(targetFolder)) {
       const nextFolders = [...folders, targetFolder];
@@ -1647,7 +1777,7 @@ function PreacherConsoleApp({
       updatedAt: new Date().toISOString(),
     };
     markLocalSermonPending(withUpdatedDate.id);
-    setSermons((prev) => prev.map((s) => (s.id === withUpdatedDate.id ? withUpdatedDate : s)));
+    commitLocalSermons((prev) => prev.map((s) => (s.id === withUpdatedDate.id ? withUpdatedDate : s)));
   };
 
   const handleDeleteSermon = (id: string) => {
@@ -1656,8 +1786,7 @@ function PreacherConsoleApp({
     const cleanId = sanitizeId(id, 'sermon');
     pendingDeleteSermonIdsRef.current.add(cleanId);
     pendingDeleteSermonIdsRef.current.add(id);
-    pendingLocalSermonIdsRef.current.delete(cleanId);
-    pendingLocalSermonIdsRef.current.delete(id);
+    clearLocalSermonPending(id);
     syncedSermonIdsRef.current.delete(cleanId);
     syncedSermonRefsRef.current.delete(cleanId);
     if (googleUser) {
@@ -1665,7 +1794,7 @@ function PreacherConsoleApp({
       writeSyncedIdsForUid('sermons', uid, syncedSermonIdsRef.current);
       void deleteSermonFromFirestore(uid, id);
     }
-    setSermons(remaining);
+    commitLocalSermons(() => remaining);
     const nextActiveId = activeSermonId === id ? remaining[0].id : activeSermonId;
     if (activeSermonId === id) {
       setActiveSermonId(nextActiveId);
@@ -1686,20 +1815,21 @@ function PreacherConsoleApp({
     setFolders(nextFolders);
     setSelectedFolder(fallbackFolder);
     const nowIso = new Date().toISOString();
-    const nextSermons = sermons.map((s) => {
-      if ((s.folder || 'Pregação') === folderName) {
-        markLocalSermonPending(s.id);
-        return { ...s, folder: fallbackFolder, updatedAt: nowIso };
-      }
-      return s;
-    });
-    setSermons(nextSermons);
+    commitLocalSermons((prev) =>
+      prev.map((s) => {
+        if ((s.folder || 'Pregação') === folderName) {
+          markLocalSermonPending(s.id);
+          return { ...s, folder: fallbackFolder, updatedAt: nowIso };
+        }
+        return s;
+      })
+    );
   };
 
   const handleToggleFavoriteSermon = (id: string) => {
     const nowIso = new Date().toISOString();
     markLocalSermonPending(id);
-    setSermons((prev) =>
+    commitLocalSermons((prev) =>
       prev.map((s) => {
         if (s.id !== id) return s;
         return { ...s, isFavorite: !s.isFavorite, updatedAt: nowIso };
@@ -1711,7 +1841,7 @@ function PreacherConsoleApp({
     const targetFolder = folderName.trim() || 'Pregação';
     const nowIso = new Date().toISOString();
     markLocalSermonPending(id);
-    setSermons((prev) =>
+    commitLocalSermons((prev) =>
       prev.map((s) => {
         if (s.id !== id) return s;
         return {
@@ -1743,21 +1873,22 @@ function PreacherConsoleApp({
       setSelectedPreachingTheme(null);
     }
     const nowIso = new Date().toISOString();
-    const nextSermons = sermons.map((s) => {
-      if ((s.folder || 'Pregação') === 'Pregação' && s.subFolder === themeName) {
-        markLocalSermonPending(s.id);
-        return { ...s, subFolder: fallbackTheme, updatedAt: nowIso };
-      }
-      return s;
-    });
-    setSermons(nextSermons);
+    commitLocalSermons((prev) =>
+      prev.map((s) => {
+        if ((s.folder || 'Pregação') === 'Pregação' && s.subFolder === themeName) {
+          markLocalSermonPending(s.id);
+          return { ...s, subFolder: fallbackTheme, updatedAt: nowIso };
+        }
+        return s;
+      })
+    );
   };
 
   const handleMoveSermonToSubFolder = (id: string, subFolderName: string) => {
     const targetSub = subFolderName.trim() || 'Culto';
     const nowIso = new Date().toISOString();
     markLocalSermonPending(id);
-    setSermons((prev) =>
+    commitLocalSermons((prev) =>
       prev.map((s) => {
         if (s.id !== id) return s;
         return { ...s, folder: 'Pregação', subFolder: targetSub, updatedAt: nowIso };
@@ -1782,7 +1913,31 @@ function PreacherConsoleApp({
       ...(targetSubFolder ? { subFolder: targetSubFolder } : {}),
     };
     markLocalSermonPending(enriched.id);
-    setSermons((prev) => [enriched, ...prev]);
+    const nextSermonsList = commitLocalSermons((prev) => [
+      enriched,
+      ...prev.filter((s) => sanitizeId(s.id, 'sermon') !== sanitizeId(enriched.id, 'sermon')),
+    ]);
+    const nowMs = Date.now();
+    if (typeof window !== 'undefined') {
+      const saveRes = safeLocalStorageSetItem(
+        window.localStorage,
+        'ide_app_sermons',
+        JSON.stringify(nextSermonsList)
+      );
+      if (saveRes.ok) {
+        safeLocalStorageSetItem(window.localStorage, LOCAL_UPDATED_AT_KEY, String(nowMs));
+        safeLocalStorageSetItem(window.localStorage, 'ide_app_active_sermon_id', enriched.id);
+      }
+    }
+    if (hasHydratedLocalDbRef.current) {
+      void saveSnapshotToIndexedDb({
+        ...buildCurrentLocalSnapshot(),
+        updatedAt: nowMs,
+        sermons: nextSermonsList,
+        activeSermonId: enriched.id,
+      });
+    }
+    flushCreatedSermonImmediately(googleUser?.uid, enriched);
     setActiveSermonId(enriched.id);
     setTotalSeconds((enriched.targetTotalMinutes || 35) * 60);
     setMessagesView('editor');
@@ -1807,7 +1962,33 @@ function PreacherConsoleApp({
     updatedSermon: Sermon,
     openProjectionAfter = false
   ) => {
-    handleUpdateSermon(updatedSermon);
+    const withUpdatedDate: Sermon = {
+      ...updatedSermon,
+      updatedAt: new Date().toISOString(),
+    };
+    markLocalSermonPending(withUpdatedDate.id);
+    const nextSermonsList = commitLocalSermons((prev) =>
+      prev.map((s) => (s.id === withUpdatedDate.id ? withUpdatedDate : s))
+    );
+    const nowMs = Date.now();
+    if (typeof window !== 'undefined') {
+      const saveRes = safeLocalStorageSetItem(
+        window.localStorage,
+        'ide_app_sermons',
+        JSON.stringify(nextSermonsList)
+      );
+      if (saveRes.ok) {
+        safeLocalStorageSetItem(window.localStorage, LOCAL_UPDATED_AT_KEY, String(nowMs));
+      }
+    }
+    if (hasHydratedLocalDbRef.current) {
+      void saveSnapshotToIndexedDb({
+        ...buildCurrentLocalSnapshot(),
+        updatedAt: nowMs,
+        sermons: nextSermonsList,
+      });
+    }
+    flushCreatedSermonImmediately(googleUser?.uid, withUpdatedDate);
     setCurrentTopicIndex(0);
     if (openProjectionAfter) {
       setIsProjectionOpen(true);
@@ -1830,7 +2011,31 @@ function PreacherConsoleApp({
       ...(targetSubFolder ? { subFolder: targetSubFolder } : {}),
     };
     markLocalSermonPending(enriched.id);
-    setSermons((prev) => [enriched, ...prev]);
+    const nextSermonsList = commitLocalSermons((prev) => [
+      enriched,
+      ...prev.filter((s) => sanitizeId(s.id, 'sermon') !== sanitizeId(enriched.id, 'sermon')),
+    ]);
+    const nowMs = Date.now();
+    if (typeof window !== 'undefined') {
+      const saveRes = safeLocalStorageSetItem(
+        window.localStorage,
+        'ide_app_sermons',
+        JSON.stringify(nextSermonsList)
+      );
+      if (saveRes.ok) {
+        safeLocalStorageSetItem(window.localStorage, LOCAL_UPDATED_AT_KEY, String(nowMs));
+        safeLocalStorageSetItem(window.localStorage, 'ide_app_active_sermon_id', enriched.id);
+      }
+    }
+    if (hasHydratedLocalDbRef.current) {
+      void saveSnapshotToIndexedDb({
+        ...buildCurrentLocalSnapshot(),
+        updatedAt: nowMs,
+        sermons: nextSermonsList,
+        activeSermonId: enriched.id,
+      });
+    }
+    flushCreatedSermonImmediately(googleUser?.uid, enriched);
     setActiveSermonId(enriched.id);
     setTotalSeconds((enriched.targetTotalMinutes || 35) * 60);
     setCurrentTopicIndex(0);
@@ -2053,7 +2258,7 @@ function PreacherConsoleApp({
             driveFileId: track.driveFileId,
             updatedAt: Date.now(),
           });
-          setSermons((prev) =>
+          commitLocalSermons((prev) =>
             prev.map((s) =>
               s.id === sermonId && s.audioTrack
                 ? { ...s, audioTrack: { ...s.audioTrack, url: freshUrl } }
@@ -2066,7 +2271,7 @@ function PreacherConsoleApp({
 
       return URL.createObjectURL(blob);
     },
-    [driveAccessToken]
+    [commitLocalSermons, driveAccessToken]
   );
 
   // Telão MP3 Audio Controls — never alter currentTopicIndex, isBlackout, or customVerseSlide
@@ -2112,10 +2317,11 @@ function PreacherConsoleApp({
     };
     const nowIso = new Date().toISOString();
     markLocalSermonPending(activeSermon.id);
-    const updatedSermons = sermons.map((s) =>
-      s.id === activeSermon.id ? { ...s, audioTrack: newTrack, updatedAt: nowIso } : s
+    commitLocalSermons((prev) =>
+      prev.map((s) =>
+        s.id === activeSermon.id ? { ...s, audioTrack: newTrack, updatedAt: nowIso } : s
+      )
     );
-    setSermons(updatedSermons);
     setProjectionAudioState({
       url,
       fileName: file.name,
@@ -2251,7 +2457,7 @@ function PreacherConsoleApp({
         ...parsed.savedHighlights.filter((h) => !existingHighlightKeys.has(h.key)),
       ];
 
-      setSermons(nextSermons);
+      commitLocalSermons(() => nextSermons);
       setFolders(nextFolders);
       setPreachingThemes(nextThemes);
       setQuickNotes(nextNotes);
@@ -2292,7 +2498,17 @@ function PreacherConsoleApp({
         parsed,
         defaultSermonIds
       );
-      setSermons(merged.sermons);
+      const prevSermonMap = new Map(
+        sermonsRef.current.map((s) => [sanitizeId(s.id, 'sermon'), s])
+      );
+      for (const nextSermon of merged.sermons) {
+        const cleanId = sanitizeId(nextSermon.id, 'sermon');
+        const prevSermon = prevSermonMap.get(cleanId);
+        if (!prevSermon || compareRevisionDates(nextSermon.updatedAt, prevSermon.updatedAt) > 0) {
+          markLocalSermonPending(nextSermon.id);
+        }
+      }
+      commitLocalSermons(() => merged.sermons);
       setFolders(merged.folders);
       setPreachingThemes(merged.preachingThemes);
       setQuickNotes(merged.quickNotes);
@@ -2316,6 +2532,8 @@ function PreacherConsoleApp({
       bibleVersion,
       slideTheme,
       defaultSermonIds,
+      commitLocalSermons,
+      markLocalSermonPending,
     ]
   );
 
@@ -2350,6 +2568,7 @@ function PreacherConsoleApp({
     syncedBgRefsRef.current.clear();
     syncedPrefsSigRef.current = '';
     pendingLocalSermonIdsRef.current.clear();
+    unsyncedLocalSermonIdsRef.current.clear();
     pendingDeleteSermonIdsRef.current.clear();
     pendingDeleteEventIdsRef.current.clear();
     syncedSermonIdsRef.current.clear();
@@ -2413,20 +2632,24 @@ function PreacherConsoleApp({
         const cleanId = sanitizeId(item.id, 'sermon');
         if (!uploadIds.has(cleanId)) {
           syncedSermonRefsRef.current.set(cleanId, item);
+          clearLocalSermonPending(item.id);
         }
       }
+      sermonsRef.current = reconciled.sermons;
       setSermons(reconciled.sermons);
 
-      const tasks: Array<Promise<{ quotaPaused?: boolean }>> = [];
+      const tasks: Array<Promise<FirestoreWriteResult>> = [];
       for (const s of reconciled.sermonsToUpload) {
         const cleanId = sanitizeId(s.id, 'sermon');
-        syncedSermonRefsRef.current.set(cleanId, s);
+        syncedSermonRefsRef.current.delete(cleanId);
         tasks.push(
           pushSermonToFirestore(uid, s).then((res) => {
-            if (!res?.quotaPaused) {
+            if (res.ok) {
+              syncedSermonRefsRef.current.set(cleanId, s);
               reconciled.nextSyncedIds.add(cleanId);
-              pendingLocalSermonIdsRef.current.delete(cleanId);
-              pendingLocalSermonIdsRef.current.delete(s.id);
+              clearLocalSermonPending(s.id);
+            } else {
+              syncedSermonRefsRef.current.delete(cleanId);
             }
             return res;
           })
@@ -2443,10 +2666,15 @@ function PreacherConsoleApp({
         if (pendingDeleteEventIdsRef.current.has(cleanId)) continue;
         if (!cloudEventMap.has(cleanId) && !syncedEventIdsRef.current.has(cleanId) && canMigrateLocal) {
           mergedEventsMap.set(cleanId, le);
-          syncedEventRefsRef.current.set(cleanId, le);
+          syncedEventRefsRef.current.delete(cleanId);
           tasks.push(
             pushEventToFirestore(uid, le).then((res) => {
-              if (!res?.quotaPaused) syncedEventIdsRef.current.add(cleanId);
+              if (res.ok) {
+                syncedEventRefsRef.current.set(cleanId, le);
+                syncedEventIdsRef.current.add(cleanId);
+              } else {
+                syncedEventRefsRef.current.delete(cleanId);
+              }
               return res;
             })
           );
@@ -2464,8 +2692,13 @@ function PreacherConsoleApp({
         quickNotes,
         uiTheme,
       };
-      syncedPrefsSigRef.current = JSON.stringify(prefsPayload);
-      tasks.push(pushPreferencesToFirestore(uid, prefsPayload));
+      const prefsTask = pushPreferencesToFirestore(uid, prefsPayload).then((res) => {
+        if (res.ok) {
+          syncedPrefsSigRef.current = JSON.stringify(prefsPayload);
+        }
+        return res;
+      });
+      tasks.push(prefsTask);
 
       const results = await Promise.all(tasks);
       writeLastCloudOwnerUid(uid);
@@ -2668,7 +2901,7 @@ function PreacherConsoleApp({
           driveFileId: uploaded.file.id,
           updatedAt: Date.now(),
         });
-        setSermons((prev) =>
+        commitLocalSermons((prev) =>
           prev.map((s) =>
             s.id === target.id && s.audioTrack
               ? {
@@ -2726,7 +2959,7 @@ function PreacherConsoleApp({
           existingFileId: driveInspection?.backupFile?.id || lastDriveFileId,
         });
 
-        setSermons(updatedSermons);
+        commitLocalSermons(() => updatedSermons);
         const nowIso = new Date().toISOString();
         setLastDriveSyncAt(nowIso);
         setLastDriveFileId(saved.file.id);
@@ -2738,7 +2971,7 @@ function PreacherConsoleApp({
       } else if (action.type === 'delete-drive-file') {
         await deleteDriveFile(driveAccessToken, action.fileId);
         if (!action.isBackupJson) {
-          setSermons((prev) =>
+          commitLocalSermons((prev) =>
             prev.map((s) =>
               s.audioTrack?.driveFileId === action.fileId
                 ? {

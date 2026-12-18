@@ -92,4 +92,67 @@ describe('localPersistence quota safety and IndexedDB hydration helpers', () => 
     });
     assert.equal(emptyDefaults, null);
   });
+
+  it('preserves newer synchronous localStorage sermons when reload interrupts async IndexedDB flush', () => {
+    const defaultIds = new Set(DEFAULT_SERMONS.map((s) => s.id));
+    const existingSermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-existing-1',
+      title: 'Existente com Fundo',
+      topics: [
+        {
+          ...DEFAULT_SERMONS[0].topics[0],
+          customBackgroundUrl: 'data:image/jpeg;base64,IDB_BG',
+        },
+      ],
+    };
+    const newlyGenerated = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-flourish-new-99',
+      title: 'Mensagem Gerada Agora',
+    };
+
+    const staleIdbSnap: LocalAppSnapshot = {
+      version: 1,
+      updatedAt: 1700000500000,
+      sermons: [existingSermon],
+      folders: ['Pregação'],
+      preachingThemes: ['Culto'],
+      quickNotes: [],
+      events: [],
+      backgroundAssets: [],
+      savedHighlights: [],
+      preacherName: '',
+      activeSermonId: 'sermon-existing-1',
+      bibleVersion: 'NVI',
+      slideTheme: 'noir',
+      uiTheme: 'light',
+      versesPerScreen: 2,
+      verseFontScale: 1,
+    };
+
+    const newerLsFallback: Partial<LocalAppSnapshot> = {
+      updatedAt: 1700000500250,
+      activeSermonId: 'sermon-flourish-new-99',
+      sermons: [
+        newlyGenerated,
+        {
+          ...existingSermon,
+          topics: [{ ...existingSermon.topics[0], customBackgroundUrl: undefined }],
+        },
+      ],
+    };
+
+    const hydrated = pickHydratedLocalSnapshot({
+      indexedDbSnapshot: staleIdbSnap,
+      localStorageSnapshot: newerLsFallback,
+      defaultSermonIds: defaultIds,
+    });
+
+    assert.ok(hydrated);
+    assert.equal(hydrated.sermons.length, 2);
+    assert.equal(hydrated.sermons[0].id, 'sermon-flourish-new-99');
+    assert.equal(hydrated.activeSermonId, 'sermon-flourish-new-99');
+    assert.equal(hydrated.sermons[1].topics[0].customBackgroundUrl, 'data:image/jpeg;base64,IDB_BG');
+  });
 });

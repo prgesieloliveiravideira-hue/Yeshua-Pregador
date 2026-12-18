@@ -816,6 +816,120 @@ describe('sermonSync payload sanitization and multi-device merge', () => {
     );
     assert.equal(switchedAccount.sermonsToUpload.length, 0);
   });
+
+  it('guarantees extreme >1MB sermon payloads compact <= 850KB while keeping >=1 topic and valid timestamps', () => {
+    const hugeText = 'Palavra detalhada de estudo exegetico '.repeat(120); // ~4440 chars
+    const extremeSermon: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-extreme-bytes',
+      title: 'Mensagem Monumental de Estudo',
+      speakerNotes: hugeText.repeat(2),
+      topics: Array.from({ length: 50 }, (_, idx) => ({
+        id: `top-ext-${idx + 1}`,
+        order: idx + 1,
+        title: `Tópico Extenso ${idx + 1}`,
+        scriptureReference: `Salmos ${idx + 1}:1`,
+        scriptureText: hugeText,
+        supportingScriptures: Array.from({ length: 5 }, (_, j) => ({
+          reference: `Provérbios ${idx + 1}:${j + 1}`,
+          text: hugeText,
+        })),
+        targetMinutes: 5,
+        notes: Array.from({ length: 12 }, () => hugeText),
+        customBackgroundUrl: `data:image/jpeg;base64,${'B'.repeat(16_000)}`,
+        slide: {
+          topicId: `top-ext-${idx + 1}`,
+          layout: 'hero',
+          theme: 'noir',
+          headline: `Slide ${idx + 1}`,
+          keyPoints: Array.from({ length: 8 }, () => 'Ponto extenso de exposicao biblica '.repeat(6)),
+          scriptureText: hugeText,
+          customBackgroundUrl: `data:image/jpeg;base64,${'C'.repeat(16_000)}`,
+        },
+      })),
+    };
+
+    const sentinelCreated = { _sentinel: 'createdAt' };
+    const sentinelUpdated = { _sentinel: 'updatedAt' };
+    const raw = sanitizeSermonForFirestore(extremeSermon, 'uid-extreme', {
+      createdAt: sentinelCreated,
+      updatedAt: sentinelUpdated,
+    });
+    assert.ok(estimateUtf8Bytes(raw) > 850_000, 'Expected extreme fixture to exceed 850KB before fitting');
+
+    const compacted = fitSermonPayloadToFirestoreLimit(raw, 850_000);
+    assert.ok(estimateUtf8Bytes(compacted) <= 850_000, 'Step 5/6 must guarantee payload <= 850KB');
+    assert.ok(Array.isArray(compacted.topics) && (compacted.topics as unknown[]).length >= 1);
+    assert.equal(compacted.id, 'sermon-extreme-bytes');
+    assert.equal(compacted.createdAt, sentinelCreated);
+    assert.equal(compacted.updatedAt, sentinelUpdated);
+  });
+
+  it('rejects preachedRecords with short/invalid dates and validates AI/Wizard ISO payloads', () => {
+    const withShortRecordDate: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-ai-1760000123456',
+      createdAt: '2026-12-17',
+      updatedAt: '2026-12-17T21:15:00.000Z',
+      preachedRecords: [
+        { id: 'bad-rec', date: '12', locationNotes: 'Curto demais' },
+        { id: 'ok-rec', date: '2026-12-17', locationNotes: 'Igreja Local' },
+      ],
+    };
+
+    const payload = sanitizeSermonForFirestore(withShortRecordDate, 'uid-1', ts);
+    const records = payload.preachedRecords as SermonPreachedRecord[];
+    assert.equal(records.length, 1);
+    assert.equal(records[0].id, 'ok-rec');
+    assert.equal(payload.dateUpdated, '2026-12-17T21:15:00.000Z');
+  });
+
+  it('never drops a newly generated protected sermon when authoritative cloud snapshot returns earlier sermons', () => {
+    const defaultIds = new Set(DEFAULT_SERMONS.map((s) => s.id));
+    const existingCloudSermon: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-existing-1',
+      title: 'Mensagem Antiga na Nuvem',
+      updatedAt: '2026-12-16T10:00:00.000Z',
+    };
+    const newlyGeneratedSermon: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-ai-gen-1760000999',
+      title: 'Apresentação Gerada Agora pela IA',
+      updatedAt: '2026-12-17T21:20:00.000Z',
+    };
+
+    // Even if previouslySyncedIds wasn't populated or protectedIds holds it during retry,
+    // a freshly generated sermon missing from server snapshot must stay and be queued for upload.
+    const reconciledProtected = reconcileAccountSermons({
+      cloudSermons: [existingCloudSermon],
+      localSermons: [existingCloudSermon, newlyGeneratedSermon],
+      defaultSermons: DEFAULT_SERMONS,
+      defaultSermonIds: defaultIds,
+      previouslySyncedIds: new Set(['sermon-existing-1', 'sermon-ai-gen-1760000999']),
+      protectedIds: new Set(['sermon-ai-gen-1760000999']),
+      lastCloudOwnerUid: 'uid-shared',
+      currentUid: 'uid-shared',
+      fromCache: false,
+    });
+
+    assert.equal(reconciledProtected.sermons.some((s) => s.id === 'sermon-ai-gen-1760000999'), true);
+    assert.equal(reconciledProtected.sermonsToUpload.some((s) => s.id === 'sermon-ai-gen-1760000999'), true);
+
+    const reconciledUnseen = reconcileAccountSermons({
+      cloudSermons: [existingCloudSermon],
+      localSermons: [existingCloudSermon, newlyGeneratedSermon],
+      defaultSermons: DEFAULT_SERMONS,
+      defaultSermonIds: defaultIds,
+      previouslySyncedIds: new Set(['sermon-existing-1']),
+      lastCloudOwnerUid: 'uid-shared',
+      currentUid: 'uid-shared',
+      fromCache: false,
+    });
+
+    assert.equal(reconciledUnseen.sermons.some((s) => s.id === 'sermon-ai-gen-1760000999'), true);
+    assert.equal(reconciledUnseen.sermonsToUpload.some((s) => s.id === 'sermon-ai-gen-1760000999'), true);
+  });
 });
 
 
