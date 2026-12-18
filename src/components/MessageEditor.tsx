@@ -1145,7 +1145,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
     onUpdateSermon({
       ...activeSermon,
       topics: updatedTopics,
-      updatedAt: new Date().toISOString().split('T')[0],
+      updatedAt: new Date().toISOString(),
     });
   };
 
@@ -1255,7 +1255,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
     onUpdateSermon({
       ...activeSermon,
       topics: updatedTopics,
-      updatedAt: new Date().toISOString().split('T')[0],
+      updatedAt: new Date().toISOString(),
     });
   };
 
@@ -1264,7 +1264,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
     onUpdateSermon({
       ...activeSermon,
       topics: updatedTopics,
-      updatedAt: new Date().toISOString().split('T')[0],
+      updatedAt: new Date().toISOString(),
     });
   };
 
@@ -1282,7 +1282,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
     onUpdateSermon({
       ...activeSermon,
       topics: updatedTopics,
-      updatedAt: new Date().toISOString().split('T')[0],
+      updatedAt: new Date().toISOString(),
     });
   };
 
@@ -1389,7 +1389,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
           defaultVolume: activeSermon.audioTrack?.defaultVolume ?? DEFAULT_AUDIO_VOLUME,
           loop: activeSermon.audioTrack?.loop ?? true,
         },
-        updatedAt: new Date().toISOString().split('T')[0],
+        updatedAt: new Date().toISOString(),
       });
     } catch (err: unknown) {
       setAudioUploadError(
@@ -1456,7 +1456,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
         ...activeSermon.audioTrack,
         defaultVolume: clamped,
       },
-      updatedAt: new Date().toISOString().split('T')[0],
+      updatedAt: new Date().toISOString(),
     });
   };
 
@@ -1472,7 +1472,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
         ...activeSermon.audioTrack,
         loop: nextLoop,
       },
-      updatedAt: new Date().toISOString().split('T')[0],
+      updatedAt: new Date().toISOString(),
     });
   };
 
@@ -1487,7 +1487,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
     onUpdateSermon({
       ...activeSermon,
       audioTrack: undefined,
-      updatedAt: new Date().toISOString().split('T')[0],
+      updatedAt: new Date().toISOString(),
     });
   };
 
@@ -1536,7 +1536,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
       onUpdateSermon({
         ...activeSermon,
         topics: mergedTopics,
-        updatedAt: new Date().toISOString().split('T')[0],
+        updatedAt: new Date().toISOString(),
       });
 
       const expandedMap: Record<string, boolean> = {};

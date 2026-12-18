@@ -2,6 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildSermonBackupBundle,
+  compareRevisionDates,
+  computeSermonContentSignature,
   estimateUtf8Bytes,
   extractMutableBackgroundUpdateFields,
   extractMutableEventUpdateFields,
@@ -15,8 +17,10 @@ import {
   isLegacyOrInvalidPrivateProfileDoc,
   isLegacyOrInvalidUserRootDoc,
   mergeCloudAndLocalSermons,
+  mergePreachedRecords,
   parseSermonBackupBundle,
   parseStoredSermons,
+  reconcileAccountSermons,
   sanitizeId,
   sanitizePreferencesForFirestore,
   sanitizeScheduleEventForFirestore,
@@ -699,7 +703,121 @@ describe('sermonSync payload sanitization and multi-device merge', () => {
     assert.equal(restored?.preachedRecords?.[0].locationNotes, 'Igreja Videira Sede - Culto de Domingo');
     assert.equal(restored?.preachedRecords?.[1].locationNotes, 'Congresso de Jovens - Igreja Batista Central');
   });
+
+  it('compares same-day ISO revision timestamps accurately and falls back to Firestore server timestamp', () => {
+    assert.equal(compareRevisionDates('2026-12-17T14:30:00.000Z', '2026-12-17T10:15:00.000Z'), 1);
+    assert.equal(compareRevisionDates('2026-12-17T09:00:00.000Z', '2026-12-17T10:15:00.000Z'), -1);
+    assert.equal(compareRevisionDates('2026-12-17T09:00:00.000Z', '2026-12-17'), 1);
+    assert.equal(compareRevisionDates('2026-12-17', '2026-12-17'), 0);
+
+    const payload = sanitizeSermonForFirestore(
+      {
+        ...DEFAULT_SERMONS[0],
+        id: 'sermon-iso-test',
+        updatedAt: '2026-12-17',
+      },
+      'uid-1',
+      ts
+    );
+    const restoredWithServerTs = firestoreDocToSermon({
+      ...payload,
+      updatedAt: { toMillis: () => Date.parse('2026-12-17T16:45:00.000Z') },
+    });
+    assert.equal(restoredWithServerTs?.updatedAt, '2026-12-17T16:45:00.000Z');
+  });
+
+  it('reconciles single-cloud account messages: deduplicates identical content, resolves same-day edits, merges preachedRecords, and isolates accounts', () => {
+    const defaultIds = new Set(DEFAULT_SERMONS.map((s) => s.id));
+
+    const cloudCanonical: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-cloud-100',
+      title: 'A Graça que Transforma',
+      mainPassage: 'Efésios 2:8',
+      updatedAt: '2026-12-17T10:00:00.000Z',
+      preachedRecords: [{ id: 'rec-cloud', date: '2026-12-10', locationNotes: 'Igreja Sede' }],
+    };
+
+    const localDuplicateNewer: Sermon = {
+      ...cloudCanonical,
+      id: 'sermon-tablet-999',
+      updatedAt: '2026-12-17T15:30:00.000Z',
+      preachedRecords: [{ id: 'rec-tablet', date: '2026-12-14', locationNotes: 'Congregação Sul' }],
+    };
+
+    const localDeletedRemotely: Sermon = {
+      ...DEFAULT_SERMONS[1],
+      id: 'sermon-old-deleted',
+      title: 'Mensagem Apagada no PC',
+      updatedAt: '2026-12-15T12:00:00.000Z',
+    };
+
+    const localNewDraft: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-new-tablet-draft',
+      title: 'Rascunho Novo do Tablet',
+      mainPassage: 'Filipenses 4:13',
+      updatedAt: '2026-12-17T16:00:00.000Z',
+    };
+
+    assert.equal(
+      computeSermonContentSignature(cloudCanonical),
+      computeSermonContentSignature(localDuplicateNewer)
+    );
+    assert.equal(
+      mergePreachedRecords(cloudCanonical.preachedRecords, localDuplicateNewer.preachedRecords)?.length,
+      2
+    );
+
+    const reconciled = reconcileAccountSermons({
+      cloudSermons: [cloudCanonical],
+      localSermons: [
+        DEFAULT_SERMONS[1], // untouched default should be dropped since cloud has sermons
+        localDuplicateNewer,
+        localDeletedRemotely,
+        localNewDraft,
+      ],
+      defaultSermons: DEFAULT_SERMONS,
+      defaultSermonIds: defaultIds,
+      previouslySyncedIds: new Set(['sermon-cloud-100', 'sermon-old-deleted']),
+      lastCloudOwnerUid: 'uid-shared',
+      currentUid: 'uid-shared',
+      fromCache: false,
+    });
+
+    const ids = reconciled.sermons.map((s) => s.id);
+    assert.equal(ids.includes('sermon-cloud-100'), true);
+    assert.equal(ids.includes('sermon-tablet-999'), false); // aligned into canonical cloud ID!
+    assert.equal(ids.includes('sermon-old-deleted'), false); // removed by remote delete!
+    assert.equal(ids.includes('sermon-new-tablet-draft'), true); // kept & queued for upload!
+    assert.equal(ids.includes(DEFAULT_SERMONS[1].id), false); // untouched starter dropped!
+
+    const alignedCloud = reconciled.sermons.find((s) => s.id === 'sermon-cloud-100');
+    assert.equal(alignedCloud?.updatedAt, '2026-12-17T15:30:00.000Z');
+    assert.equal(alignedCloud?.preachedRecords?.length, 2);
+    assert.equal(reconciled.stats.deduplicatedAligned, 1);
+    assert.equal(reconciled.stats.removedByRemoteDelete, 1);
+    assert.equal(reconciled.stats.uploadedNewFromLocal, 1);
+    assert.equal(reconciled.sermonsToUpload.length, 2); // aligned canonical + new draft
+
+    // Cross-account switch: Account A's cached sermons never leak into Account B
+    const switchedAccount = reconcileAccountSermons({
+      cloudSermons: [cloudCanonical],
+      localSermons: [localNewDraft],
+      defaultSermons: DEFAULT_SERMONS,
+      defaultSermonIds: defaultIds,
+      lastCloudOwnerUid: 'uid-account-a',
+      currentUid: 'uid-account-b',
+      fromCache: false,
+    });
+    assert.deepEqual(
+      switchedAccount.sermons.map((s) => s.id),
+      ['sermon-cloud-100']
+    );
+    assert.equal(switchedAccount.sermonsToUpload.length, 0);
+  });
 });
+
 
 
 

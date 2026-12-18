@@ -25,12 +25,12 @@ export const NotesView: React.FC<NotesViewProps> = ({
   });
 
   const handleCreateNote = () => {
-    const today = new Date().toISOString().split('T')[0];
+    const nowIso = new Date().toISOString();
     const next: QuickNote = {
       id: `note-${Date.now()}`,
       title: 'Nova Anotação de Pregação',
       content: '',
-      updatedAt: today,
+      updatedAt: nowIso,
     };
     const updated = [next, ...notes];
     onSaveNotes(updated);
@@ -38,9 +38,9 @@ export const NotesView: React.FC<NotesViewProps> = ({
   };
 
   const handleUpdateNote = (id: string, patch: Partial<QuickNote>) => {
-    const today = new Date().toISOString().split('T')[0];
+    const nowIso = new Date().toISOString();
     const updated = notes.map((n) =>
-      n.id === id ? { ...n, ...patch, updatedAt: today } : n
+      n.id === id ? { ...n, ...patch, updatedAt: nowIso } : n
     );
     onSaveNotes(updated);
   };
@@ -136,7 +136,7 @@ export const NotesView: React.FC<NotesViewProps> = ({
                       {n.content || 'Anotação vazia...'}
                     </p>
                     <span className="block text-[10px] font-mono text-stone-400 dark:text-slate-500 mt-2 tabular-nums">
-                      {n.updatedAt}
+                      {String(n.updatedAt || '').slice(0, 10)}
                     </span>
                   </div>
                 );
@@ -150,7 +150,7 @@ export const NotesView: React.FC<NotesViewProps> = ({
             <div className="rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-5 sm:p-6 shadow-sm space-y-4">
               <div className="flex items-center gap-2 text-[11px] font-mono text-stone-400 dark:text-slate-500">
                 <FileText className="w-3.5 h-3.5 text-[#D99B00]" />
-                <span>Editado em {selectedNote.updatedAt}</span>
+                <span>Editado em {String(selectedNote.updatedAt || '').slice(0, 10)}</span>
               </div>
 
               <input

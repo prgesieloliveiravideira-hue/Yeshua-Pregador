@@ -362,6 +362,20 @@ export function firestoreDocToSermon(data: Record<string, unknown>): Sermon | nu
 
   const today = new Date().toISOString().split('T')[0];
   const rawTopics = Array.isArray(data.topics) ? (data.topics as SermonTopic[]) : [];
+  const rawDateUpdated = typeof data.dateUpdated === 'string' ? data.dateUpdated.trim() : '';
+  let resolvedUpdatedAt = rawDateUpdated || today;
+  if (!rawDateUpdated.includes('T') && isFirestoreTimestampValue(data.updatedAt)) {
+    const serverMs =
+      typeof (data.updatedAt as { toMillis?: () => number }).toMillis === 'function'
+        ? (data.updatedAt as { toMillis: () => number }).toMillis()
+        : Number((data.updatedAt as { seconds?: number }).seconds || 0) * 1000;
+    if (Number.isFinite(serverMs) && serverMs > 0) {
+      const serverIso = new Date(serverMs).toISOString();
+      if (!rawDateUpdated || serverIso.slice(0, 10) >= rawDateUpdated.slice(0, 10)) {
+        resolvedUpdatedAt = serverIso;
+      }
+    }
+  }
 
   return {
     id: data.id,
@@ -371,7 +385,7 @@ export function firestoreDocToSermon(data: Record<string, unknown>): Sermon | nu
     targetTotalMinutes:
       typeof data.targetTotalMinutes === 'number' ? data.targetTotalMinutes : 35,
     createdAt: typeof data.dateCreated === 'string' ? data.dateCreated : today,
-    updatedAt: typeof data.dateUpdated === 'string' ? data.dateUpdated : today,
+    updatedAt: resolvedUpdatedAt,
     topics: rawTopics.map((t, idx) => {
       const cleanSlide = t.slide
         ? (() => {
@@ -742,6 +756,164 @@ export function selectLocalSermonsToMigrate(
   });
 }
 
+export function parseRevisionDateMs(val: unknown): number {
+  if (typeof val !== 'string') return 0;
+  const trimmed = val.trim();
+  if (!trimmed) return 0;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const ms = Date.parse(`${trimmed}T00:00:00.000Z`);
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+export function compareRevisionDates(a?: string, b?: string): number {
+  const aStr = String(a || '').trim();
+  const bStr = String(b || '').trim();
+  if (aStr === bStr) return 0;
+  const aMs = parseRevisionDateMs(aStr);
+  const bMs = parseRevisionDateMs(bStr);
+  if (aMs > 0 && bMs > 0) {
+    if (aMs > bMs) return 1;
+    if (aMs < bMs) return -1;
+    return 0;
+  }
+  if (aMs > 0 && bMs === 0) return 1;
+  if (bMs > 0 && aMs === 0) return -1;
+  return aStr > bStr ? 1 : aStr < bStr ? -1 : 0;
+}
+
+export function mergePreachedRecords(
+  primary?: SermonPreachedRecord[],
+  secondary?: SermonPreachedRecord[]
+): SermonPreachedRecord[] | undefined {
+  const a = Array.isArray(primary) ? primary : [];
+  const b = Array.isArray(secondary) ? secondary : [];
+  if (a.length === 0 && b.length === 0) return undefined;
+
+  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
+  const out: SermonPreachedRecord[] = [];
+
+  for (const rec of [...a, ...b]) {
+    if (!rec || !rec.date) continue;
+    const dedupKey = `${rec.date.trim()}|${(rec.locationNotes || '').trim().toLowerCase()}`;
+    if (rec.id && seenIds.has(rec.id)) continue;
+    if (seenKeys.has(dedupKey)) continue;
+    if (rec.id) seenIds.add(rec.id);
+    seenKeys.add(dedupKey);
+    out.push(rec);
+  }
+
+  return out.length > 0 ? out.slice(0, 100) : undefined;
+}
+
+function normalizeFingerprintPart(val: string | undefined): string {
+  return String(val || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+export function computeSermonContentSignature(sermon: Sermon): string {
+  const topicsSig = (Array.isArray(sermon.topics) ? sermon.topics : [])
+    .map((t) =>
+      [
+        normalizeFingerprintPart(t.title),
+        normalizeFingerprintPart(t.scriptureReference),
+        (Array.isArray(t.notes) ? t.notes : []).map(normalizeFingerprintPart).join('\n'),
+      ].join('::')
+    )
+    .join('||');
+  return [
+    normalizeFingerprintPart(sermon.title),
+    normalizeFingerprintPart(sermon.mainPassage),
+    topicsSig,
+  ].join('##');
+}
+
+function preserveLocalRichMediaOnSermon(localCandidate: Sermon, targetSermon: Sermon): Sermon {
+  const localTopicsById = new Map<string, SermonTopic>();
+  localCandidate.topics.forEach((lt) => localTopicsById.set(lt.id, lt));
+
+  let changed = false;
+  const mergedTopics = targetSermon.topics.map((ct, idx) => {
+    const localMatch = localTopicsById.get(ct.id) || localCandidate.topics[idx];
+    if (!localMatch) return ct;
+
+    const localTopicBg =
+      typeof localMatch.customBackgroundUrl === 'string' ? localMatch.customBackgroundUrl.trim() : '';
+    const cloudTopicBg =
+      typeof ct.customBackgroundUrl === 'string' ? ct.customBackgroundUrl.trim() : '';
+    const localSlideBg =
+      typeof localMatch.slide?.customBackgroundUrl === 'string'
+        ? localMatch.slide.customBackgroundUrl.trim()
+        : '';
+    const cloudSlideBg =
+      typeof ct.slide?.customBackgroundUrl === 'string'
+        ? ct.slide.customBackgroundUrl.trim()
+        : '';
+
+    const shouldKeepLocalTopicBg =
+      localTopicBg.startsWith('data:') && (!cloudTopicBg || cloudTopicBg === 'none');
+    const shouldKeepLocalSlideBg =
+      Boolean(ct.slide) &&
+      localSlideBg.startsWith('data:') &&
+      (!cloudSlideBg || cloudSlideBg === 'none');
+
+    if (!shouldKeepLocalTopicBg && !shouldKeepLocalSlideBg) {
+      return ct;
+    }
+
+    changed = true;
+    return {
+      ...ct,
+      ...(shouldKeepLocalTopicBg ? { customBackgroundUrl: localTopicBg } : {}),
+      ...(ct.slide && shouldKeepLocalSlideBg
+        ? {
+            slide: {
+              ...ct.slide,
+              customBackgroundUrl: localSlideBg,
+            },
+          }
+        : {}),
+    };
+  });
+
+  const keepLocalAudio = !targetSermon.audioTrack && Boolean(localCandidate.audioTrack);
+  const keepCloudDriveAudio =
+    Boolean(targetSermon.audioTrack) &&
+    !targetSermon.audioTrack?.driveFileId &&
+    Boolean(localCandidate.audioTrack?.driveFileId);
+  const mergedRecords = mergePreachedRecords(
+    targetSermon.preachedRecords,
+    localCandidate.preachedRecords
+  );
+  const recordsChanged =
+    (mergedRecords?.length || 0) !== (targetSermon.preachedRecords?.length || 0);
+
+  if (!changed && !keepLocalAudio && !keepCloudDriveAudio && !recordsChanged) {
+    return targetSermon;
+  }
+
+  return {
+    ...targetSermon,
+    topics: changed ? mergedTopics : targetSermon.topics,
+    ...(keepLocalAudio
+      ? { audioTrack: localCandidate.audioTrack }
+      : keepCloudDriveAudio && targetSermon.audioTrack
+      ? {
+          audioTrack: {
+            ...targetSermon.audioTrack,
+            driveFileId: localCandidate.audioTrack!.driveFileId,
+          },
+        }
+      : {}),
+    ...(mergedRecords ? { preachedRecords: mergedRecords } : {}),
+  };
+}
+
 /**
  * Bidirectional sync selector: determines which local sermons must be uploaded to Firestore
  * even after initial migration, without resurrecting sermons deleted on another device.
@@ -800,10 +972,20 @@ export function selectUnsyncedLocalSermons(params: {
       continue;
     }
 
-    const localDate = String(localSermon.updatedAt || '');
-    const cloudDate = String(cloudMatch.updatedAt || '');
-    if (localDate && cloudDate && localDate > cloudDate) {
+    if (compareRevisionDates(localSermon.updatedAt, cloudMatch.updatedAt) > 0) {
       result.push(localSermon);
+      continue;
+    }
+
+    const mergedRecords = mergePreachedRecords(
+      cloudMatch.preachedRecords,
+      localSermon.preachedRecords
+    );
+    if ((mergedRecords?.length || 0) > (cloudMatch.preachedRecords?.length || 0)) {
+      result.push({
+        ...cloudMatch,
+        ...(mergedRecords ? { preachedRecords: mergedRecords } : {}),
+      });
     }
   }
 
@@ -838,69 +1020,6 @@ export function mergeCloudAndLocalSermons(params: {
     localById.set(sanitizeId(ls.id, 'sermon'), ls);
   }
 
-  const preserveLocalRichMedia = (localCandidate: Sermon, cloudSermon: Sermon): Sermon => {
-    const localTopicsById = new Map<string, SermonTopic>();
-    localCandidate.topics.forEach((lt) => localTopicsById.set(lt.id, lt));
-
-    let changed = false;
-    const mergedTopics = cloudSermon.topics.map((ct, idx) => {
-      const localMatch = localTopicsById.get(ct.id) || localCandidate.topics[idx];
-      if (!localMatch) return ct;
-
-      const localTopicBg =
-        typeof localMatch.customBackgroundUrl === 'string' ? localMatch.customBackgroundUrl.trim() : '';
-      const cloudTopicBg =
-        typeof ct.customBackgroundUrl === 'string' ? ct.customBackgroundUrl.trim() : '';
-      const localSlideBg =
-        typeof localMatch.slide?.customBackgroundUrl === 'string'
-          ? localMatch.slide.customBackgroundUrl.trim()
-          : '';
-      const cloudSlideBg =
-        typeof ct.slide?.customBackgroundUrl === 'string'
-          ? ct.slide.customBackgroundUrl.trim()
-          : '';
-
-      const shouldKeepLocalTopicBg =
-        localTopicBg.startsWith('data:') && (!cloudTopicBg || cloudTopicBg === 'none');
-      const shouldKeepLocalSlideBg =
-        Boolean(ct.slide) &&
-        localSlideBg.startsWith('data:') &&
-        (!cloudSlideBg || cloudSlideBg === 'none');
-
-      if (!shouldKeepLocalTopicBg && !shouldKeepLocalSlideBg) {
-        return ct;
-      }
-
-      changed = true;
-      return {
-        ...ct,
-        ...(shouldKeepLocalTopicBg ? { customBackgroundUrl: localTopicBg } : {}),
-        ...(ct.slide && shouldKeepLocalSlideBg
-          ? {
-              slide: {
-                ...ct.slide,
-                customBackgroundUrl: localSlideBg,
-              },
-            }
-          : {}),
-      };
-    });
-
-    const keepLocalAudio = !cloudSermon.audioTrack && Boolean(localCandidate.audioTrack);
-    const localRecords = Array.isArray(localCandidate.preachedRecords) ? localCandidate.preachedRecords : [];
-    const keepLocalRecords = !cloudSermon.preachedRecords && localRecords.length > 0;
-    if (!changed && !keepLocalAudio && !keepLocalRecords) {
-      return cloudSermon;
-    }
-
-    return {
-      ...cloudSermon,
-      topics: changed ? mergedTopics : cloudSermon.topics,
-      ...(keepLocalAudio ? { audioTrack: localCandidate.audioTrack } : {}),
-      ...(keepLocalRecords ? { preachedRecords: localRecords } : {}),
-    };
-  };
-
   const cloudIdSet = new Set<string>();
   const merged = cloudSermons.map((cs) => {
     const cleanId = sanitizeId(cs.id, 'sermon');
@@ -909,15 +1028,13 @@ export function mergeCloudAndLocalSermons(params: {
     if (!localCandidate) return cs;
 
     if (protectedIds.has(cleanId) || protectedIds.has(cs.id)) {
-      return localCandidate;
+      return preserveLocalRichMediaOnSermon(cs, localCandidate);
     }
 
-    const localDate = String(localCandidate.updatedAt || '');
-    const cloudDate = String(cs.updatedAt || '');
-    if (localDate && cloudDate && localDate > cloudDate) {
-      return localCandidate;
+    if (compareRevisionDates(localCandidate.updatedAt, cs.updatedAt) > 0) {
+      return preserveLocalRichMediaOnSermon(cs, localCandidate);
     }
-    return preserveLocalRichMedia(localCandidate, cs);
+    return preserveLocalRichMediaOnSermon(localCandidate, cs);
   });
 
   if (allowKeepUnsyncedLocal) {
@@ -952,6 +1069,215 @@ export function mergeCloudAndLocalSermons(params: {
   }
 
   return merged;
+}
+
+export interface ReconcileAccountSermonsResult {
+  sermons: Sermon[];
+  sermonsToUpload: Sermon[];
+  nextSyncedIds: Set<string>;
+  stats: {
+    totalCloud: number;
+    addedFromCloud: number;
+    uploadedNewFromLocal: number;
+    updatedFromCloud: number;
+    updatedToCloud: number;
+    deduplicatedAligned: number;
+    removedByRemoteDelete: number;
+  };
+}
+
+/**
+ * Single-source-of-truth reconciliation for unified account cloud storage across PC, tablet, and phone:
+ * - Prevents cross-account leaks when switching Google accounts.
+ * - Deduplicates identical content sermons with different IDs instead of duplicating them.
+ * - Resolves same-day edits deterministically via full ISO timestamp comparison.
+ * - Propagates deletions across devices when confirmed by a non-cache server snapshot.
+ * - Merges non-conflicting metadata such as preachedRecords and local rich media.
+ */
+export function reconcileAccountSermons(params: {
+  cloudSermons: Sermon[];
+  localSermons: Sermon[];
+  defaultSermons?: Sermon[];
+  defaultSermonIds: Set<string>;
+  previouslySyncedIds?: Set<string>;
+  lastCloudOwnerUid?: string | null;
+  currentUid: string;
+  fromCache?: boolean;
+  protectedIds?: Set<string>;
+  pendingDeleteIds?: Set<string>;
+}): ReconcileAccountSermonsResult {
+  const {
+    cloudSermons,
+    localSermons,
+    defaultSermons = [],
+    defaultSermonIds,
+    previouslySyncedIds = new Set<string>(),
+    lastCloudOwnerUid,
+    currentUid,
+    fromCache = false,
+    protectedIds = new Set<string>(),
+    pendingDeleteIds = new Set<string>(),
+  } = params;
+
+  const canMigrateLocalDrafts = shouldMigrateLocalSermonsForAccount(lastCloudOwnerUid, currentUid);
+  const defaultById = new Map<string, Sermon>(defaultSermons.map((d) => [d.id, d]));
+
+  const visibleCloud = cloudSermons.filter((cs) => {
+    const cleanId = sanitizeId(cs.id, 'sermon');
+    return !pendingDeleteIds.has(cleanId) && !pendingDeleteIds.has(cs.id);
+  });
+
+  const stats = {
+    totalCloud: visibleCloud.length,
+    addedFromCloud: 0,
+    uploadedNewFromLocal: 0,
+    updatedFromCloud: 0,
+    updatedToCloud: 0,
+    deduplicatedAligned: 0,
+    removedByRemoteDelete: 0,
+  };
+
+  if (!canMigrateLocalDrafts) {
+    const nextSyncedIds = new Set(visibleCloud.map((cs) => sanitizeId(cs.id, 'sermon')));
+    if (visibleCloud.length > 0) {
+      stats.addedFromCloud = visibleCloud.length;
+      return {
+        sermons: visibleCloud,
+        sermonsToUpload: [],
+        nextSyncedIds,
+        stats,
+      };
+    }
+    const seed = defaultSermons.length > 0 ? defaultSermons : [];
+    return {
+      sermons: seed,
+      sermonsToUpload: seed,
+      nextSyncedIds,
+      stats,
+    };
+  }
+
+  const localById = new Map<string, Sermon>();
+  for (const ls of localSermons) {
+    const cleanId = sanitizeId(ls.id, 'sermon');
+    if (pendingDeleteIds.has(cleanId) || pendingDeleteIds.has(ls.id)) continue;
+    localById.set(cleanId, ls);
+  }
+
+  const cloudById = new Map<string, Sermon>();
+  const cloudBySignature = new Map<string, Sermon>();
+  for (const cs of visibleCloud) {
+    const cleanId = sanitizeId(cs.id, 'sermon');
+    cloudById.set(cleanId, cs);
+    const sig = computeSermonContentSignature(cs);
+    if (sig && !cloudBySignature.has(sig)) {
+      cloudBySignature.set(sig, cs);
+    }
+  }
+
+  const mergedById = new Map<string, Sermon>();
+  const uploadMap = new Map<string, Sermon>();
+
+  // Step 1: Process all cloud sermons and reconcile with matching-ID local versions
+  for (const cs of visibleCloud) {
+    const cleanId = sanitizeId(cs.id, 'sermon');
+    const localCandidate = localById.get(cleanId);
+    if (!localCandidate) {
+      mergedById.set(cleanId, cs);
+      stats.addedFromCloud += 1;
+      continue;
+    }
+
+    if (protectedIds.has(cleanId) || protectedIds.has(cs.id)) {
+      const winner = preserveLocalRichMediaOnSermon(cs, localCandidate);
+      mergedById.set(cleanId, winner);
+      uploadMap.set(cleanId, winner);
+      stats.updatedToCloud += 1;
+      continue;
+    }
+
+    const cmp = compareRevisionDates(localCandidate.updatedAt, cs.updatedAt);
+    if (cmp > 0) {
+      const winner = preserveLocalRichMediaOnSermon(cs, localCandidate);
+      mergedById.set(cleanId, winner);
+      uploadMap.set(cleanId, winner);
+      stats.updatedToCloud += 1;
+    } else {
+      const winner = preserveLocalRichMediaOnSermon(localCandidate, cs);
+      mergedById.set(cleanId, winner);
+      if (cmp < 0) {
+        stats.updatedFromCloud += 1;
+      }
+      if ((winner.preachedRecords?.length || 0) > (cs.preachedRecords?.length || 0)) {
+        uploadMap.set(cleanId, winner);
+      }
+    }
+  }
+
+  // Step 2: Process local sermons not matched by ID in cloud
+  const extras: Sermon[] = [];
+  for (const ls of localSermons) {
+    const cleanId = sanitizeId(ls.id, 'sermon');
+    if (pendingDeleteIds.has(cleanId) || pendingDeleteIds.has(ls.id)) continue;
+    if (cloudById.has(cleanId)) continue;
+
+    const isProtected = protectedIds.has(cleanId) || protectedIds.has(ls.id);
+    if (!isProtected) {
+      if (!fromCache && previouslySyncedIds.has(cleanId)) {
+        stats.removedByRemoteDelete += 1;
+        continue;
+      }
+
+      if (visibleCloud.length > 0 && defaultSermonIds.has(ls.id)) {
+        const tpl = defaultById.get(ls.id);
+        if (!isSermonDifferentFromTemplate(ls, tpl)) {
+          continue;
+        }
+      }
+
+      // Check for identical-content duplicate under a different ID (aligns PC & Tablet existing messages)
+      const sig = computeSermonContentSignature(ls);
+      const canonicalCloud = sig ? cloudBySignature.get(sig) : undefined;
+      if (canonicalCloud) {
+        const canonicalCleanId = sanitizeId(canonicalCloud.id, 'sermon');
+        const currentCanonical = mergedById.get(canonicalCleanId) || canonicalCloud;
+        const alignedWinner =
+          compareRevisionDates(ls.updatedAt, currentCanonical.updatedAt) > 0
+            ? preserveLocalRichMediaOnSermon(currentCanonical, {
+                ...ls,
+                id: canonicalCloud.id,
+              })
+            : preserveLocalRichMediaOnSermon(ls, currentCanonical);
+        mergedById.set(canonicalCleanId, alignedWinner);
+        if (
+          compareRevisionDates(ls.updatedAt, currentCanonical.updatedAt) > 0 ||
+          (alignedWinner.preachedRecords?.length || 0) >
+            (currentCanonical.preachedRecords?.length || 0)
+        ) {
+          uploadMap.set(canonicalCleanId, alignedWinner);
+        }
+        stats.deduplicatedAligned += 1;
+        continue;
+      }
+    }
+
+    extras.push(ls);
+    uploadMap.set(cleanId, ls);
+    stats.uploadedNewFromLocal += 1;
+  }
+
+  const combined = [...extras, ...Array.from(mergedById.values())];
+  const nextSyncedIds = new Set<string>();
+  for (const cs of visibleCloud) {
+    nextSyncedIds.add(sanitizeId(cs.id, 'sermon'));
+  }
+
+  return {
+    sermons: combined,
+    sermonsToUpload: Array.from(uploadMap.values()),
+    nextSyncedIds,
+    stats,
+  };
 }
 
 /**

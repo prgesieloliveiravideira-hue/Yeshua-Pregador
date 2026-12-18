@@ -375,23 +375,29 @@ service cloud.firestore {
           isValidId(userId) &&
           isValidId(sermonId) &&
           isOwner(userId) &&
+          isValidSermon(incoming(), sermonId, userId) &&
           (!('ownerId' in incoming()) || incoming().ownerId == existing().ownerId) &&
           (!('id' in incoming()) || incoming().id == existing().id) &&
           (!('createdAt' in incoming()) || incoming().createdAt == existing().createdAt) &&
           (!('updatedAt' in incoming()) || incoming().updatedAt is timestamp) &&
           (!('audioTrack' in incoming()) || incoming().audioTrack == null || isValidAudioTrack(incoming().audioTrack)) &&
+          (!('preachedRecords' in incoming()) || (incoming().preachedRecords is list && incoming().preachedRecords.size() <= 100 && (incoming().preachedRecords.size() == 0 || isValidPreachedRecord(incoming().preachedRecords[0])))) &&
           (
             incoming().diff(existing()).affectedKeys().hasOnly([
               'title', 'theme', 'mainPassage', 'targetTotalMinutes',
               'dateUpdated', 'topics', 'speakerNotes', 'tags', 'folder',
               'subFolder', 'isFavorite', 'importAudit', 'presentationAspect',
-              'presentationBackgroundMode', 'presentationVisualStyle', 'audioTrack', 'updatedAt'
+              'presentationBackgroundMode', 'presentationVisualStyle', 'audioTrack',
+              'preachedRecords', 'updatedAt'
             ]) ||
             incoming().diff(existing()).affectedKeys().hasOnly([
               'topics', 'dateUpdated', 'updatedAt'
             ]) ||
             incoming().diff(existing()).affectedKeys().hasOnly([
               'folder', 'subFolder', 'isFavorite', 'dateUpdated', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'preachedRecords', 'dateUpdated', 'updatedAt'
             ])
           );
 

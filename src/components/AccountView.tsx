@@ -63,6 +63,9 @@ interface AccountViewProps {
   onRequestDeleteDriveFile?: (file: DriveFileMeta, isBackupJson: boolean) => void;
   cloudSyncStatus?: 'idle' | 'syncing' | 'synced' | 'quota-paused';
   lastCloudSyncAt?: string | null;
+  isSyncingCloudManual?: boolean;
+  cloudSyncFeedback?: { type: 'success' | 'error'; message: string } | null;
+  onSyncAndAlignNow?: () => void;
   onOpenProjector: () => void;
   onOpenTimer: () => void;
   onOpenImport: () => void;
@@ -153,6 +156,9 @@ export const AccountView: React.FC<AccountViewProps> = ({
   onRequestDeleteDriveFile,
   cloudSyncStatus = 'idle',
   lastCloudSyncAt = null,
+  isSyncingCloudManual = false,
+  cloudSyncFeedback = null,
+  onSyncAndAlignNow,
   onOpenProjector,
   onOpenTimer,
   onOpenImport,
@@ -164,17 +170,17 @@ export const AccountView: React.FC<AccountViewProps> = ({
     <div className="mx-auto max-w-4xl px-4 sm:px-6 py-6 sm:py-8 space-y-5">
       <div>
         <h1 className="font-display text-2xl font-extrabold text-stone-900 dark:text-white">
-          Google Drive, Conta & Backup
+          Conta Única, Sincronização & Backup
         </h1>
         <p className="text-xs sm:text-sm text-stone-500 dark:text-slate-400">
-          Sincronize suas mensagens, slides e áudios MP3 no Google Drive e mantenha tudo protegido neste aparelho
+          Um único armazenamento na nuvem para todos os seus acessos: entrou com a mesma conta Google no PC, tablet ou celular, todas as mensagens sincronizam automaticamente
         </p>
       </div>
 
-      {/* Google Drive Sync Card */}
+      {/* Primary Unified Cloud Storage Card (Single Source of Truth across all devices) */}
       <section
-        data-testid="google-drive-sync-card"
-        className="rounded-2xl border border-[#F5B700]/45 bg-white dark:bg-[#111722] p-6 shadow-sm space-y-4"
+        data-testid="unified-cloud-sync-card"
+        className="rounded-2xl border border-[#F5B700]/55 bg-white dark:bg-[#111722] p-6 shadow-sm space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3.5 min-w-0">
@@ -187,7 +193,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
               />
             ) : (
               <div className="flex h-12 w-12 items-center justify-center rounded-full border-2 border-[#F5B700]/50 bg-[#FAF8F4] dark:bg-slate-800 shrink-0">
-                {googleUser && hasDriveToken ? (
+                {googleUser ? (
                   <Cloud className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
                 ) : (
                   <CloudOff className="w-5 h-5 text-[#B8860B] dark:text-[#F5B700]" />
@@ -196,89 +202,73 @@ export const AccountView: React.FC<AccountViewProps> = ({
             )}
 
             <div className="min-w-0">
-              <h2 className="font-display text-base font-bold text-stone-900 dark:text-white truncate">
+              <h2 className="font-display text-base font-bold text-stone-900 dark:text-white leading-snug">
                 {googleUser
                   ? googleUser.displayName || googleUser.email || 'Conta Google Conectada'
-                  : 'Conectar ao Google Drive'}
+                  : 'Armazenamento Único na Nuvem'}
               </h2>
-              <p className="text-xs text-stone-500 dark:text-slate-400 truncate">
+              <p className="text-xs text-stone-500 dark:text-slate-400 leading-relaxed">
                 {googleUser
-                  ? googleUser.email || 'Sessão Google ativa no YESHUA'
-                  : 'Salve mensagens, pastas, agenda, fundos e áudios MP3 na sua nuvem Google'}
+                  ? `${googleUser.email || 'Conta ativa'} · Local único para PC, tablet e celular`
+                  : 'Entre com sua conta Google para unificar suas mensagens em todos os aparelhos'}
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {googleUser && (
+            {googleUser ? (
               <span
                 data-testid="cloud-sync-status-badge"
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold ${
                   cloudSyncStatus === 'quota-paused'
                     ? 'border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                    : cloudSyncStatus === 'syncing'
+                    : cloudSyncStatus === 'syncing' || isSyncingCloudManual
                     ? 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300'
                     : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                 }`}
                 title={
                   lastCloudSyncAt
                     ? `Última sincronização na nuvem: ${formatDateTimePt(lastCloudSyncAt)}`
-                    : 'Sincronização automática em nuvem'
+                    : 'Sincronização automática em tempo real'
                 }
               >
                 <RefreshCw
-                  className={`w-3 h-3 shrink-0 ${cloudSyncStatus === 'syncing' ? 'animate-spin' : ''}`}
+                  className={`w-3 h-3 shrink-0 ${
+                    cloudSyncStatus === 'syncing' || isSyncingCloudManual ? 'animate-spin' : ''
+                  }`}
                 />
                 <span>
                   {cloudSyncStatus === 'quota-paused'
                     ? 'Nuvem em pausa (salvo no aparelho)'
-                    : cloudSyncStatus === 'syncing'
+                    : cloudSyncStatus === 'syncing' || isSyncingCloudManual
                     ? 'Sincronizando nuvem...'
-                    : 'Nuvem automática ativa'}
+                    : 'Sincronizado em tempo real'}
                 </span>
               </span>
-            )}
-            {googleUser && hasDriveToken && (
-              <span
-                data-testid="drive-status-badge"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300"
-              >
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                <span>Google Drive conectado</span>
-              </span>
-            )}
-            {googleUser && !hasDriveToken && (
-              <span
-                data-testid="drive-status-badge"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300"
-              >
-                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                <span>Reconectar Drive</span>
-              </span>
-            )}
-            {!googleUser && !isCheckingAuth && (
-              <span
-                data-testid="drive-status-badge"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 dark:border-slate-700 bg-stone-100 dark:bg-slate-800/70 px-3 py-1.5 text-xs font-semibold text-stone-600 dark:text-slate-300"
-              >
-                <CloudOff className="w-3.5 h-3.5 shrink-0" />
-                <span>Desconectado</span>
-              </span>
+            ) : (
+              !isCheckingAuth && (
+                <span
+                  data-testid="cloud-sync-status-badge"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 dark:border-slate-700 bg-stone-100 dark:bg-slate-800/70 px-3 py-1.5 text-xs font-semibold text-stone-600 dark:text-slate-300"
+                >
+                  <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                  <span>Somente neste aparelho</span>
+                </span>
+              )
             )}
           </div>
         </div>
 
-        {/* Signed-out explanation + Official Google Sign-in Button */}
-        {!googleUser && (
+        {!googleUser ? (
           <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1 text-xs text-stone-600 dark:text-slate-300 leading-relaxed">
               <p className="font-semibold text-stone-800 dark:text-slate-100">
-                O que a conexão com o Google Drive libera:
+                Como funciona o local único de armazenamento:
               </p>
               <p>
-                Cria automaticamente a pasta <strong>YESHUA - Mensagens e Backup</strong> no seu
-                Google Drive para guardar seus esboços, slides, anotações, agenda, fundos e MP3s
-                entre computador e tablet, acessando apenas os arquivos criados pelo próprio app.
+                Ao entrar com o mesmo e-mail Google no PC, tablet ou celular, suas{' '}
+                <strong>{sermonsCount} mensagens atuais</strong>, pastas, anotações rápidas e agenda
+                são unificadas e alinhadas sem duplicar nem conflitar, atualizando em tempo real.
               </p>
             </div>
             {onSignInGoogle && (
@@ -298,49 +288,172 @@ export const AccountView: React.FC<AccountViewProps> = ({
               </button>
             )}
           </div>
-        )}
-
-        {/* Signed-in to Firebase, needs fresh Drive popup token after reopen */}
-        {googleUser && !hasDriveToken && (
-          <div className="rounded-xl border border-amber-500/40 bg-amber-50/70 dark:bg-amber-950/25 p-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="space-y-0.5 text-xs text-amber-900 dark:text-amber-200 max-w-xl">
-              <p className="font-bold">
-                Renove a permissão do Google Drive neste dispositivo
-              </p>
-              <p className="opacity-90">
-                Sua conta Google continua vinculada e suas mensagens estão salvas localmente e na
-                nuvem. Para enviar ou baixar backups e MP3s direto do Google Drive nesta sessão,
-                clique em reconectar.
+        ) : (
+          <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1 text-xs text-stone-600 dark:text-slate-300">
+              <div className="flex flex-wrap items-center gap-2 font-semibold text-stone-900 dark:text-white">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span>
+                  {sermonsCount} mensagem(ns) unificada(s) nesta conta
+                </span>
+              </div>
+              <p className="text-[11px] text-stone-500 dark:text-slate-400">
+                Qualquer edição, criação ou exclusão feita aqui aparece automaticamente em todos os aparelhos logados com{' '}
+                <strong className="text-stone-700 dark:text-slate-200">
+                  {googleUser.email || 'esta conta'}
+                </strong>
+                {lastCloudSyncAt ? ` · Última sincronização: ${formatDateTimePt(lastCloudSyncAt)}` : '.'}
               </p>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {onSignInGoogle && (
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onSyncAndAlignNow && (
                 <button
                   type="button"
-                  onClick={onSignInGoogle}
-                  disabled={isSigningInGoogle}
-                  data-testid="google-reconnect-btn"
-                  className="gsi-material-button"
+                  onClick={onSyncAndAlignNow}
+                  disabled={isSyncingCloudManual}
+                  data-testid="cloud-sync-align-btn"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-3.5 py-2 text-xs font-bold text-stone-950 transition-colors disabled:opacity-60"
                 >
-                  <div className="gsi-material-button-content-wrapper">
-                    <GoogleGLogo />
-                    <span>
-                      {isSigningInGoogle ? 'Reconectando...' : 'Reconectar Google Drive'}
-                    </span>
-                  </div>
+                  <RefreshCw className={`w-3.5 h-3.5 ${isSyncingCloudManual ? 'animate-spin' : ''}`} />
+                  <span>
+                    {isSyncingCloudManual ? 'Alinhando...' : 'Sincronizar & Alinhar Agora'}
+                  </span>
                 </button>
               )}
+
               {onSignOutGoogle && (
                 <button
                   type="button"
                   onClick={onSignOutGoogle}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-stone-700 dark:text-slate-300 hover:border-rose-400 transition-colors"
+                  disabled={isSyncingDrive || isSyncingCloudManual}
+                  data-testid="google-signout-btn"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-stone-600 dark:text-slate-300 hover:border-rose-400 hover:text-rose-600 transition-colors"
                 >
                   <LogOut className="w-3.5 h-3.5" />
                   <span>Sair</span>
                 </button>
               )}
             </div>
+          </div>
+        )}
+
+        {authNotice && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-800 dark:text-rose-200"
+          >
+            <span className="flex items-center gap-2 font-medium">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{authNotice}</span>
+            </span>
+            {onSignInGoogle && (
+              <button
+                type="button"
+                onClick={onSignInGoogle}
+                className="rounded-lg bg-rose-600 hover:bg-rose-700 px-3 py-1 text-[11px] font-bold text-white transition-colors"
+              >
+                Tentar novamente
+              </button>
+            )}
+          </div>
+        )}
+
+        {cloudSyncFeedback && (
+          <div
+            role="status"
+            data-testid="cloud-sync-feedback"
+            className={`rounded-xl border px-3.5 py-2 text-xs font-medium ${
+              cloudSyncFeedback.type === 'success'
+                ? 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+                : 'border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200'
+            }`}
+          >
+            {cloudSyncFeedback.message}
+          </div>
+        )}
+      </section>
+
+      {/* Optional Google Drive Backup & MP3 Transfer Card */}
+      <section
+        data-testid="google-drive-sync-card"
+        className="rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-6 shadow-sm space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#F5B700]/40 bg-[#FDF8EC] dark:bg-amber-500/10 shrink-0">
+              <FolderOpen className="w-5 h-5 text-[#B8860B] dark:text-[#F5B700]" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="font-display text-base font-bold text-stone-900 dark:text-white leading-snug">
+                Backup Extra no Google Drive & Áudios MP3 (Opcional)
+              </h2>
+              <p className="text-xs text-stone-500 dark:text-slate-400">
+                Guarde cópias de segurança em JSON e arquivos MP3 pesados na pasta{' '}
+                <strong>YESHUA - Mensagens e Backup</strong> do seu Google Drive
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {googleUser && hasDriveToken && (
+              <span
+                data-testid="drive-status-badge"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Google Drive conectado</span>
+              </span>
+            )}
+            {googleUser && !hasDriveToken && (
+              <span
+                data-testid="drive-status-badge"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-800 dark:text-amber-300"
+              >
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>Drive opcional desconectado</span>
+              </span>
+            )}
+            {!googleUser && !isCheckingAuth && (
+              <span
+                data-testid="drive-status-badge"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 dark:border-slate-700 bg-stone-100 dark:bg-slate-800/70 px-3 py-1.5 text-xs font-semibold text-stone-600 dark:text-slate-300"
+              >
+                <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                <span>Desconectado</span>
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Signed-in to Firebase, needs fresh Drive popup token for optional Drive backups/MP3 */}
+        {googleUser && !hasDriveToken && (
+          <div className="rounded-xl border border-amber-500/35 bg-amber-50/70 dark:bg-amber-950/25 p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-0.5 text-xs text-amber-900 dark:text-amber-200 max-w-xl">
+              <p className="font-bold">
+                Permissão opcional do Google Drive para backups manuais e MP3
+              </p>
+              <p className="opacity-90">
+                Suas mensagens já estão sincronizando em tempo real na sua conta única. Conecte o
+                Google Drive apenas se quiser enviar arquivos MP3 ou salvar cópias manuais extras.
+              </p>
+            </div>
+            {onSignInGoogle && (
+              <button
+                type="button"
+                onClick={onSignInGoogle}
+                disabled={isSigningInGoogle}
+                data-testid="google-reconnect-btn"
+                className="gsi-material-button"
+              >
+                <div className="gsi-material-button-content-wrapper">
+                  <GoogleGLogo />
+                  <span>
+                    {isSigningInGoogle ? 'Conectando...' : 'Conectar Google Drive'}
+                  </span>
+                </div>
+              </button>
+            )}
           </div>
         )}
 
@@ -373,7 +486,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
                       </span>
                       {lastDriveSyncAt && (
                         <span className="block text-[11px] text-emerald-700 dark:text-emerald-400">
-                          Última sincronização neste aparelho: {formatDateTimePt(lastDriveSyncAt)}
+                          Último backup manual neste aparelho: {formatDateTimePt(lastDriveSyncAt)}
                         </span>
                       )}
                     </div>
@@ -419,23 +532,11 @@ export const AccountView: React.FC<AccountViewProps> = ({
                         <CloudUpload className="w-3.5 h-3.5" />
                         <span>
                           {isSyncingDrive
-                            ? 'Sincronizando...'
+                            ? 'Enviando...'
                             : pendingLocalMp3Count > 0
-                            ? `Salvar no Drive (+${pendingLocalMp3Count} MP3)`
-                            : 'Salvar no Google Drive'}
+                            ? `Salvar Cópia no Drive (+${pendingLocalMp3Count} MP3)`
+                            : 'Salvar Cópia no Drive'}
                         </span>
-                      </button>
-                    )}
-
-                    {onSignOutGoogle && (
-                      <button
-                        type="button"
-                        onClick={onSignOutGoogle}
-                        disabled={isSyncingDrive}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-stone-600 dark:text-slate-300 hover:border-rose-400 hover:text-rose-600 transition-colors"
-                      >
-                        <LogOut className="w-3.5 h-3.5" />
-                        <span>Sair</span>
                       </button>
                     )}
                   </div>
@@ -493,7 +594,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
                     </ul>
                   ) : (
                     <p className="text-[11px] text-stone-500 dark:text-slate-400">
-                      Nenhum arquivo MP3 salvo no Google Drive ainda. Ao anexar um MP3 em uma mensagem, você pode enviá-lo junto ao salvar no Drive.
+                      Nenhum arquivo MP3 salvo no Google Drive ainda. Ao anexar um MP3 em uma mensagem, você pode enviá-lo aqui.
                     </p>
                   )}
                 </div>
@@ -502,24 +603,15 @@ export const AccountView: React.FC<AccountViewProps> = ({
           </div>
         )}
 
-        {(authNotice || driveError) && (
+        {driveError && (
           <div
             role="alert"
             className="rounded-xl border border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-800 dark:text-rose-200"
           >
             <span className="flex items-center gap-2 font-medium">
               <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{driveError || authNotice}</span>
+              <span>{driveError}</span>
             </span>
-            {onSignInGoogle && (
-              <button
-                type="button"
-                onClick={onSignInGoogle}
-                className="rounded-lg bg-rose-600 hover:bg-rose-700 px-3 py-1 text-[11px] font-bold text-white transition-colors"
-              >
-                Tentar novamente
-              </button>
-            )}
           </div>
         )}
 

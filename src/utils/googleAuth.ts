@@ -47,18 +47,13 @@ export function initGoogleAuth(
 
 export async function signInWithGoogleDrive(): Promise<{
   user: User;
-  accessToken: string;
+  accessToken: string | null;
 }> {
   try {
     isSigningIn = true;
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error(
-        'Não foi possível obter a permissão de acesso ao Google Drive. Tente novamente e aceite o acesso solicitado.'
-      );
-    }
-    cachedAccessToken = credential.accessToken;
+    cachedAccessToken = credential?.accessToken ?? null;
     return {
       user: result.user,
       accessToken: cachedAccessToken,

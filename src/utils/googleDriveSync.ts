@@ -10,6 +10,7 @@ import type {
 import type { HighlightEntry } from '../components/BibleView';
 import {
   buildSermonBackupBundle,
+  compareRevisionDates,
   parseSermonBackupBundle,
   sanitizeId,
   type SermonBackupBundle,
@@ -444,7 +445,7 @@ export function mergeDriveBundleWithLocalState(
           : false;
       void currentIsUntouchedDefault;
       const shouldTakeIncoming =
-        (incDate && curDate && incDate > curDate) ||
+        compareRevisionDates(inc.updatedAt, current.updatedAt) > 0 ||
         (!current.audioTrack?.driveFileId && Boolean(inc.audioTrack?.driveFileId));
       if (shouldTakeIncoming) {
         const mergedAudioTrack =

@@ -240,6 +240,16 @@ describe('Firestore Security Rules & Dirty Dozen Specification', () => {
     assert.match(rulesText, /'audioState'/);
     assert.match(rulesText, /'activeDeviceId', 'controllerOnline'/);
   });
+
+  it('validates preachedRecords and full sermon schema on sermon updates', () => {
+    assert.ok(blueprint.entities.Sermon.properties.preachedRecords);
+    assert.match(rulesText, /function isValidPreachedRecord\(rec\)/);
+    assert.match(rulesText, /'preachedRecords', 'dateUpdated', 'updatedAt'/);
+    assert.match(
+      rulesText,
+      /allow update: if isEmailVerified\(\) &&[\s\S]*isValidSermon\(incoming\(\), sermonId, userId\)/
+    );
+  });
 });
 
 

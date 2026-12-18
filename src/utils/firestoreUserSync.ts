@@ -488,9 +488,41 @@ export async function pushBackgroundToFirestore(
   }
 }
 
+export async function deleteEventFromFirestore(uidRaw: string, eventIdRaw: string): Promise<void> {
+  if (isFirestoreQuotaPaused()) return;
+  const uid = sanitizeId(uidRaw, 'user');
+  const eventId = sanitizeId(eventIdRaw, 'event');
+  const docPath = `users/${uid}/scheduleEvents/${eventId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'scheduleEvents', eventId));
+    knownCloudDocPaths.delete(docPath);
+  } catch (err) {
+    handleFirestoreSyncFailure(err, OperationType.DELETE, docPath);
+  }
+}
+
+export async function deleteBackgroundFromFirestore(uidRaw: string, bgIdRaw: string): Promise<void> {
+  if (isFirestoreQuotaPaused()) return;
+  const uid = sanitizeId(uidRaw, 'user');
+  const bgId = sanitizeId(bgIdRaw, 'bg');
+  const docPath = `users/${uid}/backgrounds/${bgId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'backgrounds', bgId));
+    knownCloudDocPaths.delete(docPath);
+  } catch (err) {
+    handleFirestoreSyncFailure(err, OperationType.DELETE, docPath);
+  }
+}
+
+export interface UserSermonsSnapshotPayload {
+  sermons: Sermon[];
+  fromCache: boolean;
+  hasPendingWrites: boolean;
+}
+
 export function subscribeUserSermons(
   uidRaw: string,
-  callback: (sermons: Sermon[]) => void
+  callback: (payload: UserSermonsSnapshotPayload) => void
 ): () => void {
   if (isFirestoreQuotaPaused()) return () => {};
   const uid = sanitizeId(uidRaw, 'user');
@@ -511,10 +543,127 @@ export function subscribeUserSermons(
           }
         }
       });
-      callback(sermons);
+      callback({
+        sermons,
+        fromCache: Boolean(snapshot.metadata?.fromCache),
+        hasPendingWrites: Boolean(snapshot.metadata?.hasPendingWrites),
+      });
     },
     (err) => {
       handleFirestoreSyncFailure(err, OperationType.LIST, `users/${uid}/sermons`);
+    }
+  );
+}
+
+export interface UserEventsSnapshotPayload {
+  events: ScheduleEvent[];
+  fromCache: boolean;
+}
+
+export function subscribeUserEvents(
+  uidRaw: string,
+  callback: (payload: UserEventsSnapshotPayload) => void
+): () => void {
+  if (isFirestoreQuotaPaused()) return () => {};
+  const uid = sanitizeId(uidRaw, 'user');
+  const q = query(collection(db, 'users', uid, 'scheduleEvents'), limit(100));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const events: ScheduleEvent[] = [];
+      snapshot.forEach((d) => {
+        const data = d.data() as Record<string, unknown>;
+        const parsed = firestoreDocToScheduleEvent(data);
+        if (parsed) {
+          events.push(parsed);
+          const cleanId = sanitizeId(parsed.id, 'event');
+          if (!isLegacyOrInvalidFirestoreEventDoc(data, uid, cleanId)) {
+            knownCloudDocPaths.add(`users/${uid}/scheduleEvents/${d.id}`);
+          }
+        }
+      });
+      callback({
+        events,
+        fromCache: Boolean(snapshot.metadata?.fromCache),
+      });
+    },
+    (err) => {
+      handleFirestoreSyncFailure(err, OperationType.LIST, `users/${uid}/scheduleEvents`);
+    }
+  );
+}
+
+export interface UserPreferencesSnapshotPayload {
+  preferences: {
+    bibleVersion?: BibleVersion;
+    slideTheme?: SlideTheme;
+    activeSermonId?: string;
+    savedHighlights?: HighlightEntry[];
+    folders?: string[];
+    preachingThemes?: string[];
+    quickNotes?: QuickNote[];
+    uiTheme?: AppUiTheme;
+  } | null;
+  fromCache: boolean;
+}
+
+export function subscribeUserPreferences(
+  uidRaw: string,
+  callback: (payload: UserPreferencesSnapshotPayload) => void
+): () => void {
+  if (isFirestoreQuotaPaused()) return () => {};
+  const uid = sanitizeId(uidRaw, 'user');
+  const ref = doc(db, 'users', uid, 'preferences', 'settings');
+
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        callback({ preferences: null, fromCache: Boolean(snap.metadata?.fromCache) });
+        return;
+      }
+      const prefData = snap.data() as Record<string, unknown>;
+      if (!isLegacyOrInvalidFirestorePrefDoc(prefData, uid)) {
+        knownCloudDocPaths.add(`users/${uid}/preferences/settings`);
+      }
+      callback({
+        fromCache: Boolean(snap.metadata?.fromCache),
+        preferences: {
+          bibleVersion:
+            prefData.bibleVersion === 'NVI' ||
+            prefData.bibleVersion === 'ARA' ||
+            prefData.bibleVersion === 'NVT'
+              ? (prefData.bibleVersion as BibleVersion)
+              : undefined,
+          slideTheme:
+            prefData.slideTheme === 'noir' ||
+            prefData.slideTheme === 'gold' ||
+            prefData.slideTheme === 'minimal' ||
+            prefData.slideTheme === 'warm'
+              ? (prefData.slideTheme as SlideTheme)
+              : undefined,
+          activeSermonId:
+            typeof prefData.activeSermonId === 'string' ? prefData.activeSermonId : undefined,
+          savedHighlights: Array.isArray(prefData.savedHighlights)
+            ? (prefData.savedHighlights as HighlightEntry[])
+            : undefined,
+          folders: Array.isArray(prefData.folders) ? (prefData.folders as string[]) : undefined,
+          preachingThemes: Array.isArray(prefData.preachingThemes)
+            ? (prefData.preachingThemes as string[])
+            : undefined,
+          quickNotes: Array.isArray(prefData.quickNotes)
+            ? (prefData.quickNotes as QuickNote[])
+            : undefined,
+          uiTheme:
+            prefData.uiTheme === 'light' || prefData.uiTheme === 'dark'
+              ? (prefData.uiTheme as AppUiTheme)
+              : undefined,
+        },
+      });
+    },
+    (err) => {
+      handleFirestoreSyncFailure(err, OperationType.GET, `users/${uid}/preferences/settings`);
     }
   );
 }
