@@ -26,6 +26,8 @@ import {
   compressImageFileToBackgroundAsset,
   createBackgroundAssetFromUrl,
 } from '../utils/backgroundLibrary';
+import { auth } from '../firebase';
+import { uploadFileToFirebaseStorage } from '../utils/firebaseStorageSync';
 import { SLIDE_BACKGROUND_ASSETS, SLIDE_BACKGROUND_LABELS } from '../utils/slideArt';
 import { resolveTopicSlide } from '../utils/slideUtils';
 import { clampSlideFontScale } from '../utils/versePagination';
@@ -193,8 +195,22 @@ export const SlideStyleModal: React.FC<SlideStyleModalProps> = ({
 
     try {
       const slice = Array.from(files).slice(0, 12);
+      const currentUser = auth.currentUser;
       for (const file of slice) {
         const asset = await compressImageFileToBackgroundAsset(file);
+        if (currentUser) {
+          const blob = await fetch(asset.dataUrl).then((r) => r.blob());
+          const ext = asset.mimeType === 'image/webp' ? '.webp' : '.jpg';
+          const uploaded = await uploadFileToFirebaseStorage({
+            uid: currentUser.uid,
+            file: blob,
+            fileName: `${asset.name}${ext}`,
+            contentType: asset.mimeType || 'image/jpeg',
+            category: 'backgrounds',
+            prefixId: asset.id,
+          });
+          asset.dataUrl = uploaded.url;
+        }
         created.push(asset);
       }
       if (created.length > 0) {
@@ -202,8 +218,8 @@ export const SlideStyleModal: React.FC<SlideStyleModalProps> = ({
         handleSetCustomBackground(created[0].dataUrl);
         flashStatus(
           created.length === 1
-            ? `Fundo "${created[0].name}" salvo no banco e aplicado no Slide ${safeIndex + 1}.`
-            : `${created.length} fundos salvos no banco!`
+            ? `Fundo "${created[0].name}" salvo${auth.currentUser ? ' no Firebase Storage' : ' no banco'} e aplicado no Slide ${safeIndex + 1}.`
+            : `${created.length} fundos salvos${auth.currentUser ? ' no Firebase Storage' : ' no banco'}!`
         );
       }
     } catch (err: unknown) {

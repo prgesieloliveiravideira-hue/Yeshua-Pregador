@@ -8,14 +8,20 @@ import {
   initializeFirestore,
   memoryLocalCache,
 } from 'firebase/firestore';
+import { FirebaseStorage, getStorage } from 'firebase/storage';
 import firebaseConfig from '../firebase-applet-config.json';
 
 export const FIRESTORE_DATABASE_ID =
   (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
   'ai-studio-ideapptemporizad-f65489cb-5afd-426b-9bac-33448aad7911';
 
+export const FIREBASE_STORAGE_BUCKET =
+  (firebaseConfig as { storageBucket?: string }).storageBucket ||
+  'studied-vortex-pbcxw.firebasestorage.app';
+
 export const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
+export const storage: FirebaseStorage = getStorage(app);
 
 function createFirestoreInstance(): Firestore {
   try {

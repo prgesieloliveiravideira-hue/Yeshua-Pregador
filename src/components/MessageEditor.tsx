@@ -69,6 +69,8 @@ import {
   isValidMp3FileMeta,
 } from '../utils/audioSync';
 import { loadAudioBlobLocally, saveAudioBlobLocally } from '../utils/localPersistence';
+import { auth } from '../firebase';
+import { uploadFileToFirebaseStorage } from '../utils/firebaseStorageSync';
 import { fetchBibleChapter } from '../utils/bibleClient';
 import { parseScriptureReference } from '../data/bibleData';
 import { SlideCanvas } from './SlideCanvas';
@@ -215,6 +217,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
   const [expandedSlideTopicIds, setExpandedSlideTopicIds] = useState<Record<string, boolean>>({});
   const [styleModalTopicIndex, setStyleModalTopicIndex] = useState<number | null>(null);
   const [isUploadingAudio, setIsUploadingAudio] = useState(false);
+  const [audioUploadProgress, setAudioUploadProgress] = useState<number | null>(null);
   const [audioUploadError, setAudioUploadError] = useState<string | null>(null);
   const [isPreviewPlayingAudio, setIsPreviewPlayingAudio] = useState(false);
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
@@ -762,19 +765,17 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                       </div>
                     )}
 
-                    {sermons.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setOpenRowMenuId(null);
-                          setConfirmDeleteSermonId(s.id);
-                        }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 border-t border-[#EFECE4] dark:border-slate-800 mt-1"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Excluir Mensagem</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenRowMenuId(null);
+                        setConfirmDeleteSermonId(s.id);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 border-t border-[#EFECE4] dark:border-slate-800 mt-1"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Excluir Mensagem</span>
+                    </button>
                   </div>
                 )}
               </div>
@@ -1348,22 +1349,43 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
     }
 
     setIsUploadingAudio(true);
+    setAudioUploadProgress(null);
     try {
-      const formData = new FormData();
-      formData.append('file', file);
-      const res = await fetch('/api/audio/upload', {
-        method: 'POST',
-        body: formData,
-      });
-      const data = (await res.json().catch(() => null)) as {
-        ok?: boolean;
-        url?: string;
-        fileName?: string;
-        error?: string;
-      } | null;
+      let uploadedUrl = '';
+      let uploadedFileName = file.name;
 
-      if (!res.ok || !data?.ok || !data.url) {
-        throw new Error(data?.error || 'Não foi possível enviar o áudio MP3.');
+      if (auth.currentUser) {
+        setAudioUploadProgress(0);
+        const stored = await uploadFileToFirebaseStorage({
+          uid: auth.currentUser.uid,
+          file,
+          fileName: file.name,
+          contentType: file.type || 'audio/mpeg',
+          category: 'audio',
+          prefixId: activeSermon.id,
+          onProgress: (pct) => setAudioUploadProgress(pct),
+        });
+        uploadedUrl = stored.url;
+        uploadedFileName = stored.fileName;
+      } else {
+        const formData = new FormData();
+        formData.append('file', file);
+        const res = await fetch('/api/audio/upload', {
+          method: 'POST',
+          body: formData,
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          url?: string;
+          fileName?: string;
+          error?: string;
+        } | null;
+
+        if (!res.ok || !data?.ok || !data.url) {
+          throw new Error(data?.error || 'Não foi possível enviar o áudio MP3.');
+        }
+        uploadedUrl = data.url;
+        uploadedFileName = data.fileName || file.name;
       }
 
       if (audioPreviewRef.current) {
@@ -1374,9 +1396,9 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
 
       // Cache MP3 locally in IndexedDB so it never disappears on app close / offline / restart
       await saveAudioBlobLocally({
-        key: data.url,
+        key: uploadedUrl,
         blob: file,
-        fileName: data.fileName || file.name,
+        fileName: uploadedFileName,
         mimeType: file.type || 'audio/mpeg',
         updatedAt: Date.now(),
       });
@@ -1384,8 +1406,8 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
       onUpdateSermon({
         ...activeSermon,
         audioTrack: {
-          url: data.url,
-          fileName: data.fileName || file.name,
+          url: uploadedUrl,
+          fileName: uploadedFileName,
           defaultVolume: activeSermon.audioTrack?.defaultVolume ?? DEFAULT_AUDIO_VOLUME,
           loop: activeSermon.audioTrack?.loop ?? true,
         },
@@ -1397,6 +1419,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
       );
     } finally {
       setIsUploadingAudio(false);
+      setAudioUploadProgress(null);
       if (audioInputRef.current) {
         audioInputRef.current.value = '';
       }
@@ -1858,7 +1881,13 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                 ) : (
                   <FileUp className="w-3.5 h-3.5" />
                 )}
-                <span>{isUploadingAudio ? 'Enviando MP3...' : 'Anexar MP3'}</span>
+                <span>
+                  {isUploadingAudio
+                    ? audioUploadProgress !== null
+                      ? `Enviando MP3 (${audioUploadProgress}%)...`
+                      : 'Enviando MP3...'
+                    : 'Anexar MP3'}
+                </span>
               </button>
             )}
           </div>

@@ -1,16 +1,22 @@
-import React, { useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Check,
   CheckCircle2,
   Clock,
   Cloud,
   CloudDownload,
   CloudOff,
   CloudUpload,
+  Copy,
   Download,
+  ExternalLink,
+  FileText,
   FileUp,
   FolderOpen,
   HardDrive,
+  Image as ImageIcon,
+  Loader2,
   LogOut,
   Monitor,
   Moon,
@@ -28,6 +34,15 @@ import type { User as FirebaseUser } from 'firebase/auth';
 import type { AppUiTheme } from '../types';
 import type { LocalStorageHealth } from '../utils/localPersistence';
 import type { DriveFileMeta, DriveWorkspaceInspection } from '../utils/googleDriveSync';
+import { FIREBASE_STORAGE_BUCKET } from '../firebase';
+import {
+  deleteFileFromFirebaseStorage,
+  listUserFirebaseStorageFiles,
+  type StorageUploadCategory,
+  type StoredCloudFileItem,
+  uploadFileToFirebaseStorage,
+} from '../utils/firebaseStorageSync';
+import { EmailPasswordAuthForm } from './EmailPasswordAuthForm';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface AccountViewProps {
@@ -49,6 +64,13 @@ interface AccountViewProps {
   hasDriveToken?: boolean;
   authNotice?: string | null;
   onSignInGoogle?: () => void;
+  onSignInEmailPassword?: (params: { email: string; password: string }) => Promise<void>;
+  onSignUpEmailPassword?: (params: {
+    email: string;
+    password: string;
+    displayName?: string;
+  }) => Promise<void>;
+  onSendPasswordReset?: (email: string) => Promise<void>;
   onSignOutGoogle?: () => void;
   driveInspection?: DriveWorkspaceInspection | null;
   isInspectingDrive?: boolean;
@@ -142,6 +164,9 @@ export const AccountView: React.FC<AccountViewProps> = ({
   hasDriveToken = false,
   authNotice = null,
   onSignInGoogle,
+  onSignInEmailPassword,
+  onSignUpEmailPassword,
+  onSendPasswordReset,
   onSignOutGoogle,
   driveInspection = null,
   isInspectingDrive = false,
@@ -165,15 +190,119 @@ export const AccountView: React.FC<AccountViewProps> = ({
   onOpenFlourish,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const storageFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [storageFiles, setStorageFiles] = useState<StoredCloudFileItem[]>([]);
+  const [isLoadingStorage, setIsLoadingStorage] = useState(false);
+  const [storageUploadProgress, setStorageUploadProgress] = useState<number | null>(null);
+  const [isUploadingStorage, setIsUploadingStorage] = useState(false);
+  const [storageFeedback, setStorageFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [copiedFileId, setCopiedFileId] = useState<string | null>(null);
+
+  const loadStorageFiles = useCallback(async () => {
+    if (!googleUser) {
+      setStorageFiles([]);
+      return;
+    }
+    setIsLoadingStorage(true);
+    try {
+      const files = await listUserFirebaseStorageFiles(googleUser.uid);
+      setStorageFiles(files);
+    } catch (err: unknown) {
+      setStorageFeedback({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível listar seus arquivos no Firebase Storage.',
+      });
+    } finally {
+      setIsLoadingStorage(false);
+    }
+  }, [googleUser]);
+
+  useEffect(() => {
+    if (!googleUser) {
+      setStorageFiles([]);
+      setStorageFeedback(null);
+      return;
+    }
+    void loadStorageFiles();
+  }, [googleUser, loadStorageFiles]);
+
+  const handleStorageUploadSelected = async (file: File | undefined) => {
+    if (!file || !googleUser) return;
+    setStorageFeedback(null);
+    setIsUploadingStorage(true);
+    setStorageUploadProgress(0);
+    try {
+      const uploaded = await uploadFileToFirebaseStorage({
+        uid: googleUser.uid,
+        file,
+        onProgress: (pct) => setStorageUploadProgress(pct),
+      });
+      setStorageFeedback({
+        type: 'success',
+        message: `Arquivo "${uploaded.fileName}" enviado com sucesso para o Firebase Storage.`,
+      });
+      await loadStorageFiles();
+    } catch (err: unknown) {
+      setStorageFeedback({
+        type: 'error',
+        message:
+          err instanceof Error ? err.message : 'Falha ao enviar arquivo para o Firebase Storage.',
+      });
+    } finally {
+      setIsUploadingStorage(false);
+      setStorageUploadProgress(null);
+      if (storageFileInputRef.current) {
+        storageFileInputRef.current.value = '';
+      }
+    }
+  };
+
+  const handleDeleteStorageFile = async (item: StoredCloudFileItem) => {
+    if (!googleUser) return;
+    setStorageFeedback(null);
+    try {
+      await deleteFileFromFirebaseStorage(item.fullPath, googleUser.uid);
+      setStorageFiles((prev) => prev.filter((f) => f.id !== item.id));
+      setStorageFeedback({
+        type: 'success',
+        message: `Arquivo "${item.name}" removido do Firebase Storage.`,
+      });
+    } catch (err: unknown) {
+      setStorageFeedback({
+        type: 'error',
+        message:
+          err instanceof Error ? err.message : 'Não foi possível excluir o arquivo na nuvem.',
+      });
+    }
+  };
+
+  const getCategoryLabel = (cat: StorageUploadCategory): string => {
+    switch (cat) {
+      case 'audio':
+        return 'Áudio MP3';
+      case 'backgrounds':
+        return 'Imagem / Fundo';
+      case 'documents':
+        return 'Documento';
+      default:
+        return 'Arquivo';
+    }
+  };
 
   return (
     <div className="mx-auto max-w-4xl px-4 sm:px-6 py-6 sm:py-8 space-y-5">
       <div>
         <h1 className="font-display text-2xl font-extrabold text-stone-900 dark:text-white">
-          Conta Única, Sincronização & Backup
+          Conta Única, Arquivos na Nuvem & Backup
         </h1>
         <p className="text-xs sm:text-sm text-stone-500 dark:text-slate-400">
-          Um único armazenamento na nuvem para todos os seus acessos: entrou com a mesma conta Google no PC, tablet ou celular, todas as mensagens sincronizam automaticamente
+          Entre com E-mail e Senha ou conta Google no PC, tablet ou celular para sincronizar suas mensagens e arquivos no Firebase Storage
         </p>
       </div>
 
@@ -187,7 +316,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
             {googleUser?.photoURL ? (
               <img
                 src={googleUser.photoURL}
-                alt={googleUser.displayName || 'Conta Google'}
+                alt={googleUser.displayName || 'Conta conectada'}
                 referrerPolicy="no-referrer"
                 className="h-12 w-12 rounded-full border-2 border-[#F5B700]/60 object-cover shrink-0"
               />
@@ -204,13 +333,13 @@ export const AccountView: React.FC<AccountViewProps> = ({
             <div className="min-w-0">
               <h2 className="font-display text-base font-bold text-stone-900 dark:text-white leading-snug">
                 {googleUser
-                  ? googleUser.displayName || googleUser.email || 'Conta Google Conectada'
+                  ? googleUser.displayName || googleUser.email || 'Conta Conectada'
                   : 'Armazenamento Único na Nuvem'}
               </h2>
               <p className="text-xs text-stone-500 dark:text-slate-400 leading-relaxed">
                 {googleUser
                   ? `${googleUser.email || 'Conta ativa'} · Local único para PC, tablet e celular`
-                  : 'Entre com sua conta Google para unificar suas mensagens em todos os aparelhos'}
+                  : 'Entre com E-mail e Senha ou com sua conta Google para unificar mensagens e arquivos em todos os aparelhos'}
               </p>
             </div>
           </div>
@@ -260,32 +389,44 @@ export const AccountView: React.FC<AccountViewProps> = ({
         </div>
 
         {!googleUser ? (
-          <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1 text-xs text-stone-600 dark:text-slate-300 leading-relaxed">
-              <p className="font-semibold text-stone-800 dark:text-slate-100">
-                Como funciona o local único de armazenamento:
-              </p>
-              <p>
-                Ao entrar com o mesmo e-mail Google no PC, tablet ou celular, suas{' '}
-                <strong>{sermonsCount} mensagens atuais</strong>, pastas, anotações rápidas e agenda
-                são unificadas e alinhadas sem duplicar nem conflitar, atualizando em tempo real.
-              </p>
+          <div className="space-y-4">
+            <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="space-y-1 text-xs text-stone-600 dark:text-slate-300 leading-relaxed">
+                <p className="font-semibold text-stone-800 dark:text-slate-100">
+                  Acesse seu estoque na nuvem e arquivos no Firebase Storage:
+                </p>
+                <p>
+                  Ao entrar com a mesma conta no PC, tablet ou celular, suas{' '}
+                  <strong>{sermonsCount} mensagens atuais</strong>, pastas, fundos, áudios MP3 e agenda
+                  ficam disponíveis em todos os aparelhos.
+                </p>
+              </div>
+              {onSignInGoogle && (
+                <button
+                  type="button"
+                  onClick={onSignInGoogle}
+                  disabled={isSigningInGoogle || isCheckingAuth}
+                  data-testid="google-signin-btn"
+                  className="gsi-material-button shrink-0"
+                >
+                  <div className="gsi-material-button-content-wrapper">
+                    <GoogleGLogo />
+                    <span>
+                      {isSigningInGoogle ? 'Conectando...' : 'Entrar com Google'}
+                    </span>
+                  </div>
+                </button>
+              )}
             </div>
-            {onSignInGoogle && (
-              <button
-                type="button"
-                onClick={onSignInGoogle}
-                disabled={isSigningInGoogle || isCheckingAuth}
-                data-testid="google-signin-btn"
-                className="gsi-material-button shrink-0"
-              >
-                <div className="gsi-material-button-content-wrapper">
-                  <GoogleGLogo />
-                  <span>
-                    {isSigningInGoogle ? 'Conectando...' : 'Entrar com Google'}
-                  </span>
-                </div>
-              </button>
+
+            {onSignInEmailPassword && onSignUpEmailPassword && onSendPasswordReset && (
+              <EmailPasswordAuthForm
+                variant="card"
+                isBusy={isSigningInGoogle || isCheckingAuth}
+                onSignInEmailPassword={onSignInEmailPassword}
+                onSignUpEmailPassword={onSignUpEmailPassword}
+                onSendPasswordReset={onSendPasswordReset}
+              />
             )}
           </div>
         ) : (
@@ -370,6 +511,186 @@ export const AccountView: React.FC<AccountViewProps> = ({
             }`}
           >
             {cloudSyncFeedback.message}
+          </div>
+        )}
+      </section>
+
+      {/* Firebase Storage Cloud Files Manager Card */}
+      <section
+        data-testid="firebase-storage-card"
+        className="rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-6 shadow-sm space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-[#F5B700]/40 bg-[#FDF8EC] dark:bg-amber-500/10 shrink-0">
+              <CloudUpload className="w-5 h-5 text-[#B8860B] dark:text-[#F5B700]" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="font-display text-base font-bold text-stone-900 dark:text-white leading-snug">
+                Arquivos na Nuvem (Firebase Storage)
+              </h2>
+              <p className="text-xs text-stone-500 dark:text-slate-400">
+                Áudios MP3, fundos de slides e documentos da mensagem armazenados com segurança em{' '}
+                <span className="font-mono text-[11px]">{FIREBASE_STORAGE_BUCKET}</span>
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {googleUser ? (
+              <>
+                <input
+                  ref={storageFileInputRef}
+                  type="file"
+                  accept=".mp3,audio/*,image/*,.pdf,.docx,.doc,.pptx,.txt"
+                  data-testid="firebase-storage-upload-input"
+                  className="hidden"
+                  onChange={(e) => void handleStorageUploadSelected(e.target.files?.[0])}
+                />
+                <button
+                  type="button"
+                  onClick={() => void loadStorageFiles()}
+                  disabled={isLoadingStorage || isUploadingStorage}
+                  data-testid="firebase-storage-refresh-btn"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors disabled:opacity-60 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingStorage ? 'animate-spin' : ''}`} />
+                  <span>Atualizar</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => storageFileInputRef.current?.click()}
+                  disabled={isUploadingStorage}
+                  data-testid="firebase-storage-upload-btn"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-3.5 py-2 text-xs font-bold text-stone-950 transition-colors disabled:opacity-60 cursor-pointer"
+                >
+                  {isUploadingStorage ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {isUploadingStorage
+                      ? `Enviando ${storageUploadProgress ?? 0}%`
+                      : 'Enviar Arquivo'}
+                  </span>
+                </button>
+              </>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 dark:border-slate-700 bg-stone-100 dark:bg-slate-800/70 px-3 py-1.5 text-xs font-semibold text-stone-600 dark:text-slate-300">
+                <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                <span>Login necessário</span>
+              </span>
+            )}
+          </div>
+        </div>
+
+        {isUploadingStorage && storageUploadProgress !== null && (
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[11px] font-mono text-stone-600 dark:text-slate-300">
+              <span>Enviando para o Firebase Storage...</span>
+              <span>{storageUploadProgress}%</span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-stone-200 dark:bg-slate-800">
+              <div
+                className="h-full bg-[#F5B700] transition-all duration-150"
+                style={{ width: `${storageUploadProgress}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {!googleUser ? (
+          <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 px-4 py-3 text-xs text-stone-600 dark:text-slate-300">
+            Entre com sua conta (E-mail/Senha ou Google) acima para enviar e gerenciar seus MP3s, imagens de fundo e documentos no Firebase Storage.
+          </div>
+        ) : storageFiles.length > 0 ? (
+          <ul
+            data-testid="firebase-storage-file-list"
+            className="divide-y divide-[#EFECE4] dark:divide-slate-800 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/40"
+          >
+            {storageFiles.map((item) => (
+              <li
+                key={item.id}
+                className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+              >
+                <div className="min-w-0 flex items-center gap-2.5 flex-1">
+                  {item.category === 'audio' ? (
+                    <Music className="w-4 h-4 text-[#D99B00] shrink-0" />
+                  ) : item.category === 'backgrounds' ? (
+                    <ImageIcon className="w-4 h-4 text-sky-500 shrink-0" />
+                  ) : (
+                    <FileText className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="truncate font-semibold text-stone-800 dark:text-slate-100">
+                      {item.name}
+                    </div>
+                    <div className="text-[11px] text-stone-500 dark:text-slate-400">
+                      {getCategoryLabel(item.category)} · {formatBytesReadable(item.sizeBytes)}
+                      {item.updatedAt ? ` · ${formatDateTimePt(item.updatedAt)}` : ''}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(item.url);
+                      setCopiedFileId(item.id);
+                      setTimeout(() => setCopiedFileId((prev) => (prev === item.id ? null : prev)), 1800);
+                    }}
+                    title="Copiar link do arquivo"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-stone-600 dark:text-slate-300 hover:border-[#F5B700] cursor-pointer"
+                  >
+                    {copiedFileId === item.id ? (
+                      <Check className="w-3 h-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>{copiedFileId === item.id ? 'Copiado' : 'Link'}</span>
+                  </button>
+                  <a
+                    href={item.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label={`Abrir ${item.name}`}
+                    className="rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-900 p-1.5 text-stone-500 hover:border-[#F5B700] hover:text-stone-900 dark:hover:text-white transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteStorageFile(item)}
+                    aria-label={`Excluir ${item.name} do Firebase Storage`}
+                    className="rounded-lg p-1.5 text-stone-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:text-rose-600 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 px-4 py-3 text-xs text-stone-500 dark:text-slate-400">
+            {isLoadingStorage
+              ? 'Carregando arquivos salvos no Firebase Storage...'
+              : 'Nenhum arquivo enviado ao Firebase Storage ainda. MP3s anexados às pregações, imagens de fundo e documentos aparecerão aqui.'}
+          </div>
+        )}
+
+        {storageFeedback && (
+          <div
+            role="status"
+            data-testid="firebase-storage-feedback"
+            className={`rounded-xl border px-3.5 py-2 text-xs font-medium ${
+              storageFeedback.type === 'success'
+                ? 'border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200'
+                : 'border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200'
+            }`}
+          >
+            {storageFeedback.message}
           </div>
         )}
       </section>

@@ -41,6 +41,7 @@ interface HeaderProps {
   googleAccountState?: {
     isSignedIn: boolean;
     hasDriveToken: boolean;
+    isGoogleProvider?: boolean;
     photoUrl?: string | null;
     displayName?: string | null;
   };
@@ -156,19 +157,21 @@ export const Header: React.FC<HeaderProps> = ({
                 data-testid="header-account-btn"
                 title={
                   googleAccountState?.isSignedIn
-                    ? googleAccountState.hasDriveToken
-                      ? 'Google Drive conectado · Abrir ajustes'
-                      : 'Conta Google conectada (reconectar Drive)'
-                    : 'Conectar Google Drive e Backup'
+                    ? googleAccountState.isGoogleProvider === false
+                      ? 'Conta conectada na nuvem · Abrir ajustes'
+                      : googleAccountState.hasDriveToken
+                      ? 'Conta e Drive conectados · Abrir ajustes'
+                      : 'Conta Google conectada · Abrir ajustes'
+                    : 'Entrar na conta, nuvem e backup'
                 }
-                aria-label="Abrir Google Drive, conta e backup"
+                aria-label="Abrir conta, arquivos na nuvem e backup"
                 className="relative flex h-9 w-9 items-center justify-center rounded-full border-2 border-[#F5B700]/60 bg-white dark:bg-slate-800 text-stone-700 dark:text-slate-200 shadow-2xs hover:border-[#F5B700] transition-colors shrink-0"
               >
                 <span className="flex h-full w-full items-center justify-center rounded-full overflow-hidden">
                   {googleAccountState?.photoUrl ? (
                     <img
                       src={googleAccountState.photoUrl}
-                      alt={googleAccountState.displayName || 'Conta Google'}
+                      alt={googleAccountState.displayName || 'Conta conectada'}
                       referrerPolicy="no-referrer"
                       className="h-full w-full object-cover"
                     />
@@ -183,7 +186,9 @@ export const Header: React.FC<HeaderProps> = ({
                 {googleAccountState?.isSignedIn && (
                   <span
                     className={`absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-white dark:border-[#0B0F17] ${
-                      googleAccountState.hasDriveToken ? 'bg-emerald-500' : 'bg-amber-500'
+                      googleAccountState.hasDriveToken || googleAccountState.isGoogleProvider === false
+                        ? 'bg-emerald-500'
+                        : 'bg-amber-500'
                     }`}
                   />
                 )}

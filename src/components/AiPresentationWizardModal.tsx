@@ -61,6 +61,8 @@ import {
   readAndValidateOutlineMessageFile,
   readAndValidateSlidesDeckFile,
 } from '../utils/dualPdfUpload';
+import { auth } from '../firebase';
+import { uploadFileToFirebaseStorage } from '../utils/firebaseStorageSync';
 
 export type WizardStartMode = 'active-sermon' | 'new-idea' | 'photos' | 'dual-pdf';
 
@@ -399,6 +401,13 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
       } else {
         setMessagePdf(loaded);
       }
+      if (auth.currentUser) {
+        void uploadFileToFirebaseStorage({
+          uid: auth.currentUser.uid,
+          file,
+          category: 'documents',
+        }).catch(() => {});
+      }
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Arquivo selecionado inválido.');
     }
@@ -413,6 +422,16 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
       file,
       previewUrl: URL.createObjectURL(file),
     }));
+    if (auth.currentUser) {
+      const uid = auth.currentUser.uid;
+      for (const photoFile of accepted) {
+        void uploadFileToFirebaseStorage({
+          uid,
+          file: photoFile,
+          category: 'backgrounds',
+        }).catch(() => {});
+      }
+    }
     setAttachedPhotos((prev) => [...prev, ...newItems]);
     e.target.value = '';
   };
