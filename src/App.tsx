@@ -33,6 +33,8 @@ import { parseScriptureReference } from './data/bibleData';
 import { fetchBibleChapter } from './utils/bibleClient';
 import { useProjectionHost } from './utils/projectionClient';
 import {
+  formatFixedOccupancyTimeLabel,
+  shouldDisconnectOnExitPulpit,
   shouldOpenModalBeforePresenting,
   summarizeRoomStatus,
   type FixedRoomOccupancyInfo,
@@ -266,10 +268,43 @@ function writeSyncedIdsForUid(
 ): void {
   try {
     if (typeof window === 'undefined') return;
-    const list = Array.from(new Set(ids)).slice(0, 300);
+    const list = Array.from(new Set(ids)).slice(0, 500);
     safeLocalStorageSetItem(
       window.localStorage,
       getSyncedIdsStorageKey(kind, uid),
+      JSON.stringify(list)
+    );
+  } catch {}
+}
+
+function getPendingDeleteSermonsStorageKey(uid: string): string {
+  return `ide_app_pending_delete_sermon_ids_${uid}`;
+}
+
+function readPendingDeleteSermonIdsForUid(uid: string): Set<string> {
+  try {
+    if (typeof window === 'undefined' || !uid) return new Set();
+    const raw = window.localStorage.getItem(getPendingDeleteSermonsStorageKey(uid));
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((item): item is string => typeof item === 'string' && item.length > 0));
+  } catch {
+    return new Set();
+  }
+}
+
+function writePendingDeleteSermonIdsForUid(uid: string, ids: Iterable<string>): void {
+  try {
+    if (typeof window === 'undefined' || !uid) return;
+    const list = Array.from(new Set(ids)).slice(0, 500);
+    if (list.length === 0) {
+      window.localStorage.removeItem(getPendingDeleteSermonsStorageKey(uid));
+      return;
+    }
+    safeLocalStorageSetItem(
+      window.localStorage,
+      getPendingDeleteSermonsStorageKey(uid),
       JSON.stringify(list)
     );
   } catch {}
@@ -596,6 +631,8 @@ function PreacherConsoleApp({
   backgroundAssetsRef.current = backgroundAssets;
 
   const firestorePulledUidRef = useRef<string | null>(null);
+  const [cloudPullSeq, setCloudPullSeq] = useState<number>(0);
+  const pendingAuthUserRef = useRef<User | null>(null);
   const lastCloudPullAtRef = useRef<number>(0);
   const activeCloudLoadRef = useRef<{ uid: string; promise: Promise<void> } | null>(null);
   const isApplyingRemoteSyncRef = useRef<boolean>(false);
@@ -618,8 +655,18 @@ function PreacherConsoleApp({
     pendingLocalSermonIdsRef.current.set(sermonId, now);
     unsyncedLocalSermonIdsRef.current.add(cleanId);
     unsyncedLocalSermonIdsRef.current.add(sermonId);
-    pendingDeleteSermonIdsRef.current.delete(cleanId);
-    pendingDeleteSermonIdsRef.current.delete(sermonId);
+    const removedDelete =
+      pendingDeleteSermonIdsRef.current.delete(cleanId) ||
+      pendingDeleteSermonIdsRef.current.delete(sermonId);
+    if (removedDelete) {
+      const ownerUid = pendingAuthUserRef.current?.uid || readLastCloudOwnerUid();
+      if (ownerUid) {
+        writePendingDeleteSermonIdsForUid(
+          sanitizeId(ownerUid, 'user'),
+          pendingDeleteSermonIdsRef.current
+        );
+      }
+    }
   }, []);
 
   const clearLocalSermonPending = useCallback((sermonId: string) => {
@@ -654,7 +701,6 @@ function PreacherConsoleApp({
     (uidRaw: string | null | undefined, targetSermon: Sermon) => {
       if (!uidRaw || isFirestoreQuotaPaused()) return;
       const uid = sanitizeId(uidRaw, 'user');
-      firestorePulledUidRef.current = uid;
       const cleanId = sanitizeId(targetSermon.id, 'sermon');
       syncedSermonRefsRef.current.delete(cleanId);
       setCloudSyncStatus('syncing');
@@ -686,6 +732,9 @@ function PreacherConsoleApp({
     connectedDisplays,
     cloudRelayActive,
     cloudRelayError,
+    fixedRoomOccupancy,
+    fixedRoomTakenOverNotice,
+    clearFixedRoomTakenOverNotice,
     isDevHost,
     publicUrlReachable,
     checkingPublicUrl,
@@ -743,17 +792,34 @@ function PreacherConsoleApp({
 
       if (hydrated) {
         isApplyingRemoteSyncRef.current = true;
-        if (hydrated.sermons.length > 0) {
+        if (hydrated.sermons.length > 0 && !firestorePulledUidRef.current) {
+          const ownerUid = pendingAuthUserRef.current?.uid || readLastCloudOwnerUid();
+          const persistedDeletes = ownerUid
+            ? readPendingDeleteSermonIdsForUid(sanitizeId(ownerUid, 'user'))
+            : new Set<string>();
+          for (const dId of persistedDeletes) {
+            pendingDeleteSermonIdsRef.current.add(dId);
+          }
+          const visibleHydratedSermons = hydrated.sermons.filter((s) => {
+            const cleanId = sanitizeId(s.id, 'sermon');
+            return (
+              !pendingDeleteSermonIdsRef.current.has(cleanId) &&
+              !pendingDeleteSermonIdsRef.current.has(s.id)
+            );
+          });
           const protectedIds = getActiveProtectedSermonIds();
           commitLocalSermons((current) => {
-            if (protectedIds.size === 0) return hydrated.sermons;
+            if (protectedIds.size === 0) return visibleHydratedSermons;
             const hydratedIds = new Set(
-              hydrated.sermons.map((s) => sanitizeId(s.id, 'sermon'))
+              visibleHydratedSermons.map((s) => sanitizeId(s.id, 'sermon'))
             );
             const extras = current.filter(
-              (s) => protectedIds.has(s.id) && !hydratedIds.has(sanitizeId(s.id, 'sermon'))
+              (s) =>
+                protectedIds.has(s.id) &&
+                !hydratedIds.has(sanitizeId(s.id, 'sermon')) &&
+                !pendingDeleteSermonIdsRef.current.has(sanitizeId(s.id, 'sermon'))
             );
-            return extras.length > 0 ? [...extras, ...hydrated.sermons] : hydrated.sermons;
+            return extras.length > 0 ? [...extras, ...visibleHydratedSermons] : visibleHydratedSermons;
           });
         }
         if (Array.isArray(hydrated.folders) && hydrated.folders.length > 0) {
@@ -885,7 +951,7 @@ function PreacherConsoleApp({
         safeLocalStorageSetItem(storage, 'ide_app_schedule_events', JSON.stringify(events));
       }
 
-      if (lastPersistedSermonsRef.current !== sermons) {
+      if (hasHydratedLocalDbRef.current && lastPersistedSermonsRef.current !== sermons) {
         const hadPriorPersistedRef = lastPersistedSermonsRef.current !== null;
         lastPersistedSermonsRef.current = sermons;
         const sermonsRes = safeLocalStorageSetItem(
@@ -893,7 +959,7 @@ function PreacherConsoleApp({
           'ide_app_sermons',
           JSON.stringify(sermons)
         );
-        if (sermonsRes.ok && hadPriorPersistedRef && hasHydratedLocalDbRef.current) {
+        if (sermonsRes.ok && hadPriorPersistedRef) {
           safeLocalStorageSetItem(storage, LOCAL_UPDATED_AT_KEY, String(Date.now()));
         }
         if (sermonsRes.quotaExceeded) {
@@ -1027,6 +1093,11 @@ function PreacherConsoleApp({
             return;
           }
 
+          const persistedDeletes = readPendingDeleteSermonIdsForUid(uid);
+          for (const dId of persistedDeletes) {
+            pendingDeleteSermonIdsRef.current.add(dId);
+          }
+
           const lastOwnerUid = readLastCloudOwnerUid();
           const canMigrateLocal = shouldMigrateLocalSermonsForAccount(lastOwnerUid, uid);
           const previouslySyncedSermons = canMigrateLocal
@@ -1044,7 +1115,7 @@ function PreacherConsoleApp({
             previouslySyncedIds: previouslySyncedSermons,
             lastCloudOwnerUid: lastOwnerUid,
             currentUid: uid,
-            fromCache: false,
+            fromCache: cloud.sermonsFromCache,
             protectedIds: getActiveProtectedSermonIds(),
             pendingDeleteIds: pendingDeleteSermonIdsRef.current,
           });
@@ -1081,12 +1152,15 @@ function PreacherConsoleApp({
 
           const nowMs = Date.now();
           if (typeof window !== 'undefined') {
-            safeLocalStorageSetItem(
+            const sermonsSaveRes = safeLocalStorageSetItem(
               window.localStorage,
               'ide_app_sermons',
               JSON.stringify(reconciled.sermons)
             );
-            safeLocalStorageSetItem(window.localStorage, LOCAL_UPDATED_AT_KEY, String(nowMs));
+            if (sermonsSaveRes.ok) {
+              safeLocalStorageSetItem(window.localStorage, LOCAL_UPDATED_AT_KEY, String(nowMs));
+              lastPersistedSermonsRef.current = reconciled.sermons;
+            }
             safeLocalStorageSetItem(window.localStorage, 'ide_app_has_logged_in', 'true');
             safeLocalStorageSetItem(window.localStorage, 'ide_app_active_sermon_id', resolvedActiveId);
           }
@@ -1123,26 +1197,61 @@ function PreacherConsoleApp({
             if (p.uiTheme) setUiTheme(p.uiTheme);
           }
 
-          writeLastCloudOwnerUid(uid);
-          firestorePulledUidRef.current = uid;
-          lastCloudPullAtRef.current = Date.now();
-
-          if (!isFirestoreQuotaPaused() && reconciled.sermonsToUpload.length > 0) {
-            for (const s of reconciled.sermonsToUpload) {
-              const cleanId = sanitizeId(s.id, 'sermon');
-              syncedSermonRefsRef.current.delete(cleanId);
-              void pushSermonToFirestore(uid, s).then((res) => {
+          // Retry pending tombstoned deletes against authoritative server list
+          if (!isFirestoreQuotaPaused() && !cloud.sermonsFromCache && pendingDeleteSermonIdsRef.current.size > 0) {
+            const cloudIdSet = new Set(cloud.sermons.map((s) => sanitizeId(s.id, 'sermon')));
+            const pendingList = Array.from(pendingDeleteSermonIdsRef.current);
+            for (const delId of pendingList) {
+              const cleanDelId = sanitizeId(delId, 'sermon');
+              if (!cloudIdSet.has(cleanDelId)) {
+                pendingDeleteSermonIdsRef.current.delete(delId);
+                pendingDeleteSermonIdsRef.current.delete(cleanDelId);
+                continue;
+              }
+              void deleteSermonFromFirestore(uid, cleanDelId).then((res) => {
                 if (res.ok) {
-                  syncedSermonRefsRef.current.set(cleanId, s);
-                  syncedSermonIdsRef.current.add(cleanId);
-                  clearLocalSermonPending(s.id);
+                  pendingDeleteSermonIdsRef.current.delete(delId);
+                  pendingDeleteSermonIdsRef.current.delete(cleanDelId);
+                  writePendingDeleteSermonIdsForUid(uid, pendingDeleteSermonIdsRef.current);
                 }
               });
             }
+            writePendingDeleteSermonIdsForUid(uid, pendingDeleteSermonIdsRef.current);
           }
 
-          setCloudSyncStatus('synced');
-          setLastCloudSyncAt(new Date().toISOString());
+          if (!cloud.sermonsFromCache) {
+            writeLastCloudOwnerUid(uid);
+            firestorePulledUidRef.current = uid;
+            lastCloudPullAtRef.current = Date.now();
+            setCloudPullSeq((n) => n + 1);
+          }
+
+          if (!isFirestoreQuotaPaused() && reconciled.sermonsToUpload.length > 0) {
+            void Promise.all(
+              reconciled.sermonsToUpload.map((s) => {
+                const cleanId = sanitizeId(s.id, 'sermon');
+                syncedSermonRefsRef.current.delete(cleanId);
+                return pushSermonToFirestore(uid, s).then((res) => {
+                  if (res.ok) {
+                    syncedSermonRefsRef.current.set(cleanId, s);
+                    syncedSermonIdsRef.current.add(cleanId);
+                    clearLocalSermonPending(s.id);
+                    return true;
+                  }
+                  return false;
+                });
+              })
+            ).then((results) => {
+              if (results.some(Boolean)) {
+                writeSyncedIdsForUid('sermons', uid, syncedSermonIdsRef.current);
+              }
+            });
+          }
+
+          setCloudSyncStatus(cloud.sermonsFromCache ? 'idle' : 'synced');
+          if (!cloud.sermonsFromCache) {
+            setLastCloudSyncAt(new Date().toISOString());
+          }
         } catch (err) {
           console.warn('Error loading cloud stock:', err);
           if (isFirstLoad) {
@@ -1180,21 +1289,30 @@ function PreacherConsoleApp({
     ]
   );
 
-  // Google Auth State Listener + Firestore Account Cloud Sync
+  // Google Auth State Listener + Firestore Account Cloud Sync (strictly gated on IndexedDB hydration)
   useEffect(() => {
     const unsubscribe = initGoogleAuth(({ user, accessToken, isCheckingAuth: checking }) => {
+      pendingAuthUserRef.current = user;
       setGoogleUser(user);
       setDriveAccessToken(accessToken);
       setIsCheckingAuth(checking);
       if (!user) {
         firestorePulledUidRef.current = null;
         lastCloudPullAtRef.current = 0;
+        pendingDeleteSermonIdsRef.current.clear();
         setDriveInspection(null);
       } else {
         try {
           localStorage.setItem('ide_app_has_logged_in', 'true');
         } catch {}
         const uid = sanitizeId(user.uid, 'user');
+        const persistedDeletes = readPendingDeleteSermonIdsForUid(uid);
+        for (const dId of persistedDeletes) {
+          pendingDeleteSermonIdsRef.current.add(dId);
+        }
+        if (!hasHydratedLocalDbRef.current) {
+          return;
+        }
         if (firestorePulledUidRef.current === uid) return;
         const hasSermonsLocally = sermonsRef.current.length > 0;
         if (!hasSermonsLocally && !firestorePulledUidRef.current) {
@@ -1207,6 +1325,18 @@ function PreacherConsoleApp({
     return unsubscribe;
   }, [loadCloudStock]);
 
+  // Trigger initial cloud pull once IndexedDB hydration completes so sermonsRef always has local data
+  useEffect(() => {
+    if (!hasHydratedLocalDb) return;
+    const pendingUser = pendingAuthUserRef.current;
+    if (!pendingUser) return;
+    const uid = sanitizeId(pendingUser.uid, 'user');
+    if (firestorePulledUidRef.current === uid) return;
+    if (activeCloudLoadRef.current?.uid === uid) return;
+    const hasSermonsLocally = sermonsRef.current.length > 0;
+    void loadCloudStock(pendingUser, !hasSermonsLocally && !firestorePulledUidRef.current);
+  }, [hasHydratedLocalDb, loadCloudStock]);
+
   useEffect(() => {
     if (!driveAccessToken) return;
     void refreshDriveInspection(driveAccessToken);
@@ -1215,10 +1345,16 @@ function PreacherConsoleApp({
   // Automatic throttled cloud refresh when returning to app, regaining internet, or opening messages
   useEffect(() => {
     if (!googleUser || !hasHydratedLocalDb) return;
+    const uid = sanitizeId(googleUser.uid, 'user');
 
     const triggerRefreshIfDue = (minElapsedMs: number) => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-      if (unsyncedLocalSermonIdsRef.current.size > 0) return;
+      if (
+        firestorePulledUidRef.current === uid &&
+        unsyncedLocalSermonIdsRef.current.size > 0
+      ) {
+        return;
+      }
       if (Date.now() - lastCloudPullAtRef.current < minElapsedMs) return;
       void loadCloudStock(googleUser, false);
     };
@@ -1244,13 +1380,12 @@ function PreacherConsoleApp({
 
 
 
-  // Background Firestore sync for sermons, events, and backgrounds (never skipped during remote settle window)
+  // Background Firestore sync for sermons, events, and backgrounds (only after authoritative pull for this UID)
   useEffect(() => {
     if (!googleUser || !hasHydratedLocalDb) return;
     const uid = sanitizeId(googleUser.uid, 'user');
-    if (!firestorePulledUidRef.current) {
-      firestorePulledUidRef.current = uid;
-    }
+    if (firestorePulledUidRef.current !== uid) return;
+    if (activeCloudLoadRef.current?.uid === uid || isApplyingRemoteSyncRef.current) return;
     if (isFirestoreQuotaPaused()) {
       setCloudSyncStatus('quota-paused');
       return;
@@ -1338,7 +1473,15 @@ function PreacherConsoleApp({
     }, 500);
 
     return () => clearTimeout(timer);
-  }, [googleUser, hasHydratedLocalDb, sermons, events, backgroundAssets, clearLocalSermonPending]);
+  }, [
+    googleUser,
+    hasHydratedLocalDb,
+    cloudPullSeq,
+    sermons,
+    events,
+    backgroundAssets,
+    clearLocalSermonPending,
+  ]);
 
   // Lightweight Preferences Firestore sync (isolated from multi-MB sermons)
   useEffect(() => {
@@ -1663,7 +1806,14 @@ function PreacherConsoleApp({
     if (googleUser) {
       const uid = sanitizeId(googleUser.uid, 'user');
       writeSyncedIdsForUid('sermons', uid, syncedSermonIdsRef.current);
-      void deleteSermonFromFirestore(uid, id);
+      writePendingDeleteSermonIdsForUid(uid, pendingDeleteSermonIdsRef.current);
+      void deleteSermonFromFirestore(uid, id).then((res) => {
+        if (res.ok) {
+          pendingDeleteSermonIdsRef.current.delete(cleanId);
+          pendingDeleteSermonIdsRef.current.delete(id);
+          writePendingDeleteSermonIdsForUid(uid, pendingDeleteSermonIdsRef.current);
+        }
+      });
     }
     const nextActiveId = activeSermonId === id ? remaining[0]?.id || '' : activeSermonId;
     commitLocalSermons(() => remaining);
@@ -2641,6 +2791,11 @@ function PreacherConsoleApp({
         return;
       }
 
+      const persistedDeletes = readPendingDeleteSermonIdsForUid(uid);
+      for (const dId of persistedDeletes) {
+        pendingDeleteSermonIdsRef.current.add(dId);
+      }
+
       const lastOwnerUid = readLastCloudOwnerUid();
       const canMigrateLocal = shouldMigrateLocalSermonsForAccount(lastOwnerUid, uid);
       const previouslySynced = canMigrateLocal
@@ -2658,7 +2813,7 @@ function PreacherConsoleApp({
         previouslySyncedIds: previouslySynced,
         lastCloudOwnerUid: lastOwnerUid,
         currentUid: uid,
-        fromCache: false,
+        fromCache: cloud.sermonsFromCache,
         protectedIds: getActiveProtectedSermonIds(),
         pendingDeleteIds: pendingDeleteSermonIdsRef.current,
       });
@@ -2676,7 +2831,57 @@ function PreacherConsoleApp({
       sermonsRef.current = reconciled.sermons;
       setSermons(reconciled.sermons);
 
+      const nowMs = Date.now();
+      const resolvedActiveId =
+        reconciled.sermons.length > 0 &&
+        reconciled.sermons.some((s) => s.id === activeSermonIdRef.current)
+          ? activeSermonIdRef.current
+          : reconciled.sermons[0]?.id || '';
+      if (resolvedActiveId !== activeSermonIdRef.current) {
+        setActiveSermonId(resolvedActiveId);
+      }
+      if (typeof window !== 'undefined') {
+        const sermonsSaveRes = safeLocalStorageSetItem(
+          window.localStorage,
+          'ide_app_sermons',
+          JSON.stringify(reconciled.sermons)
+        );
+        if (sermonsSaveRes.ok) {
+          safeLocalStorageSetItem(window.localStorage, LOCAL_UPDATED_AT_KEY, String(nowMs));
+          lastPersistedSermonsRef.current = reconciled.sermons;
+        }
+        safeLocalStorageSetItem(window.localStorage, 'ide_app_active_sermon_id', resolvedActiveId);
+      }
+      if (hasHydratedLocalDbRef.current) {
+        void saveSnapshotToIndexedDb({
+          ...buildCurrentLocalSnapshot(),
+          updatedAt: nowMs,
+          sermons: reconciled.sermons,
+          activeSermonId: resolvedActiveId,
+        });
+      }
+
       const tasks: Array<Promise<FirestoreWriteResult>> = [];
+      if (!cloud.sermonsFromCache && pendingDeleteSermonIdsRef.current.size > 0) {
+        const cloudIdSet = new Set(cloud.sermons.map((s) => sanitizeId(s.id, 'sermon')));
+        for (const delId of Array.from(pendingDeleteSermonIdsRef.current)) {
+          const cleanDelId = sanitizeId(delId, 'sermon');
+          if (!cloudIdSet.has(cleanDelId)) {
+            pendingDeleteSermonIdsRef.current.delete(delId);
+            pendingDeleteSermonIdsRef.current.delete(cleanDelId);
+            continue;
+          }
+          tasks.push(
+            deleteSermonFromFirestore(uid, cleanDelId).then((res) => {
+              if (res.ok) {
+                pendingDeleteSermonIdsRef.current.delete(delId);
+                pendingDeleteSermonIdsRef.current.delete(cleanDelId);
+              }
+              return res;
+            })
+          );
+        }
+      }
       for (const s of reconciled.sermonsToUpload) {
         const cleanId = sanitizeId(s.id, 'sermon');
         syncedSermonRefsRef.current.delete(cleanId);
@@ -2723,7 +2928,7 @@ function PreacherConsoleApp({
       const prefsPayload = {
         bibleVersion,
         slideTheme,
-        activeSermonId,
+        activeSermonId: resolvedActiveId,
         savedHighlights,
         folders,
         preachingThemes,
@@ -2739,16 +2944,21 @@ function PreacherConsoleApp({
       tasks.push(prefsTask);
 
       const results = await Promise.all(tasks);
-      writeLastCloudOwnerUid(uid);
-      firestorePulledUidRef.current = uid;
+      writePendingDeleteSermonIdsForUid(uid, pendingDeleteSermonIdsRef.current);
+      if (!cloud.sermonsFromCache) {
+        writeLastCloudOwnerUid(uid);
+        firestorePulledUidRef.current = uid;
+        lastCloudPullAtRef.current = Date.now();
+        setCloudPullSeq((n) => n + 1);
+      }
       syncedSermonIdsRef.current = reconciled.nextSyncedIds;
       writeSyncedIdsForUid('sermons', uid, reconciled.nextSyncedIds);
       writeSyncedIdsForUid('events', uid, syncedEventIdsRef.current);
 
       const hitQuota = results.some((r) => r?.quotaPaused) || isFirestoreQuotaPaused();
-      setCloudSyncStatus(hitQuota ? 'quota-paused' : 'synced');
+      setCloudSyncStatus(hitQuota ? 'quota-paused' : cloud.sermonsFromCache ? 'idle' : 'synced');
       const nowIso = new Date().toISOString();
-      if (!hitQuota) {
+      if (!hitQuota && !cloud.sermonsFromCache) {
         setLastCloudSyncAt(nowIso);
       }
 
@@ -3059,7 +3269,9 @@ function PreacherConsoleApp({
           currentTopicIndex={currentTopicIndex}
           onSelectTopicIndex={handleSelectTopicAndClearVerse}
           onExitPulpit={() => {
-            stopTransmission();
+            if (shouldDisconnectOnExitPulpit(transmissionTarget)) {
+              stopTransmission();
+            }
             setIsProjectionOpen(false);
             setIsPulpitActive(false);
           }}
@@ -3144,6 +3356,7 @@ function PreacherConsoleApp({
           onToggleAudioLoop={handleToggleAudioLoop}
           onQuickUploadAudio={handleQuickUploadPresentationAudio}
           transmissionTarget={transmissionTarget}
+          fixedRoomOccupancy={fixedRoomOccupancy}
           onStartFixedTransmission={() =>
             void handleRequestFixedTransmission({ enterPulpitOnSuccess: false })
           }
@@ -3155,6 +3368,7 @@ function PreacherConsoleApp({
           mode={launchModalState?.mode || 'choose'}
           sermon={launchModalState?.sermon || activeSermon}
           conflict={launchModalState?.conflict || null}
+          fixedRoomOccupancy={fixedRoomOccupancy}
           allowSkipTelao={false}
           onChooseFixed={() =>
             handleRequestFixedTransmission({
@@ -3463,6 +3677,7 @@ function PreacherConsoleApp({
             connectedDisplays,
             cloudRelayActive,
             isSocketConnected,
+            fixedOccupiedByOther: fixedRoomOccupancy.occupiedByOtherDevice,
           });
           const resolvedFixedUrl = publicFixedChurchReceiverUrl || fixedChurchReceiverUrl;
           const resolvedCodeUrl = publicReceiverDirectUrl || receiverDirectUrl;
@@ -3521,6 +3736,8 @@ function PreacherConsoleApp({
                         ? 'bg-emerald-500'
                         : transmissionTarget === 'code'
                         ? 'bg-amber-400'
+                        : fixedRoomOccupancy.occupiedByOtherDevice
+                        ? 'bg-amber-500'
                         : 'bg-stone-300 dark:bg-slate-600'
                     }`}
                   />
@@ -3537,10 +3754,34 @@ function PreacherConsoleApp({
                     className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-500/20 transition-colors"
                   >
                     <Power className="w-3.5 h-3.5" />
-                    <span>Encerrar Transmissão</span>
+                    <span>
+                      {transmissionTarget === 'fixed'
+                        ? 'Desconectar Telão Fixo'
+                        : 'Encerrar Transmissão'}
+                    </span>
                   </button>
                 )}
               </div>
+
+              {fixedRoomTakenOverNotice && (
+                <div
+                  data-testid="fixed-takeover-notice"
+                  className="flex items-start justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 px-4 py-3 text-xs text-amber-900 dark:text-amber-200"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                    <span>{fixedRoomTakenOverNotice}</span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Fechar aviso"
+                    onClick={clearFixedRoomTakenOverNotice}
+                    className="rounded-md p-1 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 transition-colors shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               {/* Two Clean Mode Cards: 1) Telão Fixo vs 2) Por Código */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -3550,6 +3791,8 @@ function PreacherConsoleApp({
                   className={`rounded-2xl border p-5 flex flex-col justify-between gap-4 transition-colors ${
                     transmissionTarget === 'fixed'
                       ? 'border-emerald-500 bg-emerald-50/75 dark:bg-emerald-950/25 shadow-sm'
+                      : fixedRoomOccupancy.occupiedByOtherDevice
+                      ? 'border-amber-500/70 bg-amber-50/50 dark:bg-amber-950/15'
                       : 'border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722]'
                   }`}
                 >
@@ -3564,14 +3807,31 @@ function PreacherConsoleApp({
                             1. Telão Fixo da Igreja
                           </h3>
                           <p className="text-xs text-stone-500 dark:text-slate-400">
-                            Link permanente para deixar salvo no PC ou Smart TV da igreja local.
+                            Conexão exclusiva para 1 aparelho por vez — continua ativa ao trocar de palavra.
                           </p>
                         </div>
                       </div>
-                      {transmissionTarget === 'fixed' && (
-                        <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white shrink-0">
+                      {transmissionTarget === 'fixed' ? (
+                        <span
+                          data-testid="fixed-occupancy-badge"
+                          className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white shrink-0"
+                        >
                           <Check className="w-3 h-3" />
-                          <span>Ativo</span>
+                          <span>Conectado (1/1)</span>
+                        </span>
+                      ) : fixedRoomOccupancy.occupiedByOtherDevice ? (
+                        <span
+                          data-testid="fixed-occupancy-badge"
+                          className="inline-flex items-center gap-1 rounded-lg bg-amber-500/20 border border-amber-500/40 px-2.5 py-1 text-[11px] font-bold text-amber-800 dark:text-amber-300 shrink-0"
+                        >
+                          <span>Em uso em outro aparelho</span>
+                        </span>
+                      ) : (
+                        <span
+                          data-testid="fixed-occupancy-badge"
+                          className="inline-flex items-center gap-1 rounded-lg bg-stone-100 dark:bg-slate-800 border border-[#E5E0D5] dark:border-slate-700 px-2.5 py-1 text-[11px] font-semibold text-stone-600 dark:text-slate-300 shrink-0"
+                        >
+                          <span>Disponível</span>
                         </span>
                       )}
                     </div>
@@ -3600,26 +3860,59 @@ function PreacherConsoleApp({
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    {transmissionTarget === 'fixed' ? (
-                      <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-                        Transmitindo exclusivamente no Telão Fixo.
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        data-testid="activate-fixed-transmission-btn"
-                        onClick={() =>
-                          void handleRequestFixedTransmission({ enterPulpitOnSuccess: false })
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs font-bold text-white transition-colors"
-                      >
-                        <Tv className="w-3.5 h-3.5" />
-                        <span>Transmitir no Telão Fixo</span>
-                      </button>
+                  <div className="space-y-2 pt-1">
+                    {transmissionTarget === 'fixed' && (
+                      <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                        Conectado neste aparelho — continua ativo ao trocar de palavra.
+                      </p>
                     )}
 
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      {transmissionTarget === 'fixed' ? (
+                        <button
+                          type="button"
+                          data-testid="disconnect-fixed-btn"
+                          onClick={stopTransmission}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-50 dark:bg-rose-500/10 px-3.5 py-2 text-xs font-bold text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-500/20 transition-colors"
+                        >
+                          <Power className="w-3.5 h-3.5" />
+                          <span>Desconectar</span>
+                        </button>
+                      ) : fixedRoomOccupancy.occupiedByOtherDevice ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            data-testid="activate-fixed-transmission-btn"
+                            onClick={() =>
+                              void handleRequestFixedTransmission({ enterPulpitOnSuccess: false })
+                            }
+                            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 px-3.5 py-2 text-xs font-bold text-white transition-colors"
+                          >
+                            <Tv className="w-3.5 h-3.5" />
+                            <span>Assumir neste aparelho</span>
+                          </button>
+                          <span className="text-[11px] text-amber-800 dark:text-amber-300">
+                            {fixedRoomOccupancy.sermonTitle
+                              ? `“${fixedRoomOccupancy.sermonTitle}” · `
+                              : ''}
+                            {formatFixedOccupancyTimeLabel(fixedRoomOccupancy.updatedAt)}
+                          </span>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid="activate-fixed-transmission-btn"
+                          onClick={() =>
+                            void handleRequestFixedTransmission({ enterPulpitOnSuccess: false })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-4 py-2 text-xs font-bold text-white transition-colors"
+                        >
+                          <Tv className="w-3.5 h-3.5" />
+                          <span>Conectar ao Telão Fixo</span>
+                        </button>
+                      )}
+
+                      <div className="flex items-center gap-1.5">
                       <a
                         href={fixedChurchReceiverUrl}
                         target="_blank"
@@ -3640,6 +3933,7 @@ function PreacherConsoleApp({
                         <Download className="w-3.5 h-3.5" />
                         <span>.html</span>
                       </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -4076,82 +4370,93 @@ function PreacherConsoleApp({
               </div>
 
             {/* Slide previews for active sermon */}
-            <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-mono text-stone-500 dark:text-slate-400">
-                  Slides gerados para "{activeSermon.title}" ({activeSermon.topics.length} tópicos)
-                </span>
-                <span className="text-xs font-mono text-[#B8860B] dark:text-amber-400">
-                  Slide ativo no telão: {currentTopicIndex + 1} / {activeSermon.topics.length}
-                </span>
-              </div>
+            {activeSermon ? (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-mono text-stone-500 dark:text-slate-400">
+                    Slides gerados para "{activeSermon.title}" ({activeSermon.topics.length} tópicos)
+                  </span>
+                  <span className="text-xs font-mono text-[#B8860B] dark:text-amber-400">
+                    Slide ativo no telão: {currentTopicIndex + 1} / {activeSermon.topics.length}
+                  </span>
+                </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-                {activeSermon.topics.map((top, idx) => {
-                  const isActiveSlide = idx === currentTopicIndex && !customVerseSlide;
-                  return (
-                    <button
-                      type="button"
-                      key={top.id}
-                      onClick={() => handleSelectTopicAndClearVerse(idx)}
-                      className={`text-left w-full group cursor-pointer rounded-2xl border p-4 shadow-sm transition-all ${
-                        isActiveSlide
-                          ? 'border-[#F5B700] bg-[#FDF8EC] dark:bg-amber-500/10 ring-1 ring-[#F5B700]/40'
-                          : 'border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] hover:border-[#F5B700]/70'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between text-xs font-mono text-stone-500 dark:text-slate-400 mb-2">
-                        <span className="text-[#B8860B] dark:text-amber-400 font-bold">
-                          Slide {idx + 1} {isActiveSlide ? '· NO TELÃO' : ''}
-                        </span>
-                        <span>{top.targetMinutes} min</span>
-                      </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                  {activeSermon.topics.map((top, idx) => {
+                    const isActiveSlide = idx === currentTopicIndex && !customVerseSlide;
+                    return (
+                      <button
+                        type="button"
+                        key={top.id}
+                        onClick={() => handleSelectTopicAndClearVerse(idx)}
+                        className={`text-left w-full group cursor-pointer rounded-2xl border p-4 shadow-sm transition-all ${
+                          isActiveSlide
+                            ? 'border-[#F5B700] bg-[#FDF8EC] dark:bg-amber-500/10 ring-1 ring-[#F5B700]/40'
+                            : 'border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] hover:border-[#F5B700]/70'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-xs font-mono text-stone-500 dark:text-slate-400 mb-2">
+                          <span className="text-[#B8860B] dark:text-amber-400 font-bold">
+                            Slide {idx + 1} {isActiveSlide ? '· NO TELÃO' : ''}
+                          </span>
+                          <span>{top.targetMinutes} min</span>
+                        </div>
 
-                      <SlideCanvas
-                        compact
-                        respectSlideTheme
-                        aspectRatio={activeSermon.presentationAspect}
-                        sermonTitle={activeSermon.title}
-                        mainPassage={activeSermon.mainPassage}
-                        topics={activeSermon.topics}
-                        currentTopicIndex={idx}
-                        isBlackout={false}
-                        slideTheme={slideTheme}
-                        versesPerScreen={versesPerScreen}
-                      />
+                        <SlideCanvas
+                          compact
+                          respectSlideTheme
+                          aspectRatio={activeSermon.presentationAspect}
+                          sermonTitle={activeSermon.title}
+                          mainPassage={activeSermon.mainPassage}
+                          topics={activeSermon.topics}
+                          currentTopicIndex={idx}
+                          isBlackout={false}
+                          slideTheme={slideTheme}
+                          versesPerScreen={versesPerScreen}
+                        />
 
-                      <div className="mt-3 flex items-center justify-between text-xs text-stone-500 dark:text-slate-400">
-                        <span className="truncate max-w-[180px]">{top.title}</span>
-                        <span className="flex items-center gap-2">
-                          <span
-                            role="button"
-                            tabIndex={0}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setSlideStyleModalIndex(idx);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
+                        <div className="mt-3 flex items-center justify-between text-xs text-stone-500 dark:text-slate-400">
+                          <span className="truncate max-w-[180px]">{top.title}</span>
+                          <span className="flex items-center gap-2">
+                            <span
+                              role="button"
+                              tabIndex={0}
+                              onClick={(e) => {
                                 e.stopPropagation();
                                 setSlideStyleModalIndex(idx);
-                              }
-                            }}
-                            className="inline-flex items-center gap-1 rounded-md border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 px-2 py-0.5 text-[11px] font-semibold text-stone-600 dark:text-slate-200 hover:border-[#F5B700]"
-                          >
-                            <Palette className="w-3 h-3" />
-                            Fundo
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setSlideStyleModalIndex(idx);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 px-2 py-0.5 text-[11px] font-semibold text-stone-600 dark:text-slate-200 hover:border-[#F5B700]"
+                            >
+                              <Palette className="w-3 h-3" />
+                              Fundo
+                            </span>
+                            <span className="text-[#B8860B] dark:text-amber-400 group-hover:underline flex items-center gap-1">
+                              {isActiveSlide ? 'Projetando' : 'Projetar'} <ChevronRight className="w-3.5 h-3.5" />
+                            </span>
                           </span>
-                          <span className="text-[#B8860B] dark:text-amber-400 group-hover:underline flex items-center gap-1">
-                            {isActiveSlide ? 'Projetando' : 'Projetar'} <ChevronRight className="w-3.5 h-3.5" />
-                          </span>
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="rounded-2xl border border-dashed border-[#D8D0C0] dark:border-slate-700 bg-white/60 dark:bg-[#111722]/60 p-6 text-center space-y-2">
+                <p className="text-sm font-semibold text-stone-700 dark:text-slate-200">
+                  Nenhuma mensagem selecionada ainda
+                </p>
+                <p className="text-xs text-stone-500 dark:text-slate-400">
+                  Você já pode conectar o Telão Fixo acima. Quando criar ou abrir uma mensagem, os slides aparecerão aqui e irão direto para o telão.
+                </p>
+              </div>
+            )}
           </div>
         );
       })()}
@@ -4291,6 +4596,7 @@ function PreacherConsoleApp({
         onToggleAudioLoop={handleToggleAudioLoop}
         onQuickUploadAudio={handleQuickUploadPresentationAudio}
         transmissionTarget={transmissionTarget}
+        fixedRoomOccupancy={fixedRoomOccupancy}
         onStartFixedTransmission={() =>
           void handleRequestFixedTransmission({ enterPulpitOnSuccess: false })
         }
@@ -4303,6 +4609,7 @@ function PreacherConsoleApp({
         mode={launchModalState?.mode || 'choose'}
         sermon={launchModalState?.sermon || activeSermon}
         conflict={launchModalState?.conflict || null}
+        fixedRoomOccupancy={fixedRoomOccupancy}
         allowSkipTelao={Boolean(launchModalState?.enterPulpitAfter)}
         onChooseFixed={() =>
           handleRequestFixedTransmission({

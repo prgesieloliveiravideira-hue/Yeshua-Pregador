@@ -28,7 +28,7 @@ export interface ProjectionDeltaPayload extends ProjectionControlFields {
 }
 
 export interface ProjectionIncomingMeta {
-  transport: 'ws' | 'http' | 'firestore';
+  transport: 'bc' | 'ws' | 'http' | 'firestore';
   syncSeq?: number;
 }
 
@@ -160,6 +160,9 @@ export function buildFirestoreDeltaFields(input: {
   customVerseSlide: CustomVerseSlide | null;
   audioState: ProjectionAudioState | null;
   updatedAt: unknown;
+  syncSeq?: number;
+  liveSlideBg?: string | null;
+  liveSlideBgIndex?: number | null;
 }): Record<string, unknown> {
   return {
     currentTopicIndex: input.currentTopicIndex,
@@ -169,6 +172,11 @@ export function buildFirestoreDeltaFields(input: {
     customVerseSlide: input.customVerseSlide,
     audioState: sanitizeProjectionAudioState(input.audioState),
     updatedAt: input.updatedAt,
+    ...(typeof input.syncSeq === 'number' && Number.isFinite(input.syncSeq) && input.syncSeq >= 0
+      ? { syncSeq: Math.floor(input.syncSeq) }
+      : {}),
+    ...(input.liveSlideBg !== undefined ? { liveSlideBg: input.liveSlideBg } : {}),
+    ...(input.liveSlideBgIndex !== undefined ? { liveSlideBgIndex: input.liveSlideBgIndex } : {}),
   };
 }
 
@@ -292,17 +300,31 @@ export function shouldAcceptIncomingRoomState(
       ? (incoming as ProjectionRoomSnapshot & { syncSeq?: number }).syncSeq
       : undefined;
   const currentSyncSeq = (current as ProjectionRoomSnapshot & { syncSeq?: number }).syncSeq;
+  const sameHostDevice =
+    !current.activeDeviceId ||
+    !incoming.activeDeviceId ||
+    current.activeDeviceId === incoming.activeDeviceId;
+  const isNewerSessionRestart =
+    incomingSyncSeq !== undefined &&
+    currentSyncSeq !== undefined &&
+    incomingSyncSeq <= 2 &&
+    currentSyncSeq > 2 &&
+    incoming.updatedAt > current.updatedAt + 2500;
 
   if (
     incomingSyncSeq !== undefined &&
     currentSyncSeq !== undefined &&
-    incomingSyncSeq < currentSyncSeq &&
-    current.sermonId === incoming.sermonId
+    current.sermonId === incoming.sermonId &&
+    sameHostDevice &&
+    !isNewerSessionRestart
   ) {
-    return false;
-  }
-
-  if (meta.transport === 'firestore') {
+    if (incomingSyncSeq < currentSyncSeq) {
+      return false;
+    }
+    if (incomingSyncSeq > currentSyncSeq) {
+      return true;
+    }
+  } else if (meta.transport === 'firestore') {
     const msSinceFastTransport = nowMs - lastFastTransportAtMs;
     if (
       msSinceFastTransport >= 0 &&
@@ -310,8 +332,8 @@ export function shouldAcceptIncomingRoomState(
       current.sermonId === incoming.sermonId &&
       current.topics.length === incoming.topics.length
     ) {
-      // A fast-lane WS/HTTP update just landed moments ago; ignore delayed Firestore echo
-      // unless its server timestamp is strictly ahead of the fast-lane timestamp by > 2500ms.
+      // A fast-lane BC/WS/HTTP update just landed moments ago without matching syncSeq;
+      // ignore delayed Firestore echo unless its server timestamp is strictly ahead.
       if (incoming.updatedAt <= current.updatedAt + 2500) {
         return false;
       }

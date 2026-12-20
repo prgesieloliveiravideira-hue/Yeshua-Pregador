@@ -459,6 +459,25 @@
           "type": "boolean",
           "description": "Indica se há um pregador com a apresentação aberta transmitindo no momento."
         },
+        "waitingBackgroundUrl": {
+          "type": "string",
+          "description": "Imagem de fundo opcional exibida na tela de espera do Telão Fixo.",
+          "maxLength": 500
+        },
+        "syncSeq": {
+          "type": "number",
+          "description": "Número sequencial monotônico do aparelho anfitrião para evitar reversão de slides fora de ordem."
+        },
+        "liveSlideBg": {
+          "type": "string",
+          "description": "Imagem de fundo sob demanda do slide ativo quando o baralho possui múltiplas imagens locais pesadas.",
+          "maxLength": 215000
+        },
+        "liveSlideBgIndex": {
+          "type": "number",
+          "description": "Índice do slide correspondente ao campo liveSlideBg.",
+          "maxLength": 10
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

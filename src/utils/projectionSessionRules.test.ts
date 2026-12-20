@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import {
   assessFixedRoomOccupancy,
   FIXED_ROOM_STALE_WINDOW_MS,
+  formatFixedOccupancyTimeLabel,
+  isRemoteDeviceTakeover,
   mergeFixedOccupancySnapshots,
   resolveActiveBroadcastRoomCode,
+  shouldDisconnectOnExitPulpit,
   shouldOpenModalBeforePresenting,
   summarizeRoomStatus,
 } from './projectionSessionRules';
@@ -100,10 +103,15 @@ test('mergeFixedOccupancySnapshots prioritizes any active remote conflict across
   assert.equal(merged.sermonTitle, 'Culto da Noite');
 });
 
-test('shouldOpenModalBeforePresenting and summarizeRoomStatus reflect clean lifecycle', () => {
+test('shouldOpenModalBeforePresenting, shouldDisconnectOnExitPulpit, and summarizeRoomStatus reflect single-device Fixed Telão lifecycle', () => {
   assert.equal(shouldOpenModalBeforePresenting('none'), true);
   assert.equal(shouldOpenModalBeforePresenting('fixed'), false);
   assert.equal(shouldOpenModalBeforePresenting('code'), false);
+
+  // Fixed Telão stays connected when exiting Pulpit to preach a second word
+  assert.equal(shouldDisconnectOnExitPulpit('fixed'), false);
+  assert.equal(shouldDisconnectOnExitPulpit('code'), true);
+  assert.equal(shouldDisconnectOnExitPulpit('none'), false);
 
   const idle = summarizeRoomStatus({
     target: 'none',
@@ -114,4 +122,68 @@ test('shouldOpenModalBeforePresenting and summarizeRoomStatus reflect clean life
   });
   assert.equal(idle.activeCode, null);
   assert.equal(idle.label, 'Sem transmissão ativa');
+
+  const fixedConnected = summarizeRoomStatus({
+    target: 'fixed',
+    pairingCode: '',
+    connectedDisplays: 1,
+    cloudRelayActive: true,
+    isSocketConnected: true,
+  });
+  assert.equal(fixedConnected.label, 'Telão Fixo conectado neste aparelho (1/1 · 1 tela)');
+
+  const fixedOccupied = summarizeRoomStatus({
+    target: 'none',
+    pairingCode: '',
+    connectedDisplays: 0,
+    cloudRelayActive: false,
+    isSocketConnected: false,
+    fixedOccupiedByOther: true,
+  });
+  assert.equal(fixedOccupied.label, 'Telão Fixo conectado em outro aparelho');
+});
+
+test('isRemoteDeviceTakeover yields only when another device actively takes over after local connection', () => {
+  const connectedAt = 1_700_000_000_000;
+  assert.equal(
+    isRemoteDeviceTakeover({
+      remoteDeviceId: 'host_phone_2',
+      controllerOnline: true,
+      sermonId: 'sermon-2',
+      myDeviceId: 'host_pc_1',
+      localConnectedAtMs: connectedAt,
+      remoteUpdatedAtMs: connectedAt + 2_000,
+    }),
+    true
+  );
+
+  // Same device never triggers takeover
+  assert.equal(
+    isRemoteDeviceTakeover({
+      remoteDeviceId: 'host_pc_1',
+      controllerOnline: true,
+      sermonId: 'sermon-2',
+      myDeviceId: 'host_pc_1',
+      localConnectedAtMs: connectedAt,
+      remoteUpdatedAtMs: connectedAt + 5_000,
+    }),
+    false
+  );
+
+  // Stale snapshot older than our local connect timestamp must not kick us out
+  assert.equal(
+    isRemoteDeviceTakeover({
+      remoteDeviceId: 'host_old_1',
+      controllerOnline: true,
+      sermonId: 'sermon-1',
+      myDeviceId: 'host_pc_1',
+      localConnectedAtMs: connectedAt,
+      remoteUpdatedAtMs: connectedAt - 10_000,
+    }),
+    false
+  );
+
+  assert.equal(formatFixedOccupancyTimeLabel(connectedAt - 10_000, connectedAt), 'agora mesmo');
+  assert.equal(formatFixedOccupancyTimeLabel(connectedAt - 60_000, connectedAt), 'há 1 min');
+  assert.equal(formatFixedOccupancyTimeLabel(connectedAt - 5 * 60_000, connectedAt), 'há 5 min');
 });

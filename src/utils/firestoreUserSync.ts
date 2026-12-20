@@ -5,6 +5,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  getDocsFromServer,
   limit,
   onSnapshot,
   query,
@@ -187,6 +188,7 @@ export async function ensureUserAccountDocs(user: User): Promise<void> {
 
 export async function fetchUserCloudStateFromFirestore(uidRaw: string): Promise<{
   sermons: Sermon[];
+  sermonsFromCache: boolean;
   events: ScheduleEvent[];
   backgroundAssets: SlideBackgroundAsset[];
   preferences: {
@@ -203,12 +205,20 @@ export async function fetchUserCloudStateFromFirestore(uidRaw: string): Promise<
   if (isFirestoreQuotaPaused()) return null;
   const uid = sanitizeId(uidRaw, 'user');
   try {
+    const sermonsQuery = query(collection(db, 'users', uid, 'sermons'), limit(500));
+    let sermonsFromCache = false;
+    const sermonsPromise = getDocsFromServer(sermonsQuery).catch(async () => {
+      sermonsFromCache = true;
+      return getDocs(sermonsQuery);
+    });
+
     const [sermonsSnap, eventsSnap, bgSnap, prefSnap] = await Promise.all([
-      getDocs(query(collection(db, 'users', uid, 'sermons'), limit(100))),
-      getDocs(query(collection(db, 'users', uid, 'scheduleEvents'), limit(100))),
-      getDocs(query(collection(db, 'users', uid, 'backgrounds'), limit(100))),
+      sermonsPromise,
+      getDocs(query(collection(db, 'users', uid, 'scheduleEvents'), limit(300))),
+      getDocs(query(collection(db, 'users', uid, 'backgrounds'), limit(300))),
       getDoc(doc(db, 'users', uid, 'preferences', 'settings')),
     ]);
+    sermonsFromCache = sermonsFromCache || Boolean(sermonsSnap.metadata?.fromCache);
 
     const sermons: Sermon[] = [];
     sermonsSnap.forEach((d) => {
@@ -284,7 +294,7 @@ export async function fetchUserCloudStateFromFirestore(uidRaw: string): Promise<
         }
       : null;
 
-    return { sermons, events, backgroundAssets, preferences };
+    return { sermons, sermonsFromCache, events, backgroundAssets, preferences };
   } catch (err) {
     handleFirestoreSyncFailure(err, OperationType.LIST, `users/${uid}`);
     return null;
@@ -361,16 +371,24 @@ export async function pushSermonToFirestore(
   }
 }
 
-export async function deleteSermonFromFirestore(uidRaw: string, sermonIdRaw: string): Promise<void> {
-  if (isFirestoreQuotaPaused()) return;
+export async function deleteSermonFromFirestore(
+  uidRaw: string,
+  sermonIdRaw: string
+): Promise<FirestoreWriteResult> {
+  if (isFirestoreQuotaPaused()) return { ok: false, quotaPaused: true };
   const uid = sanitizeId(uidRaw, 'user');
   const sermonId = sanitizeId(sermonIdRaw, 'sermon');
   const docPath = `users/${uid}/sermons/${sermonId}`;
   try {
     await deleteDoc(doc(db, 'users', uid, 'sermons', sermonId));
     knownCloudDocPaths.delete(docPath);
+    return { ok: true };
   } catch (err) {
-    handleFirestoreSyncFailure(err, OperationType.DELETE, docPath);
+    if (isNotFoundFirestoreError(err)) {
+      knownCloudDocPaths.delete(docPath);
+      return { ok: true };
+    }
+    return handleFirestoreSyncFailure(err, OperationType.DELETE, docPath);
   }
 }
 

@@ -8,6 +8,7 @@ export interface PresentationLaunchModalProps {
   mode: 'choose' | 'fixed-conflict';
   sermon: Sermon | null;
   conflict: FixedRoomOccupancyInfo | null;
+  fixedRoomOccupancy?: FixedRoomOccupancyInfo;
   allowSkipTelao?: boolean;
   onChooseFixed: () => Promise<void>;
   onConfirmFixedTakeover: () => Promise<void>;
@@ -22,6 +23,7 @@ export const PresentationLaunchModal: React.FC<PresentationLaunchModalProps> = (
   mode,
   sermon,
   conflict,
+  fixedRoomOccupancy,
   allowSkipTelao = true,
   onChooseFixed,
   onConfirmFixedTakeover,
@@ -113,13 +115,22 @@ export const PresentationLaunchModal: React.FC<PresentationLaunchModalProps> = (
                   )}
                 </span>
                 <div className="min-w-0">
-                  <div className="text-sm font-bold text-stone-900 dark:text-white">
-                    Telão Fixo da Igreja
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-sm font-bold text-stone-900 dark:text-white">
+                      Telão Fixo da Igreja
+                    </span>
+                    {fixedRoomOccupancy?.occupiedByOtherDevice && (
+                      <span className="rounded bg-amber-500/20 border border-amber-500/40 px-1.5 py-0.5 text-[10px] font-bold text-amber-800 dark:text-amber-300">
+                        Em uso em outro aparelho
+                      </span>
+                    )}
                   </div>
                   <p className="text-xs text-stone-600 dark:text-slate-300 mt-0.5">
                     {busyAction === 'fixed'
                       ? 'Verificando se o telão fixo está livre...'
-                      : 'Transmite direto no telão fixo local, sem precisar de código.'}
+                      : fixedRoomOccupancy?.occupiedByOtherDevice
+                      ? 'Outro aparelho está conectado (1/1). Toque para assumir ou use código.'
+                      : 'Conecta 1 aparelho por vez e continua ativo ao trocar de palavra.'}
                   </p>
                 </div>
               </div>

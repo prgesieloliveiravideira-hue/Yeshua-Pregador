@@ -292,7 +292,8 @@ service cloud.firestore {
           'code', 'hostUid', 'sermonId', 'sermonTitle', 'mainPassage',
           'topics', 'currentTopicIndex', 'isBlackout', 'slideTheme',
           'presentationAspect', 'customVerseSlide', 'audioState',
-          'activeDeviceId', 'controllerOnline', 'createdAt', 'updatedAt'
+          'activeDeviceId', 'controllerOnline', 'waitingBackgroundUrl',
+          'syncSeq', 'liveSlideBg', 'liveSlideBgIndex', 'createdAt', 'updatedAt'
         ]) &&
         isValidRoomCode(data.code) && data.code == roomCode &&
         isValidId(data.hostUid) && data.hostUid.size() >= 12 &&
@@ -309,6 +310,10 @@ service cloud.firestore {
         (!('audioState' in data) || data.audioState == null || isValidProjectionAudioState(data.audioState)) &&
         (!('activeDeviceId' in data) || (data.activeDeviceId is string && data.activeDeviceId.size() <= 64)) &&
         (!('controllerOnline' in data) || data.controllerOnline is bool) &&
+        (!('waitingBackgroundUrl' in data) || data.waitingBackgroundUrl == null || (data.waitingBackgroundUrl is string && data.waitingBackgroundUrl.size() <= 500)) &&
+        (!('syncSeq' in data) || (data.syncSeq is number && data.syncSeq >= 0)) &&
+        (!('liveSlideBg' in data) || data.liveSlideBg == null || (data.liveSlideBg is string && data.liveSlideBg.size() <= 215000)) &&
+        (!('liveSlideBgIndex' in data) || data.liveSlideBgIndex == null || (data.liveSlideBgIndex is number && data.liveSlideBgIndex >= 0 && data.liveSlideBgIndex <= 100)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -517,14 +522,24 @@ service cloud.firestore {
         (!('hostUid' in incoming()) || incoming().hostUid == existing().hostUid) &&
         (!('code' in incoming()) || incoming().code == existing().code) &&
         (!('updatedAt' in incoming()) || incoming().updatedAt is timestamp) &&
+        (!('currentTopicIndex' in incoming()) || (incoming().currentTopicIndex is number && incoming().currentTopicIndex >= 0 && incoming().currentTopicIndex <= 50)) &&
+        (!('isBlackout' in incoming()) || incoming().isBlackout is bool) &&
+        (!('slideTheme' in incoming()) || (incoming().slideTheme in ['noir', 'gold', 'minimal', 'warm'])) &&
+        (!('presentationAspect' in incoming()) || (incoming().presentationAspect in ['16:9', '4:3', '1:1', '21:9', '16:10', '9:16'])) &&
+        (!('customVerseSlide' in incoming()) || incoming().customVerseSlide == null || isValidCustomVerseSlide(incoming().customVerseSlide)) &&
         (!('audioState' in incoming()) || incoming().audioState == null || isValidProjectionAudioState(incoming().audioState)) &&
         (!('activeDeviceId' in incoming()) || (incoming().activeDeviceId is string && incoming().activeDeviceId.size() <= 64)) &&
         (!('controllerOnline' in incoming()) || incoming().controllerOnline is bool) &&
+        (!('waitingBackgroundUrl' in incoming()) || incoming().waitingBackgroundUrl == null || (incoming().waitingBackgroundUrl is string && incoming().waitingBackgroundUrl.size() <= 500)) &&
+        (!('syncSeq' in incoming()) || (incoming().syncSeq is number && incoming().syncSeq >= 0)) &&
+        (!('liveSlideBg' in incoming()) || incoming().liveSlideBg == null || (incoming().liveSlideBg is string && incoming().liveSlideBg.size() <= 215000)) &&
+        (!('liveSlideBgIndex' in incoming()) || incoming().liveSlideBgIndex == null || (incoming().liveSlideBgIndex is number && incoming().liveSlideBgIndex >= 0 && incoming().liveSlideBgIndex <= 100)) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'sermonId', 'sermonTitle', 'mainPassage', 'topics',
           'currentTopicIndex', 'isBlackout', 'slideTheme',
           'presentationAspect', 'customVerseSlide', 'audioState',
-          'activeDeviceId', 'controllerOnline', 'updatedAt'
+          'activeDeviceId', 'controllerOnline', 'waitingBackgroundUrl',
+          'syncSeq', 'liveSlideBg', 'liveSlideBgIndex', 'updatedAt'
         ]);
       allow delete: if false;
     }

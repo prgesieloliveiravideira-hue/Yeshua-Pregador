@@ -930,6 +930,77 @@ describe('sermonSync payload sanitization and multi-device merge', () => {
     assert.equal(reconciledUnseen.sermons.some((s) => s.id === 'sermon-ai-gen-1760000999'), true);
     assert.equal(reconciledUnseen.sermonsToUpload.some((s) => s.id === 'sermon-ai-gen-1760000999'), true);
   });
+
+  it('keeps previously synced local sermons visible on cached Firestore reads without deleting or blindly re-uploading them', () => {
+    const defaultIds = new Set(DEFAULT_SERMONS.map((s) => s.id));
+    const syncedSermon: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-synced-cloud-1',
+      title: 'Mensagem Já Sincronizada',
+      updatedAt: '2026-12-18T10:00:00.000Z',
+    };
+    const unsyncedDraft: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-offline-draft-2',
+      title: 'Rascunho Offline Novo',
+      updatedAt: '2026-12-18T11:00:00.000Z',
+    };
+
+    const cachedReconcile = reconcileAccountSermons({
+      cloudSermons: [],
+      localSermons: [syncedSermon, unsyncedDraft],
+      defaultSermons: DEFAULT_SERMONS,
+      defaultSermonIds: defaultIds,
+      previouslySyncedIds: new Set(['sermon-synced-cloud-1']),
+      lastCloudOwnerUid: 'uid-shared',
+      currentUid: 'uid-shared',
+      fromCache: true,
+    });
+
+    assert.equal(cachedReconcile.sermons.some((s) => s.id === 'sermon-synced-cloud-1'), true);
+    assert.equal(cachedReconcile.sermons.some((s) => s.id === 'sermon-offline-draft-2'), true);
+    assert.equal(cachedReconcile.stats.removedByRemoteDelete, 0);
+    // Only the brand-new unsynced draft should be queued; already-synced sermon waits for authoritative server read
+    assert.deepEqual(
+      cachedReconcile.sermonsToUpload.map((s) => s.id),
+      ['sermon-offline-draft-2']
+    );
+  });
+
+  it('suppresses tombstoned deleted sermons from both cloud and local lists across reloads', () => {
+    const defaultIds = new Set(DEFAULT_SERMONS.map((s) => s.id));
+    const keptSermon: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-keep-1',
+      title: 'Mensagem Mantida',
+      updatedAt: '2026-12-18T10:00:00.000Z',
+    };
+    const deletedSermon: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-deleted-1',
+      title: 'Mensagem Excluída Offline',
+      updatedAt: '2026-12-18T10:05:00.000Z',
+    };
+
+    const reconciled = reconcileAccountSermons({
+      cloudSermons: [keptSermon, deletedSermon],
+      localSermons: [keptSermon, deletedSermon],
+      defaultSermons: DEFAULT_SERMONS,
+      defaultSermonIds: defaultIds,
+      previouslySyncedIds: new Set(['sermon-keep-1', 'sermon-deleted-1']),
+      lastCloudOwnerUid: 'uid-shared',
+      currentUid: 'uid-shared',
+      fromCache: false,
+      pendingDeleteIds: new Set(['sermon-deleted-1']),
+    });
+
+    assert.deepEqual(
+      reconciled.sermons.map((s) => s.id),
+      ['sermon-keep-1']
+    );
+    assert.equal(reconciled.sermonsToUpload.length, 0);
+    assert.equal(reconciled.nextSyncedIds.has('sermon-deleted-1'), false);
+  });
 });
 
 

@@ -743,7 +743,7 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
                 type="button"
                 data-testid="pulpit-discreet-fixed"
                 onClick={onOpenProjection}
-                title="Transmitindo no Telão Fixo"
+                title="Conectado neste aparelho (1/1) — continua ativo ao trocar de palavra"
                 className={`hidden sm:inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
                   isDark
                     ? 'border-slate-800 bg-slate-900/70 text-slate-400 hover:text-slate-200'
@@ -755,7 +755,7 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
                     connectedDisplays > 0 ? 'bg-emerald-500' : 'bg-emerald-500/60'
                   }`}
                 />
-                <span>Telão Fixo</span>
+                <span>Telão Fixo · 1/1</span>
               </button>
             )}
 
@@ -1005,7 +1005,7 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
                           }}
                           className="rounded-lg border border-rose-500/40 px-2.5 py-1.5 text-[11px] font-semibold text-rose-600 dark:text-rose-300 hover:bg-rose-500/10"
                         >
-                          Encerrar
+                          {transmissionTarget === 'fixed' ? 'Desconectar' : 'Encerrar'}
                         </button>
                       )}
                     </div>
@@ -1131,94 +1131,115 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
         </div>
       </header>
 
-      {/* Topic Navigation Strip below top bar matching photo */}
-      <div className="mx-auto w-full max-w-3xl px-4 sm:px-6 pt-4 pb-3">
-        <div className="flex items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={() => selectTopicIndexSafe(Math.max(0, currentTopicIndex - 1))}
-            disabled={currentTopicIndex === 0}
-            aria-label="Tópico anterior"
-            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-all ${
+      {/* Pinned Top-Center Reference Window + Fixed Slide Cursor ("Janela Congelada") */}
+      <div
+        className={`sticky top-[62px] sm:top-[66px] z-20 w-full transition-colors ${
+          isDark ? 'bg-[#070A0F]/95' : 'bg-[#FBF7EE]/95'
+        } backdrop-blur-md`}
+        data-testid="pulpit-pinned-slide-window"
+      >
+        <div className="mx-auto w-full max-w-3xl px-3 sm:px-6 pt-2.5 pb-2">
+          <div
+            className={`rounded-2xl border p-2.5 sm:p-3 shadow-md transition-colors space-y-2 ${
               isDark
-                ? 'bg-slate-800 text-slate-200 hover:bg-slate-700 disabled:opacity-30'
-                : 'bg-[#F3E9D2] text-[#7E5A11] hover:bg-[#EBDCB9] disabled:opacity-40'
+                ? 'border-amber-500/45 bg-[#0F1420] text-slate-100'
+                : 'border-[#EAE2D0] bg-white text-stone-900'
             }`}
           >
-            <ChevronLeft className="w-4 h-4" />
-          </button>
+            <div className="grid grid-cols-[120px_1fr] md:grid-cols-12 gap-2.5 md:gap-3 items-center">
+              <div className="md:col-span-5 overflow-hidden rounded-xl border border-current/15 bg-black/5 dark:bg-black/40">
+                <SlideCanvas
+                  compact
+                  respectSlideTheme
+                  aspectRatio={sermon.presentationAspect || '16:9'}
+                  sermonTitle={sermon.title}
+                  mainPassage={sermon.mainPassage}
+                  topics={sermon.topics}
+                  currentTopicIndex={currentTopicIndex}
+                  isBlackout={false}
+                  slideTheme={'noir'}
+                />
+              </div>
+              <div className="md:col-span-7 min-w-0 space-y-0.5 md:space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400 truncate">
+                    Slide {currentTopicIndex + 1} de {sermon.topics.length}
+                    <span className="hidden sm:inline"> · Janela Congelada</span>
+                  </span>
+                  <span className="hidden sm:inline text-[10px] font-mono opacity-60 shrink-0">
+                    Sincronizado
+                  </span>
+                </div>
+                <h3 className="font-display text-xs sm:text-sm font-bold truncate">
+                  {activeTopic.title}
+                </h3>
+                <p className="text-[11px] sm:text-xs font-serif opacity-80 line-clamp-1 md:line-clamp-2">
+                  {(
+                    notes[0] ||
+                    activeTopic.scriptureReference ||
+                    sermon.mainPassage ||
+                    'Acompanhe o slide e o esboço simultaneamente.'
+                  ).replace(/==/g, '')}
+                </p>
+              </div>
+            </div>
 
-          <div className="text-center min-w-0 flex-1">
+            {/* Fixed Centered Slide Cursor (always visible in the middle while scrolling) */}
             <div
-              className={`text-[11px] font-sans font-semibold uppercase tracking-widest ${
-                isDark ? 'text-slate-400' : 'text-stone-500'
+              data-testid="pulpit-fixed-slide-cursor"
+              className={`flex items-center justify-center gap-2.5 sm:gap-4 border-t pt-2 ${
+                isDark ? 'border-slate-800' : 'border-[#EFE8D6]'
               }`}
             >
-              TÓPICO {currentTopicIndex + 1} DE {sermon.topics.length}
-            </div>
-            <div
-              className={`mt-0.5 text-xs sm:text-sm font-medium truncate ${
-                isDark ? 'text-slate-200' : 'text-stone-700'
+            <button
+              type="button"
+              data-testid="pulpit-slide-prev-btn"
+              onClick={() => selectTopicIndexSafe(Math.max(0, currentTopicIndex - 1))}
+              disabled={currentTopicIndex === 0}
+              aria-label="Voltar um slide (Tópico anterior)"
+              title="Voltar um slide (←)"
+              className={`inline-flex h-9 items-center justify-center gap-1 rounded-full px-3 sm:px-3.5 text-xs font-bold transition-all active:scale-95 disabled:opacity-35 ${
+                isDark
+                  ? 'bg-slate-800 text-slate-100 hover:bg-slate-700'
+                  : 'bg-[#F3E9D2] text-[#7E5A11] hover:bg-[#EBDCB9]'
               }`}
             >
-              {nextTopic ? (
-                <>
-                  <span className="opacity-75">Próximo: </span>
-                  <span className="font-bold">{nextTopic.title}</span>
-                </>
-              ) : (
-                <span className="font-bold">Conclusão da Mensagem</span>
-              )}
-            </div>
-          </div>
+              <ChevronLeft className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">Voltar</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() =>
-              selectTopicIndexSafe(Math.min(sermon.topics.length - 1, currentTopicIndex + 1))
-            }
-            disabled={currentTopicIndex >= sermon.topics.length - 1}
-            aria-label="Próximo tópico"
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#F2C344] text-stone-950 shadow-sm hover:bg-[#E7B530] active:scale-95 disabled:opacity-40 transition-all"
-          >
-            <ChevronRight className="w-4 h-4" />
-          </button>
-        </div>
-      </div>
-
-      {/* Pinned Top-Center Reference Window ("Janela Congelada" - Slide + Esboço Juntos) */}
-      <div className="sticky top-14 z-20 mx-auto w-full max-w-3xl px-3 sm:px-6 py-1.5 pointer-events-none">
-        <div className={`pointer-events-auto rounded-2xl border p-2.5 shadow-md backdrop-blur-md transition-colors grid grid-cols-1 md:grid-cols-12 gap-3 items-center ${
-          isDark
-            ? 'border-amber-500/45 bg-[#0F1420]/95 text-slate-100'
-            : 'border-[#EAE2D0]/95 bg-white/95 text-stone-900'
-        }`}>
-          <div className="md:col-span-5 overflow-hidden rounded-xl border border-current/15 bg-black/5 dark:bg-black/40">
-            <SlideCanvas
-              compact
-              respectSlideTheme
-              aspectRatio={sermon.presentationAspect || '16:9'}
-              sermonTitle={sermon.title}
-              mainPassage={sermon.mainPassage}
-              topics={sermon.topics}
-              currentTopicIndex={currentTopicIndex}
-              isBlackout={false}
-              slideTheme={'noir'}
-            />
-          </div>
-          <div className="md:col-span-7 min-w-0 space-y-1">
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
-                Slide {currentTopicIndex + 1} de {sermon.topics.length} · Janela Congelada
-              </span>
-              <span className="text-[10px] font-mono opacity-60">Sincronizado</span>
+            <div className="min-w-[130px] sm:min-w-[180px] max-w-[260px] text-center">
+              <div
+                className={`text-[11px] font-mono font-bold uppercase tracking-wider tabular-nums ${
+                  isDark ? 'text-amber-300' : 'text-[#8C6413]'
+                }`}
+              >
+                Slide {currentTopicIndex + 1} / {sermon.topics.length}
+              </div>
+              <div
+                className={`text-[11px] truncate ${
+                  isDark ? 'text-slate-400' : 'text-stone-500'
+                }`}
+              >
+                {nextTopic ? `Próximo: ${nextTopic.title}` : 'Conclusão da Mensagem'}
+              </div>
             </div>
-            <h3 className="font-display text-xs sm:text-sm font-bold truncate">
-              {activeTopic.title}
-            </h3>
-            <p className="text-xs font-serif opacity-80 line-clamp-2">
-              {notes[0] || activeTopic.scriptureReference || sermon.mainPassage || 'Acompanhe o slide e o esboço simultaneamente.'}
-            </p>
+
+            <button
+              type="button"
+              data-testid="pulpit-slide-next-btn"
+              onClick={() =>
+                selectTopicIndexSafe(Math.min(sermon.topics.length - 1, currentTopicIndex + 1))
+              }
+              disabled={currentTopicIndex >= sermon.topics.length - 1}
+              aria-label="Avançar um slide (Próximo tópico)"
+              title="Avançar um slide (→)"
+              className="inline-flex h-9 items-center justify-center gap-1 rounded-full bg-[#F2C344] px-3 sm:px-3.5 text-xs font-bold text-stone-950 shadow-sm hover:bg-[#E7B530] active:scale-95 disabled:opacity-35 transition-all"
+            >
+              <span className="hidden sm:inline">Avançar</span>
+              <ChevronRight className="w-4 h-4 shrink-0" />
+            </button>
+            </div>
           </div>
         </div>
       </div>

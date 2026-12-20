@@ -213,3 +213,110 @@ export function createBackgroundAssetFromUrl(url: string, name?: string): SlideB
     updatedAt: nowIso,
   };
 }
+
+const compressedProjectionBgCache = new Map<string, string>();
+const inflightProjectionBgCache = new Map<string, Promise<string | null>>();
+
+function fastProjectionBgKey(dataUrl: string, targetMaxLength: number): string {
+  let hash = 0x811c9dc5;
+  const step = Math.max(1, Math.floor(dataUrl.length / 2048));
+  for (let i = 0; i < dataUrl.length; i += step) {
+    hash ^= dataUrl.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${targetMaxLength}:${dataUrl.length}:${(hash >>> 0).toString(36)}`;
+}
+
+/**
+ * Ensures any inline `data:image/...` background fits within Firestore's per-field
+ * 215 KB limit for live `liveSlideBg` delivery without dropping the image.
+ * Results are cached in memory by fast hash so repeated slide jumps cost 0 ms.
+ */
+export async function compressDataUrlForProjection(
+  rawUrl: string,
+  targetMaxLength = 195_000
+): Promise<string | null> {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || trimmed === 'none' || trimmed === 'solid') return null;
+  if (!trimmed.startsWith('data:image/')) {
+    return trimmed.length <= 215_000 ? trimmed : null;
+  }
+  if (trimmed.length <= Math.min(targetMaxLength, 210_000)) {
+    return trimmed;
+  }
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return null;
+  }
+
+  const cacheKey = fastProjectionBgKey(trimmed, targetMaxLength);
+  const cached = compressedProjectionBgCache.get(cacheKey);
+  if (cached) {
+    compressedProjectionBgCache.delete(cacheKey);
+    compressedProjectionBgCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  const inflight = inflightProjectionBgCache.get(cacheKey);
+  if (inflight) {
+    return inflight;
+  }
+
+  const work = (async (): Promise<string | null> => {
+    try {
+      const img = await loadImageElement(trimmed);
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+
+      const dimensionSteps = [
+        { maxW: 1280, maxH: 720 },
+        { maxW: 1024, maxH: 576 },
+        { maxW: 854, maxH: 480 },
+        { maxW: 640, maxH: 360 },
+      ];
+      const qualitySteps = [0.76, 0.62, 0.48, 0.36];
+      let best = '';
+
+      outer: for (const dims of dimensionSteps) {
+        const ratio = Math.min(dims.maxW / img.width, dims.maxH / img.height, 1);
+        const width = Math.max(1, Math.round(img.width * ratio));
+        const height = Math.max(1, Math.round(img.height * ratio));
+        canvas.width = width;
+        canvas.height = height;
+        ctx.clearRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+
+        for (const mime of ['image/webp', 'image/jpeg']) {
+          for (const quality of qualitySteps) {
+            const candidate = canvas.toDataURL(mime, quality);
+            if (!best || candidate.length < best.length) {
+              best = candidate;
+            }
+            if (candidate.length <= targetMaxLength) {
+              best = candidate;
+              break outer;
+            }
+          }
+        }
+      }
+
+      if (best && best.length <= 215_000) {
+        compressedProjectionBgCache.set(cacheKey, best);
+        if (compressedProjectionBgCache.size > 60) {
+          const oldest = compressedProjectionBgCache.keys().next().value;
+          if (oldest) compressedProjectionBgCache.delete(oldest);
+        }
+        return best;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      inflightProjectionBgCache.delete(cacheKey);
+    }
+  })();
+
+  inflightProjectionBgCache.set(cacheKey, work);
+  return work;
+}
+

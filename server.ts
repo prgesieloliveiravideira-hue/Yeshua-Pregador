@@ -151,6 +151,33 @@ async function startServer() {
     return res.sendFile(targetPath);
   });
 
+  const presetBgFileMap: Record<string, string> = {
+    cinematic: 'slide_bg_cinematic_1796850931956.jpg',
+    airy: 'slide_bg_airy_1796850931661.jpg',
+    dramatic: 'slide_bg_dramatic_1796850931882.jpg',
+    documentary: 'slide_bg_documentary_1796850932255.jpg',
+    minimal: 'slide_bg_minimal_1796850933307.jpg',
+    horizon: 'slide_bg_horizon_1796850933517.jpg',
+  };
+  const presetBgDir = path.resolve(__dirname, 'src', 'assets', 'images');
+
+  app.get('/api/projection/preset-bg/:preset', (req, res) => {
+    const presetKey = String(req.params.preset || '').trim().toLowerCase();
+    const fileName = presetBgFileMap[presetKey];
+    if (!fileName) {
+      return res.status(404).json({ ok: false, error: 'Imagem de tema não encontrada.' });
+    }
+    const targetPath = path.resolve(presetBgDir, fileName);
+    if (!targetPath.startsWith(presetBgDir + path.sep) || !fs.existsSync(targetPath)) {
+      return res.status(404).json({ ok: false, error: 'Arquivo de tema não encontrado.' });
+    }
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=604800');
+    return res.sendFile(targetPath);
+  });
+
   app.use(express.json({ limit: '80mb' }));
 
   // Health check endpoint
@@ -385,9 +412,24 @@ async function startServer() {
       storageBucket: rawFirebaseConfig.storageBucket,
       messagingSenderId: rawFirebaseConfig.messagingSenderId,
     };
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
+    const rawProto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim() || 'https';
+    const envAppUrl = String(process.env.APP_URL || '').trim();
+    const headerOrigin = rawHost ? `${rawProto}://${rawHost}` : '';
+    let appOrigin = /^ais-(dev|pre)-/i.test(rawHost) ? headerOrigin : envAppUrl || headerOrigin;
+    try {
+      const parsed = new URL(appOrigin);
+      if (parsed.hostname.toLowerCase().startsWith('ais-dev-')) {
+        parsed.hostname = `ais-pre-${parsed.hostname.slice('ais-dev-'.length)}`;
+      }
+      appOrigin = `${parsed.protocol}//${parsed.host}`;
+    } catch {
+      // keep raw
+    }
     const html = buildStandaloneTelaoHtml({
       initialCode: code,
       autoConnectInitialCode,
+      appOrigin,
       firebaseConfig,
     });
     const fileName = isFixedChurchCode(code)

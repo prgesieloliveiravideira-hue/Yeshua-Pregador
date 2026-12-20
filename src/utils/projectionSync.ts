@@ -164,6 +164,12 @@ export function generateLocalHostId(): string {
   return `host_${randomPart}`.slice(0, 48);
 }
 
+export interface SanitizedProjectionRoomResult {
+  payload: Record<string, unknown>;
+  hadIndexDependentTrim: boolean;
+  strippedInlineTopicIndices: number[];
+}
+
 export function sanitizeProjectionRoomForFirestoreDetailed(
   input: {
     code: string;
@@ -177,9 +183,10 @@ export function sanitizeProjectionRoomForFirestoreDetailed(
     activeDeviceId?: string;
     controllerOnline?: boolean;
     waitingBackgroundUrl?: string;
+    syncSeq?: number;
   },
   timestamps: { createdAt: unknown; updatedAt: unknown }
-): { payload: Record<string, unknown>; hadIndexDependentTrim: boolean } {
+): SanitizedProjectionRoomResult {
   const code = String(input.code || '').trim();
   if (!ROOM_CODE_PATTERN.test(code)) {
     throw new Error(`Código de sala inválido para Firestore: ${code}`);
@@ -188,6 +195,21 @@ export function sanitizeProjectionRoomForFirestoreDetailed(
   const rawTopics = Array.isArray(input.sermon?.topics)
     ? input.sermon.topics.slice(0, 50)
     : [];
+  const strippedSet = new Set<number>();
+  let hadIndexDependentTrim = false;
+
+  // 0. Detect any raw topic/slide background that exceeded the 215 KB Firestore field limit
+  // and was therefore omitted by sanitizeTopic so the host can send a compressed `liveSlideBg`.
+  for (let i = 0; i < rawTopics.length; i++) {
+    const rawTopic = rawTopics[i];
+    const rawBg = String(
+      rawTopic?.customBackgroundUrl ?? rawTopic?.slide?.customBackgroundUrl ?? ''
+    ).trim();
+    if (rawBg && rawBg.startsWith('data:') && rawBg.length > 215_000) {
+      strippedSet.add(i);
+    }
+  }
+
   const sanitizedTopics = rawTopics.map((t, idx) =>
     sanitizeTopic(t, idx, { omitNotes: true })
   );
@@ -223,40 +245,103 @@ export function sanitizeProjectionRoomForFirestoreDetailed(
     ...(typeof input.waitingBackgroundUrl === 'string' && input.waitingBackgroundUrl.trim()
       ? { waitingBackgroundUrl: clampString(input.waitingBackgroundUrl.trim(), 500, '') }
       : {}),
+    ...(typeof input.syncSeq === 'number' && Number.isFinite(input.syncSeq) && input.syncSeq >= 0
+      ? { syncSeq: Math.floor(input.syncSeq) }
+      : {}),
     createdAt: timestamps.createdAt,
     updatedAt: timestamps.updatedAt,
   });
 
-  // Ensure inline custom backgrounds never cause Firestore's 1 MiB document limit to fail
+  // Ensure inline custom backgrounds never bloat initial Firestore publish or exceed 1 MiB limit.
+  // Keep initial payload fast (<= 240 KB target when non-active inline data URIs exist) and
+  // deliver distant slide data URIs on-demand via `liveSlideBg` in delta updates.
   const workingTopics = sanitizedTopics;
-  const maxRoomBytes = 820_000;
-  let hadIndexDependentTrim = false;
-  if (estimateUtf8Bytes(workingTopics) > maxRoomBytes) {
-    // 1. Deduplicate identical topic/slide inline dataUrls and strip non-active dataUrl backgrounds
+  const topicByteSizes = workingTopics.map((t) => estimateUtf8Bytes(t));
+  let totalTopicBytes = topicByteSizes.reduce((sum, n) => sum + n, 2);
+  const fastInitialBytes = 240_000;
+  const hardMaxRoomBytes = 820_000;
+
+  if (totalTopicBytes > fastInitialBytes) {
+    // 1. Deduplicate identical topic/slide inline dataUrls first (zero visual loss)
     for (let i = 0; i < workingTopics.length; i++) {
       const t = workingTopics[i];
       const slideObj =
         t.slide && typeof t.slide === 'object' ? (t.slide as Record<string, unknown>) : null;
-      if (slideObj && typeof t.customBackgroundUrl === 'string' && typeof slideObj.customBackgroundUrl === 'string') {
+      if (
+        slideObj &&
+        typeof t.customBackgroundUrl === 'string' &&
+        typeof slideObj.customBackgroundUrl === 'string'
+      ) {
+        totalTopicBytes -= estimateUtf8Bytes(t.customBackgroundUrl) + 24;
         delete t.customBackgroundUrl;
       }
-      if (i !== safeCurrentIdx) {
-        if (typeof t.customBackgroundUrl === 'string' && t.customBackgroundUrl.startsWith('data:')) {
-          delete t.customBackgroundUrl;
-          hadIndexDependentTrim = true;
-        }
-        if (slideObj && typeof slideObj.customBackgroundUrl === 'string' && slideObj.customBackgroundUrl.startsWith('data:')) {
-          delete slideObj.customBackgroundUrl;
-          hadIndexDependentTrim = true;
-        }
+    }
+  }
+
+  if (totalTopicBytes > fastInitialBytes) {
+    // 2. Strip inline data: backgrounds from non-priority slides (keep active + next slide)
+    for (let i = 0; i < workingTopics.length; i++) {
+      if (i === safeCurrentIdx || i === safeCurrentIdx + 1) continue;
+      const t = workingTopics[i];
+      const slideObj =
+        t.slide && typeof t.slide === 'object' ? (t.slide as Record<string, unknown>) : null;
+      let strippedHere = false;
+      if (typeof t.customBackgroundUrl === 'string' && t.customBackgroundUrl.startsWith('data:')) {
+        totalTopicBytes -= estimateUtf8Bytes(t.customBackgroundUrl) + 24;
+        delete t.customBackgroundUrl;
+        strippedHere = true;
       }
-      if (estimateUtf8Bytes(workingTopics) <= maxRoomBytes) break;
+      if (
+        slideObj &&
+        typeof slideObj.customBackgroundUrl === 'string' &&
+        slideObj.customBackgroundUrl.startsWith('data:')
+      ) {
+        totalTopicBytes -= estimateUtf8Bytes(slideObj.customBackgroundUrl) + 24;
+        delete slideObj.customBackgroundUrl;
+        strippedHere = true;
+      }
+      if (strippedHere) {
+        hadIndexDependentTrim = true;
+        strippedSet.add(i);
+      }
+      if (totalTopicBytes <= fastInitialBytes) break;
+    }
+  }
+
+  if (totalTopicBytes > hardMaxRoomBytes) {
+    // 3. Last-resort guard: if even next slide's inline data URI exceeds hard doc limit, keep only active
+    for (const i of [safeCurrentIdx + 1, safeCurrentIdx]) {
+      const t = workingTopics[i];
+      if (!t) continue;
+      const slideObj =
+        t.slide && typeof t.slide === 'object' ? (t.slide as Record<string, unknown>) : null;
+      let strippedHere = false;
+      if (typeof t.customBackgroundUrl === 'string' && t.customBackgroundUrl.startsWith('data:')) {
+        totalTopicBytes -= estimateUtf8Bytes(t.customBackgroundUrl) + 24;
+        delete t.customBackgroundUrl;
+        strippedHere = true;
+      }
+      if (
+        slideObj &&
+        typeof slideObj.customBackgroundUrl === 'string' &&
+        slideObj.customBackgroundUrl.startsWith('data:')
+      ) {
+        totalTopicBytes -= estimateUtf8Bytes(slideObj.customBackgroundUrl) + 24;
+        delete slideObj.customBackgroundUrl;
+        strippedHere = true;
+      }
+      if (strippedHere) {
+        hadIndexDependentTrim = true;
+        strippedSet.add(i);
+      }
+      if (totalTopicBytes <= hardMaxRoomBytes) break;
     }
   }
 
   return {
     payload: buildPayload(workingTopics),
     hadIndexDependentTrim,
+    strippedInlineTopicIndices: Array.from(strippedSet),
   };
 }
 
@@ -315,6 +400,26 @@ export function firestoreDocToProjectionRoom(
     typeof data.currentTopicIndex === 'number' && Number.isFinite(data.currentTopicIndex)
       ? Math.floor(data.currentTopicIndex)
       : 0;
+  const safeCurrentIdx = Math.min(Math.max(0, rawIdx), maxIdx);
+
+  const liveBg =
+    typeof data.liveSlideBg === 'string' && data.liveSlideBg.trim()
+      ? data.liveSlideBg.trim()
+      : '';
+  const liveBgIdx =
+    typeof data.liveSlideBgIndex === 'number' && Number.isFinite(data.liveSlideBgIndex)
+      ? Math.floor(data.liveSlideBgIndex)
+      : -1;
+  if (liveBg && liveBgIdx === safeCurrentIdx && topics[safeCurrentIdx]) {
+    const targetTopic = topics[safeCurrentIdx];
+    topics[safeCurrentIdx] = {
+      ...targetTopic,
+      customBackgroundUrl: liveBg,
+      ...(targetTopic.slide
+        ? { slide: { ...targetTopic.slide, customBackgroundUrl: liveBg } }
+        : {}),
+    };
+  }
 
   return {
     code: data.code,
@@ -325,7 +430,7 @@ export function firestoreDocToProjectionRoom(
         : 'Mensagem no Púlpito',
     mainPassage: typeof data.mainPassage === 'string' ? data.mainPassage : '',
     topics,
-    currentTopicIndex: Math.min(Math.max(0, rawIdx), maxIdx),
+    currentTopicIndex: safeCurrentIdx,
     isBlackout: Boolean(data.isBlackout),
     slideTheme: normalizeSlideTheme(data.slideTheme),
     presentationAspect: normalizeSlideAspectRatio(data.presentationAspect),
@@ -343,6 +448,9 @@ export function firestoreDocToProjectionRoom(
       : {}),
     ...(typeof data.waitingBackgroundUrl === 'string' && data.waitingBackgroundUrl.trim()
       ? { waitingBackgroundUrl: data.waitingBackgroundUrl.trim() }
+      : {}),
+    ...(typeof data.syncSeq === 'number' && Number.isFinite(data.syncSeq) && data.syncSeq >= 0
+      ? { syncSeq: Math.floor(data.syncSeq) }
       : {}),
     updatedAt: extractTimestampMs(data.updatedAt),
   };
@@ -364,6 +472,9 @@ const PROJECTION_ROOM_ALLOWED_KEYS = new Set([
   'activeDeviceId',
   'controllerOnline',
   'waitingBackgroundUrl',
+  'syncSeq',
+  'liveSlideBg',
+  'liveSlideBgIndex',
   'createdAt',
   'updatedAt',
 ]);

@@ -15,6 +15,7 @@ import {
   pickFreshRoomCode,
   resolvePublicReceiverOrigin,
   sanitizeProjectionRoomForFirestore,
+  sanitizeProjectionRoomForFirestoreDetailed,
 } from './projectionSync';
 import { buildStandaloneTelaoHtml } from './standaloneTelaoHtml';
 import type { Sermon } from '../types';
@@ -414,6 +415,179 @@ describe('projectionSync cross-email link & Firestore room helpers', () => {
     assert.match(standaloneFixedHtml, /const autoConnectInitialCode = true;/);
     assert.match(standaloneFixedHtml, /id="waiting-box"/);
   });
+
+  it('compacts distant inline data URLs above 240 KB, emits syncSeq/waitingBackgroundUrl, and restores liveSlideBg on active slide', () => {
+    const bg0 = `data:image/jpeg;base64,${'A'.repeat(110_000)}`;
+    const bg1 = `data:image/jpeg;base64,${'B'.repeat(110_000)}`;
+    const bg2 = `data:image/jpeg;base64,${'C'.repeat(110_000)}`;
+    const heavySermon: Sermon = {
+      id: 'sermon-heavy-compaction',
+      title: 'Culto de Avivamento',
+      theme: 'Fé',
+      mainPassage: 'Atos 1:8',
+      targetTotalMinutes: 30,
+      createdAt: '2026-12-18',
+      updatedAt: '2026-12-18',
+      topics: [
+        { id: 't0', order: 1, title: 'Slide 1', targetMinutes: 10, notes: [], customBackgroundUrl: bg0 },
+        { id: 't1', order: 2, title: 'Slide 2', targetMinutes: 10, notes: [], customBackgroundUrl: bg1 },
+        {
+          id: 't2',
+          order: 3,
+          title: 'Slide 3',
+          targetMinutes: 10,
+          notes: [],
+          customBackgroundUrl: bg2,
+          slide: {
+            topicId: 't2',
+            layout: 'hero',
+            theme: 'noir',
+            headline: 'Slide 3',
+            keyPoints: [],
+            customBackgroundUrl: bg2,
+          },
+        },
+      ],
+    };
+
+    const result = sanitizeProjectionRoomForFirestoreDetailed(
+      {
+        code: 'FIXO_IgrejaLocal1',
+        hostUid: 'host_igreja_local_12345',
+        sermon: heavySermon,
+        currentTopicIndex: 0,
+        isBlackout: false,
+        slideTheme: 'noir',
+        customVerseSlide: null,
+        waitingBackgroundUrl: 'https://storage.googleapis.com/church-waiting/culto.jpg',
+        syncSeq: 7,
+      },
+      { createdAt: 'C', updatedAt: 'U' }
+    );
+
+    assert.equal(result.hadIndexDependentTrim, true);
+    assert.ok(result.strippedInlineTopicIndices.includes(2));
+    assert.equal(result.payload.syncSeq, 7);
+    assert.equal(
+      result.payload.waitingBackgroundUrl,
+      'https://storage.googleapis.com/church-waiting/culto.jpg'
+    );
+
+    const topics = result.payload.topics as Array<{ customBackgroundUrl?: string; slide?: { customBackgroundUrl?: string } }>;
+    // Active + next slide retain their backgrounds while distant slide 2 is stripped
+    assert.equal(topics[0].customBackgroundUrl, bg0);
+    assert.equal(topics[1].customBackgroundUrl, bg1);
+    assert.equal(topics[2].customBackgroundUrl, undefined);
+    assert.equal(topics[2].slide?.customBackgroundUrl, undefined);
+
+    // Restoring slide 2 with matching liveSlideBg + liveSlideBgIndex=2 recovers the stripped background
+    const restoredWithLiveBg = firestoreDocToProjectionRoom({
+      ...result.payload,
+      currentTopicIndex: 2,
+      liveSlideBg: bg2,
+      liveSlideBgIndex: 2,
+      updatedAt: { toMillis: () => 1700000999000 },
+    });
+    assert.ok(restoredWithLiveBg);
+    assert.equal(restoredWithLiveBg?.topics[2].customBackgroundUrl, bg2);
+    assert.equal(restoredWithLiveBg?.topics[2].slide?.customBackgroundUrl, bg2);
+    assert.equal(restoredWithLiveBg?.syncSeq, 7);
+    assert.equal(
+      restoredWithLiveBg?.waitingBackgroundUrl,
+      'https://storage.googleapis.com/church-waiting/culto.jpg'
+    );
+
+    // Non-matching liveSlideBgIndex must NOT overwrite another slide
+    const restoredWrongIdx = firestoreDocToProjectionRoom({
+      ...result.payload,
+      currentTopicIndex: 0,
+      liveSlideBg: bg2,
+      liveSlideBgIndex: 2,
+      updatedAt: { toMillis: () => 1700000999000 },
+    });
+    assert.equal(restoredWrongIdx?.topics[0].customBackgroundUrl, bg0);
+  });
+
+  it('tracks oversized (>215 KB) inline slide images in strippedInlineTopicIndices so host ships compressed liveSlideBg', () => {
+    const oversizedBg = `data:image/jpeg;base64,${'X'.repeat(240_000)}`;
+    const sermon: Sermon = {
+      id: 'sermon-oversized-img',
+      title: 'Slide Pesado Importado',
+      theme: 'PowerPoint',
+      mainPassage: 'João 1:1',
+      targetTotalMinutes: 30,
+      createdAt: '2026-12-18',
+      updatedAt: '2026-12-18',
+      topics: [
+        {
+          id: 't0',
+          order: 1,
+          title: 'Capa Original',
+          targetMinutes: 5,
+          notes: [],
+          customBackgroundUrl: oversizedBg,
+          slide: {
+            topicId: 't0',
+            layout: 'hero',
+            theme: 'noir',
+            headline: '',
+            keyPoints: [],
+            visualStyle: 'original',
+            preserveOriginalVisual: true,
+            customBackgroundUrl: oversizedBg,
+          },
+        },
+      ],
+    };
+
+    const result = sanitizeProjectionRoomForFirestoreDetailed(
+      {
+        code: 'FIXO_IgrejaLocal1',
+        hostUid: 'host_igreja_local_12345',
+        sermon,
+        currentTopicIndex: 0,
+        isBlackout: false,
+        slideTheme: 'noir',
+        customVerseSlide: null,
+      },
+      { createdAt: 'C', updatedAt: 'U' }
+    );
+
+    assert.ok(result.strippedInlineTopicIndices.includes(0));
+    const topics = result.payload.topics as Array<{ customBackgroundUrl?: string; slide?: { customBackgroundUrl?: string } }>;
+    // Raw >215 KB URI is safely kept out of topics while index 0 is flagged for compressed liveSlideBg
+    assert.equal(topics[0].customBackgroundUrl, undefined);
+    assert.equal(topics[0].slide?.customBackgroundUrl, undefined);
+  });
+
+  it('wires preset backgrounds, appOrigin resolution, and matching WS/BC protocols into standalone Telão HTML', () => {
+    const html = buildStandaloneTelaoHtml({
+      initialCode: 'FIXO_IgrejaLocal1',
+      autoConnectInitialCode: true,
+      appOrigin: 'https://ais-pre-example.us-east1.run.app/',
+      firebaseConfig: {
+        projectId: 'studied-vortex-pbcxw',
+        appId: '1:123:web:abc',
+        apiKey: 'AIzaTestKey',
+        authDomain: 'studied-vortex-pbcxw.firebaseapp.com',
+        firestoreDatabaseId: 'ai-studio-db-test',
+      },
+    });
+
+    assert.match(html, /const appOrigin = "https:\/\/ais-pre-example\.us-east1\.run\.app";/);
+    assert.ok(html.includes('/^(data:|blob:|https?:\\/\\/)/i.test(trimmed)'));
+    assert.match(html, /\/api\/projection\/preset-bg\/cinematic/);
+    assert.match(html, /\/api\/projection\/preset-bg\/airy/);
+    assert.match(html, /function resolvePresetBgUrl\(preset, visualStyle\)/);
+    assert.match(html, /function resolveAssetUrl\(rawUrl\)/);
+    assert.match(html, /type: 'session:join'/);
+    assert.match(html, /msg\.type === 'session:state'/);
+    assert.match(html, /msg\.type === 'session:delta'/);
+    assert.match(html, /session:request-state/);
+    assert.match(html, /lastAppliedTransport !== 'firestore'/);
+    assert.doesNotMatch(html, /type: 'display:join'/);
+  });
 });
+
 
 

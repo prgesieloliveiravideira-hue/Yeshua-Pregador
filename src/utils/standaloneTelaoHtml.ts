@@ -13,10 +13,12 @@ export interface StandaloneTelaoFirebaseConfig {
 export function buildStandaloneTelaoHtml(options: {
   initialCode?: string;
   autoConnectInitialCode?: boolean;
+  appOrigin?: string;
   firebaseConfig: StandaloneTelaoFirebaseConfig;
 }): string {
   const safeCode = normalizeProjectionCode(options.initialCode || '');
   const autoConnectFlag = Boolean(options.autoConnectInitialCode);
+  const safeAppOrigin = String(options.appOrigin || '').trim().replace(/\/+$/, '');
 
   const safeConfigJson = JSON.stringify({
     apiKey: options.firebaseConfig.apiKey,
@@ -32,6 +34,7 @@ export function buildStandaloneTelaoHtml(options: {
   ).replace(/</g, '\\u003c');
 
   const safeInitialCodeJson = JSON.stringify(safeCode).replace(/</g, '\\u003c');
+  const safeAppOriginJson = JSON.stringify(safeAppOrigin).replace(/</g, '\\u003c');
 
   return `<!doctype html>
 <html lang="pt-BR">
@@ -186,7 +189,7 @@ export function buildStandaloneTelaoHtml(options: {
         flex-direction: column;
         justify-content: space-between;
         padding: clamp(24px, 4.2vh, 58px) clamp(24px, 4.8vw, 68px);
-        transition: background 0.12s ease;
+        transition: none;
         overflow: hidden;
       }
       .stage-root.ratio-4-3 { aspect-ratio: 4 / 3; width: auto; height: 100vh; max-width: 100vw; }
@@ -515,6 +518,7 @@ export function buildStandaloneTelaoHtml(options: {
       const databaseId = ${safeDbIdJson};
       const initialCode = ${safeInitialCodeJson};
       const autoConnectInitialCode = ${autoConnectFlag};
+      const appOrigin = ${safeAppOriginJson};
 
       const app = initializeApp(firebaseConfig);
       const db = getFirestore(app, databaseId);
@@ -542,24 +546,92 @@ export function buildStandaloneTelaoHtml(options: {
       const unlockAudioBtn = document.getElementById('unlock-audio-btn');
 
       let unsub = null;
+      let wsConn = null;
+      let wsReconnectTimer = null;
+      let bcChannel = null;
+      let activeRoomCode = '';
+      let lastAppliedState = null;
+      let lastAppliedTransport = '';
+      let lastFastTransportAt = 0;
       let loadedAudioUrl = '';
       let lastBgSrc = '';
-      const preloadedBgUrls = new Set();
+      let activeFallbackBgSrc = '';
+      const preloadedBgCache = new Map();
+      const isHttpOrigin = window.location.protocol === 'http:' || window.location.protocol === 'https:';
+      const DEFAULT_BIBLE_BG_PATH = '/assets/aistudio/Gemini_Generated_Image_7l3dsm7l3dsm7l3d_2058cbf8.jpeg';
+      const PRESET_BG_PATHS = {
+        cinematic: '/api/projection/preset-bg/cinematic',
+        airy: '/api/projection/preset-bg/airy',
+        dramatic: '/api/projection/preset-bg/dramatic',
+        documentary: '/api/projection/preset-bg/documentary',
+        minimal: '/api/projection/preset-bg/minimal',
+        horizon: '/api/projection/preset-bg/horizon',
+      };
+
+      function resolveAssetUrl(rawUrl) {
+        const trimmed = String(rawUrl || '').trim();
+        if (!trimmed || trimmed === 'none' || trimmed === 'solid') return '';
+        if (/^(data:|blob:|https?:\\/\\/)/i.test(trimmed)) return trimmed;
+        if (trimmed.startsWith('/')) {
+          if (isHttpOrigin) return trimmed;
+          return appOrigin ? (appOrigin + trimmed) : trimmed;
+        }
+        return trimmed;
+      }
+
+      function resolvePresetBgUrl(preset, visualStyle) {
+        if (preset && PRESET_BG_PATHS[preset]) {
+          return resolveAssetUrl(PRESET_BG_PATHS[preset]);
+        }
+        if (visualStyle === 'airy') return resolveAssetUrl(PRESET_BG_PATHS.airy);
+        if (visualStyle === 'dramatic') return resolveAssetUrl(PRESET_BG_PATHS.dramatic);
+        if (visualStyle === 'documentary') return resolveAssetUrl(PRESET_BG_PATHS.documentary);
+        if (visualStyle === 'minimal_editorial') return resolveAssetUrl(PRESET_BG_PATHS.minimal);
+        if (visualStyle === 'cinematic') return resolveAssetUrl(PRESET_BG_PATHS.cinematic);
+        return '';
+      }
+
+      function retainDecodedBg(url) {
+        const resolved = resolveAssetUrl(url);
+        if (!resolved) return;
+        const existing = preloadedBgCache.get(resolved);
+        if (existing) {
+          preloadedBgCache.delete(resolved);
+          preloadedBgCache.set(resolved, existing);
+          return;
+        }
+        const preImg = new Image();
+        preImg.referrerPolicy = 'no-referrer';
+        preImg.decoding = 'async';
+        preImg.src = resolved;
+        if (typeof preImg.decode === 'function') {
+          preImg.decode().catch(() => {});
+        }
+        preloadedBgCache.set(resolved, preImg);
+        if (preloadedBgCache.size > 60) {
+          const oldest = preloadedBgCache.keys().next().value;
+          if (oldest) preloadedBgCache.delete(oldest);
+        }
+      }
 
       function preloadAdjacentSlideImages(topics, activeIdx) {
         if (!Array.isArray(topics)) return;
-        const candidates = [activeIdx + 1, activeIdx + 2, activeIdx - 1];
+        const candidates = [activeIdx + 1, activeIdx + 2, activeIdx + 3, activeIdx - 1];
         for (const cIdx of candidates) {
           if (cIdx < 0 || cIdx >= topics.length || cIdx === activeIdx) continue;
           const t = topics[cIdx];
           const emb = (t && t.slide) || {};
-          const bg = String(emb.customBackgroundUrl || (t && t.customBackgroundUrl) || '').trim();
-          if (bg && bg !== 'none' && bg !== 'solid' && !preloadedBgUrls.has(bg)) {
-            preloadedBgUrls.add(bg);
-            const preImg = new Image();
-            preImg.referrerPolicy = 'no-referrer';
-            preImg.src = bg;
+          const rawCustom = String(emb.customBackgroundUrl || (t && t.customBackgroundUrl) || '').trim();
+          const isOrig = Boolean(emb.preserveOriginalVisual || emb.visualStyle === 'original');
+          if (rawCustom && rawCustom !== 'none' && rawCustom !== 'solid') {
+            retainDecodedBg(rawCustom);
+          } else if (!isOrig && rawCustom !== 'none' && rawCustom !== 'solid') {
+            const presetUrl = resolvePresetBgUrl(emb.backgroundPreset, emb.visualStyle);
+            if (presetUrl) retainDecodedBg(presetUrl);
           }
+        }
+        if (isHttpOrigin || appOrigin) {
+          retainDecodedBg(resolveAssetUrl(DEFAULT_BIBLE_BG_PATH));
         }
       }
 
@@ -636,6 +708,14 @@ export function buildStandaloneTelaoHtml(options: {
       }
 
       slideBgImg.onerror = () => {
+        if (activeFallbackBgSrc && lastBgSrc !== activeFallbackBgSrc) {
+          const fallback = activeFallbackBgSrc;
+          activeFallbackBgSrc = '';
+          lastBgSrc = fallback;
+          slideBgImg.src = fallback;
+          slideBgImg.classList.remove('hidden');
+          return;
+        }
         slideBgImg.classList.add('hidden');
         slideBgScrim.classList.add('hidden');
       };
@@ -685,7 +765,49 @@ export function buildStandaloneTelaoHtml(options: {
         }
       }
 
-      function renderRoom(data) {
+      function extractUpdatedAtMs(val) {
+        if (typeof val === 'number' && Number.isFinite(val)) return val;
+        if (val && typeof val === 'object') {
+          if (typeof val.toMillis === 'function') return val.toMillis();
+          if (typeof val.seconds === 'number') return val.seconds * 1000;
+        }
+        return Date.now();
+      }
+
+      function shouldAcceptStandaloneState(data, transport) {
+        if (!data) return false;
+        if (transport === 'bc' || transport === 'ws') {
+          lastFastTransportAt = Date.now();
+        }
+        if (!lastAppliedState) return true;
+        if (data.sermonId === 'waiting-fixed' && lastAppliedState.sermonId !== 'waiting-fixed') {
+          return false;
+        }
+        if (lastAppliedState.sermonId === 'waiting-fixed' && data.sermonId !== 'waiting-fixed') {
+          return true;
+        }
+        const incSeq = typeof data.syncSeq === 'number' && Number.isFinite(data.syncSeq) ? data.syncSeq : undefined;
+        const curSeq = typeof lastAppliedState.syncSeq === 'number' && Number.isFinite(lastAppliedState.syncSeq) ? lastAppliedState.syncSeq : undefined;
+        const sameDevice = !lastAppliedState.activeDeviceId || !data.activeDeviceId || lastAppliedState.activeDeviceId === data.activeDeviceId;
+        const incTs = extractUpdatedAtMs(data.updatedAt);
+        const curTs = extractUpdatedAtMs(lastAppliedState.updatedAt);
+        const isSessionRestart = incSeq !== undefined && curSeq !== undefined && incSeq <= 2 && curSeq > 2 && incTs > curTs + 2500;
+        if (incSeq !== undefined && curSeq !== undefined && lastAppliedState.sermonId === data.sermonId && sameDevice && !isSessionRestart) {
+          if (incSeq < curSeq) return false;
+          if (incSeq > curSeq) return true;
+        } else if (transport === 'firestore') {
+          const sinceFast = Date.now() - lastFastTransportAt;
+          if (sinceFast >= 0 && sinceFast < 1800 && lastAppliedState.sermonId === data.sermonId) {
+            if (incTs <= curTs + 2500) return false;
+          }
+        }
+        return true;
+      }
+
+      function renderRoom(data, transport = 'firestore') {
+        if (!shouldAcceptStandaloneState(data, transport)) return;
+        lastAppliedState = data;
+        lastAppliedTransport = transport;
         pairingView.classList.add('hidden');
         stageBackdrop.classList.remove('hidden');
         syncTelaoAudio(data && data.audioState ? data.audioState : null);
@@ -736,10 +858,27 @@ export function buildStandaloneTelaoHtml(options: {
         slideBody.classList.toggle('hidden', isBlackout);
         barRoom.textContent = isFixedCode(data.code || '') ? 'Telão Fixo da Igreja' : ('Sala ' + (data.code || ''));
 
-        const customBg = String(embedded.customBackgroundUrl || (topic && topic.customBackgroundUrl) || '').trim();
-        const hasImageBg = Boolean(!isBlackout && (hasCustomVerse || (customBg && customBg !== 'none' && customBg !== 'solid')));
+        const liveBg = (typeof data.liveSlideBg === 'string' && data.liveSlideBg.trim()) ? data.liveSlideBg.trim() : '';
+        const liveBgIdx = (typeof data.liveSlideBgIndex === 'number' && Number.isFinite(data.liveSlideBgIndex)) ? Math.floor(data.liveSlideBgIndex) : -1;
+        const waitingBg = (data.sermonId === 'waiting-fixed' && typeof data.waitingBackgroundUrl === 'string') ? data.waitingBackgroundUrl.trim() : '';
+        const explicitTopicBg = String((topic && topic.customBackgroundUrl) || embedded.customBackgroundUrl || waitingBg || '').trim();
+        const hasExplicitNoPhoto = explicitTopicBg === 'none' || explicitTopicBg === 'solid';
+        const presetBgUrl = (!isOriginalSlide && !hasExplicitNoPhoto)
+          ? resolvePresetBgUrl(embedded.backgroundPreset, visualStyleVal)
+          : '';
+        const customBg = (liveBg && liveBgIdx === idx)
+          ? resolveAssetUrl(liveBg)
+          : (!hasExplicitNoPhoto ? resolveAssetUrl(explicitTopicBg) : '');
+        const nextBgSrc = isBlackout
+          ? ''
+          : hasCustomVerse
+          ? resolveAssetUrl(DEFAULT_BIBLE_BG_PATH)
+          : (customBg || presetBgUrl);
+        activeFallbackBgSrc = (!isBlackout && !hasCustomVerse && !isOriginalSlide && customBg && presetBgUrl && customBg !== presetBgUrl)
+          ? presetBgUrl
+          : '';
+        const hasImageBg = Boolean(nextBgSrc);
         if (hasImageBg) {
-          const nextBgSrc = hasCustomVerse ? '/assets/aistudio/Gemini_Generated_Image_7l3dsm7l3dsm7l3d_2058cbf8.jpeg' : customBg;
           if (lastBgSrc !== nextBgSrc) {
             lastBgSrc = nextBgSrc;
             slideBgImg.referrerPolicy = 'no-referrer';
@@ -755,6 +894,7 @@ export function buildStandaloneTelaoHtml(options: {
             lastBgSrc = '';
             slideBgImg.removeAttribute('src');
           }
+          activeFallbackBgSrc = '';
           slideBgImg.classList.add('hidden');
           slideBgScrim.classList.add('hidden');
         }
@@ -857,6 +997,64 @@ export function buildStandaloneTelaoHtml(options: {
         slideBody.innerHTML = html;
       }
 
+      function cleanupTransports() {
+        if (unsub) { unsub(); unsub = null; }
+        if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+        if (wsConn) {
+          try { wsConn.close(); } catch {}
+          wsConn = null;
+        }
+        if (bcChannel) {
+          try { bcChannel.close(); } catch {}
+          bcChannel = null;
+        }
+      }
+
+      function attachSameOriginWs(code) {
+        if (!isHttpOrigin || typeof WebSocket === 'undefined' || activeRoomCode !== code) return;
+        try {
+          const wsProto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+          const ws = new WebSocket(wsProto + window.location.host + '/ws/projection');
+          wsConn = ws;
+          ws.onopen = () => {
+            if (activeRoomCode !== code) return;
+            ws.send(JSON.stringify({ type: 'session:join', code: code, supportsDelta: true }));
+          };
+          ws.onmessage = (evt) => {
+            if (activeRoomCode !== code) return;
+            try {
+              const msg = JSON.parse(String(evt.data || '{}'));
+              const incomingState = msg.state || msg.session;
+              if ((msg.type === 'session:state' || msg.type === 'session:snapshot') && incomingState && incomingState.code === code) {
+                connectBtn.disabled = false;
+                connectBtn.textContent = 'Parear e Projetar Slides';
+                hideError();
+                hideWaiting();
+                renderRoom(incomingState, 'ws');
+              } else if (msg.type === 'session:delta' && msg.delta && msg.delta.code === code) {
+                if (lastAppliedState && lastAppliedState.code === code && lastAppliedTransport !== 'firestore') {
+                  const merged = Object.assign({}, lastAppliedState, msg.delta);
+                  connectBtn.disabled = false;
+                  connectBtn.textContent = 'Parear e Projetar Slides';
+                  hideError();
+                  hideWaiting();
+                  renderRoom(merged, 'ws');
+                } else {
+                  ws.send(JSON.stringify({ type: 'session:join', code: code, supportsDelta: true }));
+                }
+              }
+            } catch {}
+          };
+          ws.onclose = () => {
+            if (wsConn === ws) wsConn = null;
+            if (activeRoomCode === code) {
+              wsReconnectTimer = setTimeout(() => attachSameOriginWs(code), 3000);
+            }
+          };
+          ws.onerror = () => {};
+        } catch {}
+      }
+
       function connectRoom(raw) {
         const code = normalizeCode(raw);
         const fixedMode = isFixedCode(code);
@@ -874,12 +1072,48 @@ export function buildStandaloneTelaoHtml(options: {
           connectBtn.disabled = true;
           connectBtn.textContent = 'Pareando com Celular/Tablet...';
         }
-        if (unsub) { unsub(); unsub = null; }
+        cleanupTransports();
+        activeRoomCode = code;
+        lastAppliedState = null;
+        lastAppliedTransport = '';
+        lastFastTransportAt = 0;
 
         if (code === 'FIXO') {
           showWaiting('Abra este arquivo baixado do painel Telão Fixo ou use o Link Fixo com identificador da igreja.');
           return;
         }
+
+        if (typeof BroadcastChannel !== 'undefined') {
+          try {
+            bcChannel = new BroadcastChannel('ide_app_projection_v1');
+            bcChannel.onmessage = (evt) => {
+              const msg = evt && evt.data;
+              if (!msg || msg.code !== code) return;
+              const incomingState = msg.state || msg.session;
+              if ((msg.type === 'session:state' || msg.type === 'projection:state') && incomingState) {
+                connectBtn.disabled = false;
+                connectBtn.textContent = 'Parear e Projetar Slides';
+                hideError();
+                hideWaiting();
+                renderRoom(incomingState, 'bc');
+              } else if (msg.type === 'session:delta' && msg.delta) {
+                if (lastAppliedState && lastAppliedState.code === code && lastAppliedTransport !== 'firestore') {
+                  const merged = Object.assign({}, lastAppliedState, msg.delta);
+                  connectBtn.disabled = false;
+                  connectBtn.textContent = 'Parear e Projetar Slides';
+                  hideError();
+                  hideWaiting();
+                  renderRoom(merged, 'bc');
+                } else {
+                  try { bcChannel.postMessage({ type: 'session:request-state', code: code }); } catch {}
+                }
+              }
+            };
+            try { bcChannel.postMessage({ type: 'session:request-state', code: code }); } catch {}
+          } catch {}
+        }
+
+        attachSameOriginWs(code);
 
         unsub = onSnapshot(
           doc(db, 'projectionRooms', code),
@@ -887,6 +1121,7 @@ export function buildStandaloneTelaoHtml(options: {
             connectBtn.disabled = false;
             connectBtn.textContent = 'Parear e Projetar Slides';
             if (!snap.exists()) {
+              if (lastAppliedState) return;
               stageBackdrop.classList.add('hidden');
               pairingView.classList.remove('hidden');
               if (fixedMode) {
@@ -901,6 +1136,7 @@ export function buildStandaloneTelaoHtml(options: {
             renderRoom(snap.data());
           },
           (err) => {
+            if (lastAppliedState) return;
             connectBtn.disabled = false;
             connectBtn.textContent = 'Parear e Projetar Slides';
             stageBackdrop.classList.add('hidden');
@@ -916,7 +1152,9 @@ export function buildStandaloneTelaoHtml(options: {
       });
 
       document.getElementById('change-code-btn').addEventListener('click', () => {
-        if (unsub) { unsub(); unsub = null; }
+        activeRoomCode = '';
+        lastAppliedState = null;
+        cleanupTransports();
         syncTelaoAudio(null);
         hideError();
         hideWaiting();

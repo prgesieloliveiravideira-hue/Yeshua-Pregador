@@ -263,4 +263,90 @@ describe('projectionDelta sub-second delta optimization', () => {
     assert.ok(urls[0].startsWith('data:image/jpeg'));
     assert.equal(urls[1], 'https://cdn.example.com/slide3.jpg');
   });
+
+  it('includes syncSeq and liveSlideBg in Firestore delta fields and accepts higher syncSeq across bc and firestore immediately', () => {
+    const now = 600_000;
+    const deltaFields = buildFirestoreDeltaFields({
+      currentTopicIndex: 2,
+      isBlackout: false,
+      slideTheme: 'noir',
+      presentationAspect: '16:9',
+      customVerseSlide: null,
+      audioState: null,
+      updatedAt: 'TS',
+      syncSeq: 12,
+      liveSlideBg: 'https://cdn.example.com/slide3.jpg',
+      liveSlideBgIndex: 2,
+    });
+    assert.equal(deltaFields.syncSeq, 12);
+    assert.equal(deltaFields.liveSlideBg, 'https://cdn.example.com/slide3.jpg');
+    assert.equal(deltaFields.liveSlideBgIndex, 2);
+
+    const baseBcState: ProjectionRoomSnapshot = {
+      code: 'FIXO_Igreja1',
+      sermonId: 's1',
+      sermonTitle: 'Mensagem',
+      mainPassage: 'Atos 1:8',
+      topics: makeHeavySermon().topics,
+      currentTopicIndex: 0,
+      isBlackout: false,
+      slideTheme: 'noir',
+      presentationAspect: '16:9',
+      customVerseSlide: null,
+      audioState: null,
+      connectedDisplays: 1,
+      controllerOnline: true,
+      activeDeviceId: 'dev-host-1',
+      updatedAt: now,
+      syncSeq: 10,
+    };
+
+    // BroadcastChannel advances to syncSeq 11
+    const bcNext: ProjectionRoomSnapshot = {
+      ...baseBcState,
+      currentTopicIndex: 1,
+      syncSeq: 11,
+      updatedAt: now + 10,
+    };
+    assert.equal(
+      shouldAcceptIncomingRoomState(baseBcState, bcNext, { transport: 'bc', syncSeq: 11 }, now, now + 10),
+      true
+    );
+
+    // Delayed Firestore with syncSeq 12 arrives within 1800ms -> MUST be accepted immediately because syncSeq > 11
+    const firestoreNewer: ProjectionRoomSnapshot = {
+      ...bcNext,
+      currentTopicIndex: 2,
+      syncSeq: 12,
+      updatedAt: now + 20,
+    };
+    assert.equal(
+      shouldAcceptIncomingRoomState(
+        bcNext,
+        firestoreNewer,
+        { transport: 'firestore', syncSeq: 12 },
+        now + 10,
+        now + 120
+      ),
+      true
+    );
+
+    // Stale Firestore with syncSeq 9 arrives -> MUST be rejected
+    const firestoreOlder: ProjectionRoomSnapshot = {
+      ...bcNext,
+      currentTopicIndex: 0,
+      syncSeq: 9,
+      updatedAt: now + 5000,
+    };
+    assert.equal(
+      shouldAcceptIncomingRoomState(
+        bcNext,
+        firestoreOlder,
+        { transport: 'firestore', syncSeq: 9 },
+        now + 10,
+        now + 300
+      ),
+      false
+    );
+  });
 });

@@ -1313,8 +1313,10 @@ export function reconcileAccountSermons(params: {
     }
 
     extras.push(ls);
-    uploadMap.set(cleanId, ls);
-    stats.uploadedNewFromLocal += 1;
+    if (!fromCache || !previouslySyncedIds.has(cleanId) || isProtected) {
+      uploadMap.set(cleanId, ls);
+      stats.uploadedNewFromLocal += 1;
+    }
   }
 
   const combined = [...extras, ...Array.from(mergedById.values())];

@@ -155,4 +155,45 @@ describe('localPersistence quota safety and IndexedDB hydration helpers', () => 
     assert.equal(hydrated.activeSermonId, 'sermon-flourish-new-99');
     assert.equal(hydrated.sermons[1].topics[0].customBackgroundUrl, 'data:image/jpeg;base64,IDB_BG');
   });
+
+  it('prefers newer IndexedDB snapshot when localStorage quota prevented bumping local updatedAt', () => {
+    const defaultIds = new Set(DEFAULT_SERMONS.map((s) => s.id));
+    const newerIdbSnap: LocalAppSnapshot = {
+      version: 1,
+      updatedAt: 1700000900000,
+      sermons: [
+        { ...DEFAULT_SERMONS[0], id: 'sermon-idb-1', title: 'Mensagem 1' },
+        { ...DEFAULT_SERMONS[0], id: 'sermon-idb-2', title: 'Mensagem 2 (só no IndexedDB)' },
+      ],
+      folders: ['Pregação'],
+      preachingThemes: ['Culto'],
+      quickNotes: [],
+      events: [],
+      backgroundAssets: [],
+      savedHighlights: [],
+      preacherName: '',
+      activeSermonId: 'sermon-idb-2',
+      bibleVersion: 'NVI',
+      slideTheme: 'noir',
+      uiTheme: 'light',
+      versesPerScreen: 2,
+      verseFontScale: 1,
+    };
+
+    const staleLsFallback: Partial<LocalAppSnapshot> = {
+      updatedAt: 1700000500000,
+      sermons: [{ ...DEFAULT_SERMONS[0], id: 'sermon-idb-1', title: 'Mensagem 1' }],
+    };
+
+    const hydrated = pickHydratedLocalSnapshot({
+      indexedDbSnapshot: newerIdbSnap,
+      localStorageSnapshot: staleLsFallback,
+      defaultSermonIds: defaultIds,
+    });
+
+    assert.ok(hydrated);
+    assert.equal(hydrated.sermons.length, 2);
+    assert.equal(hydrated.sermons[1].id, 'sermon-idb-2');
+    assert.equal(hydrated.activeSermonId, 'sermon-idb-2');
+  });
 });
