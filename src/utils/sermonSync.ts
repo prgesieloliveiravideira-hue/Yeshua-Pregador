@@ -709,7 +709,9 @@ export function fitSermonPayloadToFirestoreLimit(
       if (!rawTopic || typeof rawTopic !== 'object') continue;
       const t = rawTopic as Record<string, unknown>;
       delete t.supportingScriptures;
-      delete t.customBackgroundUrl;
+      if (typeof t.customBackgroundUrl === 'string' && t.customBackgroundUrl.startsWith('data:')) {
+        delete t.customBackgroundUrl;
+      }
       if (typeof t.scriptureText === 'string' && t.scriptureText.length > 300) {
         t.scriptureText = t.scriptureText.slice(0, 300);
       }
@@ -721,7 +723,9 @@ export function fitSermonPayloadToFirestoreLimit(
       }
       if (t.slide && typeof t.slide === 'object') {
         const s = t.slide as Record<string, unknown>;
-        delete s.customBackgroundUrl;
+        if (typeof s.customBackgroundUrl === 'string' && s.customBackgroundUrl.startsWith('data:')) {
+          delete s.customBackgroundUrl;
+        }
         if (typeof s.scriptureText === 'string' && s.scriptureText.length > 250) {
           s.scriptureText = s.scriptureText.slice(0, 250);
         }
@@ -1423,9 +1427,12 @@ export function parseStoredSermons(raw: string | null, fallback: Sermon[]): Serm
   }
 }
 
+export type SermonBackupScope = 'full' | 'single-sermon';
+
 export interface SermonBackupBundle {
   app: 'YESHUA';
   version: 1;
+  scope?: SermonBackupScope;
   exportedAt: string;
   sermons: Sermon[];
   folders?: string[];
@@ -1437,6 +1444,70 @@ export interface SermonBackupBundle {
   preacherName?: string;
   bibleVersion?: BibleVersion;
   slideTheme?: SlideTheme;
+}
+
+export function buildSingleSermonBackupFilename(title: string): string {
+  const cleanSlug = String(title || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 48);
+  return `YESHUA-Mensagem-${cleanSlug || 'individual'}.json`;
+}
+
+export function collectSermonBackgroundUrls(sermon: Sermon): Set<string> {
+  const urls = new Set<string>();
+  for (const topic of sermon.topics || []) {
+    if (typeof topic.customBackgroundUrl === 'string' && topic.customBackgroundUrl.trim()) {
+      urls.add(topic.customBackgroundUrl.trim());
+    }
+    if (
+      topic.slide &&
+      typeof topic.slide.customBackgroundUrl === 'string' &&
+      topic.slide.customBackgroundUrl.trim()
+    ) {
+      urls.add(topic.slide.customBackgroundUrl.trim());
+    }
+  }
+  return urls;
+}
+
+export function buildSingleSermonBackupBundle(input: {
+  sermon: Sermon;
+  backgroundAssets?: SlideBackgroundAsset[];
+  preacherName?: string;
+  bibleVersion?: BibleVersion;
+  slideTheme?: SlideTheme;
+}): SermonBackupBundle {
+  const folder = input.sermon.folder?.trim() || '';
+  const subFolder = input.sermon.subFolder?.trim() || '';
+  const usedUrls = collectSermonBackgroundUrls(input.sermon);
+  const matchingBackgrounds = (input.backgroundAssets || []).filter(
+    (bg) => typeof bg?.dataUrl === 'string' && usedUrls.has(bg.dataUrl.trim())
+  );
+
+  const normalizedSermon: Sermon = {
+    ...input.sermon,
+    updatedAt: input.sermon.updatedAt || new Date().toISOString(),
+  };
+
+  return {
+    app: 'YESHUA',
+    version: 1,
+    scope: 'single-sermon',
+    exportedAt: new Date().toISOString(),
+    sermons: [normalizedSermon],
+    folders: folder ? [folder] : [],
+    preachingThemes: folder === 'Pregação' && subFolder ? [subFolder] : [],
+    ...(matchingBackgrounds.length > 0 ? { backgroundAssets: matchingBackgrounds } : {}),
+    ...(typeof input.preacherName === 'string' && input.preacherName.trim()
+      ? { preacherName: input.preacherName.trim() }
+      : {}),
+    ...(input.bibleVersion ? { bibleVersion: input.bibleVersion } : {}),
+    ...(input.slideTheme ? { slideTheme: input.slideTheme } : {}),
+  };
 }
 
 export function buildSermonBackupBundle(input: {
@@ -1454,6 +1525,7 @@ export function buildSermonBackupBundle(input: {
   return {
     app: 'YESHUA',
     version: 1,
+    scope: 'full',
     exportedAt: new Date().toISOString(),
     sermons: input.sermons,
     folders: input.folders,
@@ -1475,6 +1547,7 @@ export function buildSermonBackupBundle(input: {
 }
 
 export function parseSermonBackupBundle(rawText: string): {
+  scope: SermonBackupScope;
   sermons: Sermon[];
   folders: string[];
   preachingThemes: string[];
@@ -1490,20 +1563,34 @@ export function parseSermonBackupBundle(rawText: string): {
     const parsed = JSON.parse(rawText) as
       | Sermon[]
       | Partial<SermonBackupBundle>
+      | Sermon
       | null;
-    if (!parsed) return null;
+    if (!parsed || typeof parsed !== 'object') return null;
+
+    const isDirectSingleSermon =
+      !Array.isArray(parsed) &&
+      !('sermons' in parsed) &&
+      typeof (parsed as Partial<Sermon>).id === 'string' &&
+      typeof (parsed as Partial<Sermon>).title === 'string';
 
     const rawSermons = Array.isArray(parsed)
       ? parsed
-      : Array.isArray(parsed.sermons)
-      ? parsed.sermons
+      : isDirectSingleSermon
+      ? [parsed as Sermon]
+      : Array.isArray((parsed as Partial<SermonBackupBundle>).sermons)
+      ? (parsed as Partial<SermonBackupBundle>).sermons!
       : null;
     if (!rawSermons || rawSermons.length === 0) return null;
 
     const sermons = parseStoredSermons(JSON.stringify(rawSermons), []);
     if (sermons.length === 0) return null;
 
-    const bundleObj = Array.isArray(parsed) ? {} : parsed;
+    const bundleObj: Partial<SermonBackupBundle> =
+      Array.isArray(parsed) || isDirectSingleSermon
+        ? {}
+        : (parsed as Partial<SermonBackupBundle>);
+    const scope: SermonBackupScope =
+      isDirectSingleSermon || bundleObj.scope === 'single-sermon' ? 'single-sermon' : 'full';
     const folders = Array.isArray(bundleObj.folders)
       ? bundleObj.folders.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
       : [];
@@ -1575,6 +1662,7 @@ export function parseSermonBackupBundle(rawText: string): {
         : undefined;
 
     return {
+      scope,
       sermons,
       folders,
       preachingThemes,
@@ -1589,6 +1677,50 @@ export function parseSermonBackupBundle(rawText: string): {
   } catch {
     return null;
   }
+}
+
+export function mergeImportedSermonBackup(input: {
+  existingSermons: Sermon[];
+  incomingSermons: Sermon[];
+  scope?: SermonBackupScope;
+}): {
+  sermons: Sermon[];
+  addedCount: number;
+  updatedCount: number;
+  touchedSermonIds: string[];
+} {
+  const existingMap = new Map(
+    input.existingSermons.map((s) => [sanitizeId(s.id, 'sermon'), s])
+  );
+  let addedCount = 0;
+  let updatedCount = 0;
+  const touchedSermonIds: string[] = [];
+  const allowSameRevisionOverwrite = input.scope === 'single-sermon';
+
+  for (const incoming of input.incomingSermons) {
+    const cleanId = sanitizeId(incoming.id, 'sermon');
+    const current = existingMap.get(cleanId);
+    if (!current) {
+      existingMap.set(cleanId, incoming);
+      addedCount += 1;
+      touchedSermonIds.push(incoming.id);
+      continue;
+    }
+
+    const revDiff = compareRevisionDates(incoming.updatedAt, current.updatedAt);
+    if (allowSameRevisionOverwrite ? revDiff >= 0 : revDiff > 0) {
+      existingMap.set(cleanId, incoming);
+      updatedCount += 1;
+      touchedSermonIds.push(incoming.id);
+    }
+  }
+
+  return {
+    sermons: Array.from(existingMap.values()),
+    addedCount,
+    updatedCount,
+    touchedSermonIds,
+  };
 }
 
 const USER_ROOT_ALLOWED_KEYS = new Set(['ownerId', 'displayName', 'createdAt', 'updatedAt']);

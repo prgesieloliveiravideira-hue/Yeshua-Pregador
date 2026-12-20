@@ -4,7 +4,12 @@ import {
   detectInstallPlatform,
   getInstallInstructionsByPlatform,
   getInstallPlatformLabel,
+  getSharedPWAInstallState,
   isStandaloneDisplayMode,
+  setSharedDeferredPrompt,
+  setSharedIsInstalled,
+  triggerSharedPWAInstall,
+  type BeforeInstallPromptEvent,
 } from './pwaInstall';
 
 test('detectInstallPlatform identifies Windows and macOS desktop browsers', () => {
@@ -122,4 +127,45 @@ test('detectInstallPlatform flags older Android tablets and legacy Chrome versio
   assert.match(samsungGuide.title, /Tablet Android/);
   assert.match(samsungGuide.steps[1].title, /Samsung/);
   assert.ok(samsungGuide.legacyAndroidNote);
+});
+
+test('shared PWA install store consumes BeforeInstallPromptEvent once on accept or dismiss and updates desktop guide', async () => {
+  const desktopGuide = getInstallInstructionsByPlatform('desktop');
+  assert.match(desktopGuide.steps[2].detail, /Chrome/);
+  assert.match(desktopGuide.steps[2].detail, /Edge/);
+
+  setSharedIsInstalled(false);
+  let promptCalls = 0;
+  const dismissedEvent = {
+    prompt: async () => {
+      promptCalls += 1;
+    },
+    userChoice: Promise.resolve({ outcome: 'dismissed' as const, platform: 'web' }),
+  } as unknown as BeforeInstallPromptEvent;
+
+  setSharedDeferredPrompt(dismissedEvent);
+  assert.equal(getSharedPWAInstallState().deferredPrompt, dismissedEvent);
+  const dismissedResult = await triggerSharedPWAInstall();
+  assert.equal(dismissedResult, false);
+  assert.equal(promptCalls, 1);
+  // Event must be cleared after dismissal so subsequent clicks fall back cleanly instead of throwing
+  assert.equal(getSharedPWAInstallState().deferredPrompt, null);
+  assert.equal(getSharedPWAInstallState().isInstalled, false);
+
+  const acceptedEvent = {
+    prompt: async () => {
+      promptCalls += 1;
+    },
+    userChoice: Promise.resolve({ outcome: 'accepted' as const, platform: 'web' }),
+  } as unknown as BeforeInstallPromptEvent;
+
+  setSharedDeferredPrompt(acceptedEvent);
+  const acceptedResult = await triggerSharedPWAInstall();
+  assert.equal(acceptedResult, true);
+  assert.equal(promptCalls, 2);
+  assert.equal(getSharedPWAInstallState().deferredPrompt, null);
+  assert.equal(getSharedPWAInstallState().isInstalled, true);
+
+  // Reset state for clean isolation
+  setSharedIsInstalled(false);
 });

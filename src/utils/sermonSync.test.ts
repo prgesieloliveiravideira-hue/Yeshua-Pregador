@@ -2,6 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildSermonBackupBundle,
+  buildSingleSermonBackupBundle,
+  buildSingleSermonBackupFilename,
   compareRevisionDates,
   computeSermonContentSignature,
   estimateUtf8Bytes,
@@ -17,6 +19,7 @@ import {
   isLegacyOrInvalidPrivateProfileDoc,
   isLegacyOrInvalidUserRootDoc,
   mergeCloudAndLocalSermons,
+  mergeImportedSermonBackup,
   mergePreachedRecords,
   parseSermonBackupBundle,
   parseStoredSermons,
@@ -1001,7 +1004,202 @@ describe('sermonSync payload sanitization and multi-device merge', () => {
     assert.equal(reconciled.sermonsToUpload.length, 0);
     assert.equal(reconciled.nextSyncedIds.has('sermon-deleted-1'), false);
   });
+
+  it('preserves 100% original PowerPoint + Word slide images across Firestore sanitization and size fitting', () => {
+    const dataBg = `data:image/webp;base64,${'A'.repeat(180_000)}`;
+    const cloudUrl = 'https://firebasestorage.googleapis.com/v0/b/app/o/slide-1.webp?alt=media';
+    const pptxSermon: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-pptx-word-roundtrip',
+      title: 'A Fé Que Move Montanhas',
+      tags: ['PowerPoint + Word', 'PDF Imagens + Mensagem', 'PowerPoint IA'],
+      presentationAspect: '16:9',
+      presentationBackgroundMode: 'single',
+      presentationVisualStyle: 'original',
+      topics: [
+        {
+          id: 'top-pptx-1',
+          order: 1,
+          title: 'Slide 1',
+          targetMinutes: 6,
+          notes: ['Introdução alinhada do Word'],
+          customBackgroundUrl: cloudUrl,
+          slide: {
+            topicId: 'top-pptx-1',
+            layout: 'hero',
+            theme: 'noir',
+            headline: '',
+            keyPoints: [],
+            visualStyle: 'original',
+            preserveOriginalVisual: true,
+            customBackgroundUrl: cloudUrl,
+          },
+        },
+        {
+          id: 'top-pptx-2',
+          order: 2,
+          title: 'Slide 2',
+          targetMinutes: 6,
+          notes: ['Anotação longa '.repeat(250)],
+          customBackgroundUrl: dataBg,
+          slide: {
+            topicId: 'top-pptx-2',
+            layout: 'hero',
+            theme: 'noir',
+            headline: '',
+            keyPoints: [],
+            visualStyle: 'original',
+            preserveOriginalVisual: true,
+            customBackgroundUrl: dataBg,
+          },
+        },
+      ],
+    };
+
+    const sanitized = sanitizeSermonForFirestore(pptxSermon, 'uid-pptx', ts);
+    const fitted = fitSermonPayloadToFirestoreLimit(sanitized);
+    const restored = firestoreDocToSermon(fitted);
+
+    assert.ok(restored);
+    assert.equal(restored.presentationVisualStyle, 'original');
+    assert.equal(restored.topics[0].slide?.preserveOriginalVisual, true);
+    assert.equal(restored.topics[0].slide?.visualStyle, 'original');
+    assert.equal(restored.topics[0].slide?.customBackgroundUrl, cloudUrl);
+    assert.equal(restored.topics[1].slide?.preserveOriginalVisual, true);
+    assert.equal(restored.topics[1].slide?.customBackgroundUrl, dataBg);
+    assert.equal(restored.topics[0].slide?.headline, '');
+    assert.deepEqual(restored.topics[0].slide?.keyPoints, []);
+  });
+
+  it('exports an individual sermon backup bundle with only that sermon, its folder/theme, and referenced backgrounds', () => {
+    const usedBgUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const unusedBgUrl = 'data:image/png;base64,UNUSED';
+
+    const targetSermon: Sermon = {
+      id: 'sermon-individual-1',
+      title: 'A Glória da Segunda Casa',
+      theme: 'Avivamento e Fidelidade',
+      mainPassage: 'Ageu 2:9',
+      folder: 'Pregação',
+      subFolder: 'Conferência',
+      targetTotalMinutes: 40,
+      createdAt: '2026-12-19T22:00:00.000Z',
+      updatedAt: '2026-12-19T22:00:00.000Z',
+      topics: [
+        {
+          id: 'top-1',
+          order: 1,
+          title: '1. PROMESSA',
+          scriptureReference: 'Ageu 2:9',
+          targetMinutes: 15,
+          notes: ['Deus restaura e multiplica'],
+          customBackgroundUrl: usedBgUrl,
+          slide: {
+            topicId: 'top-1',
+            layout: 'hero',
+            theme: 'noir',
+            headline: 'A Glória da Segunda Casa',
+            keyPoints: ['Promessa fiel'],
+            customBackgroundUrl: usedBgUrl,
+          },
+        },
+      ],
+    };
+
+    const bundle = buildSingleSermonBackupBundle({
+      sermon: targetSermon,
+      backgroundAssets: [
+        {
+          id: 'bg-used',
+          name: 'Usado',
+          dataUrl: usedBgUrl,
+          mimeType: 'image/png',
+          createdAt: '2026-12-19T00:00:00.000Z',
+          updatedAt: '2026-12-19T00:00:00.000Z',
+        },
+        {
+          id: 'bg-unused',
+          name: 'Outro',
+          dataUrl: unusedBgUrl,
+          mimeType: 'image/png',
+          createdAt: '2026-12-19T00:00:00.000Z',
+          updatedAt: '2026-12-19T00:00:00.000Z',
+        },
+      ],
+      preacherName: 'Pastor Gesiel',
+      bibleVersion: 'NVI',
+      slideTheme: 'noir',
+    });
+
+    assert.equal(bundle.scope, 'single-sermon');
+    assert.equal(bundle.sermons.length, 1);
+    assert.equal(bundle.sermons[0].id, 'sermon-individual-1');
+    assert.deepEqual(bundle.folders, ['Pregação']);
+    assert.deepEqual(bundle.preachingThemes, ['Conferência']);
+    assert.equal(bundle.backgroundAssets?.length, 1);
+    assert.equal(bundle.backgroundAssets?.[0].id, 'bg-used');
+    assert.equal(bundle.events, undefined);
+    assert.equal(bundle.quickNotes, undefined);
+
+    const filename = buildSingleSermonBackupFilename(targetSermon.title);
+    assert.equal(filename, 'YESHUA-Mensagem-a-gloria-da-segunda-casa.json');
+
+    const parsed = parseSermonBackupBundle(JSON.stringify(bundle));
+    assert.ok(parsed);
+    assert.equal(parsed.scope, 'single-sermon');
+    assert.equal(parsed.sermons.length, 1);
+    assert.equal(parsed.sermons[0].topics[0].slide?.customBackgroundUrl, usedBgUrl);
+  });
+
+  it('merges an imported single sermon backup into another device without disturbing other sermons', () => {
+    const existingOther: Sermon = {
+      id: 'existing-other',
+      title: 'Outro Sermão do Aparelho',
+      theme: 'Paz',
+      mainPassage: 'João 14:27',
+      folder: 'Estudos Bíblicos',
+      targetTotalMinutes: 30,
+      createdAt: '2026-12-10T12:00:00.000Z',
+      updatedAt: '2026-12-10T12:00:00.000Z',
+      topics: [{ id: 't-o', order: 1, title: 'Intro', targetMinutes: 30, notes: ['Nota'] }],
+    };
+    const importedOne: Sermon = {
+      id: 'imported-one',
+      title: 'Mensagem Enviada',
+      theme: 'Fé',
+      mainPassage: 'Hebreus 11:1',
+      folder: 'Pregação',
+      targetTotalMinutes: 35,
+      createdAt: '2026-12-19T22:05:00.000Z',
+      updatedAt: '2026-12-19T22:05:00.000Z',
+      topics: [{ id: 't-i', order: 1, title: 'Fé', targetMinutes: 35, notes: ['Certeza'] }],
+    };
+
+    const firstImport = mergeImportedSermonBackup({
+      existingSermons: [existingOther],
+      incomingSermons: [importedOne],
+      scope: 'single-sermon',
+    });
+
+    assert.equal(firstImport.addedCount, 1);
+    assert.equal(firstImport.updatedCount, 0);
+    assert.equal(firstImport.sermons.length, 2);
+    assert.equal(firstImport.sermons[0].id, 'existing-other');
+    assert.equal(firstImport.sermons[1].id, 'imported-one');
+
+    // Re-importing same single-sermon backup with equal revision timestamp safely refreshes it
+    const reimportSame = mergeImportedSermonBackup({
+      existingSermons: firstImport.sermons,
+      incomingSermons: [{ ...importedOne, theme: 'Fé Renovada' }],
+      scope: 'single-sermon',
+    });
+    assert.equal(reimportSame.addedCount, 0);
+    assert.equal(reimportSame.updatedCount, 1);
+    assert.equal(reimportSame.sermons.find((s) => s.id === 'imported-one')?.theme, 'Fé Renovada');
+  });
 });
+
+
 
 
 

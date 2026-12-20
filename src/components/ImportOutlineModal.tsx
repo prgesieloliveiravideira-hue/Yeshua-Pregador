@@ -29,6 +29,7 @@ import {
 import { buildSermonFromOriginalDeck } from '../utils/originalDeckBuilder';
 import { auth } from '../firebase';
 import { uploadFileToFirebaseStorage } from '../utils/firebaseStorageSync';
+import { useBackButtonHandler } from '../utils/backNavigationRegistry';
 
 interface ImportOutlineModalProps {
   isOpen: boolean;
@@ -301,8 +302,6 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
     audit: OutlineImportAudit;
   } | null>(null);
 
-  if (!isOpen) return null;
-
   const resetModalState = () => {
     setLoadedDocument(null);
     setDirectDeckFile(null);
@@ -318,6 +317,18 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
     setIsImporting(false);
     setImportProgressLabel('');
   };
+
+  useBackButtonHandler(isOpen, () => {
+    if (isImporting) return;
+    if (importedResult) {
+      setImportedResult(null);
+      return;
+    }
+    resetModalState();
+    onClose();
+  });
+
+  if (!isOpen) return null;
 
   const handleClose = () => {
     resetModalState();
@@ -959,7 +970,7 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
                 <div className="space-y-3" data-testid="import-dual-pdf-panel">
                   <div className="rounded-xl border border-amber-500/25 bg-amber-500/5 px-4 py-2.5 text-xs text-slate-300 leading-relaxed">
                     Anexe o <strong className="text-white">PowerPoint (.pptx) ou PDF de Slides</strong> e o{' '}
-                    <strong className="text-white">Word (.docx/.doc) ou PDF da Mensagem</strong>. Se a apresentação tiver 15 slides, a IA lê todos em ordem e identifica onde encaixar cada trecho do Word preservando 100% dos versículos.
+                    <strong className="text-white">Word (.docx/.doc) ou PDF da Mensagem</strong>. Cada slide é mantido <strong className="text-white">100% fiel ao anexo original</strong> na ordem exata, enquanto a IA alinha suas notas de púlpito e preserva 100% dos versículos do Word.
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

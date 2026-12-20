@@ -536,7 +536,7 @@ export function extractPptxSlidesFromBuffer(buffer: Buffer): PptxDeckExtractionR
   }
 
   const entries = extractMatchingZipEntries(buffer, (name) =>
-    /^ppt\/(?:slides\/(?:slide\d+\.xml|_rels\/slide\d+\.xml\.rels)|notesSlides\/notesSlide\d+\.xml|media\/[^/]+\.(?:png|jpe?g|webp))$/i.test(
+    /^ppt\/(?:presentation\.xml|_rels\/presentation\.xml\.rels|slides\/(?:slide\d+\.xml|_rels\/slide\d+\.xml\.rels)|notesSlides\/notesSlide\d+\.xml|media\/[^/]+\.(?:png|jpe?g|webp))$/i.test(
       name
     )
   );
@@ -546,13 +546,54 @@ export function extractPptxSlidesFromBuffer(buffer: Buffer): PptxDeckExtractionR
     entryMap.set(e.name, e.data);
   }
 
-  const slideFiles = entries
+  // Follow PowerPoint's canonical slide order from presentation.xml + presentation.xml.rels when present
+  const unorderedSlides = entries
     .map((e) => {
       const m = /^ppt\/slides\/slide(\d+)\.xml$/i.exec(e.name);
       return m ? { slideNumber: parseInt(m[1], 10), name: e.name, data: e.data } : null;
     })
     .filter((item): item is { slideNumber: number; name: string; data: Buffer } => item !== null)
     .sort((a, b) => a.slideNumber - b.slideNumber);
+
+  let slideFiles = unorderedSlides;
+  const presXmlBuf = entryMap.get('ppt/presentation.xml');
+  const presRelsBuf = entryMap.get('ppt/_rels/presentation.xml.rels');
+  if (presXmlBuf && presRelsBuf) {
+    const presXml = presXmlBuf.toString('utf8');
+    const presRelsXml = presRelsBuf.toString('utf8');
+    const relTargets = new Map<string, string>();
+    const relRegex = /<Relationship\b[^>]*>/gi;
+    let rm: RegExpExecArray | null;
+    while ((rm = relRegex.exec(presRelsXml)) !== null) {
+      const tag = rm[0];
+      const idMatch = /\bId="([^"]+)"/i.exec(tag);
+      const targetMatch = /\bTarget="([^"]+)"/i.exec(tag);
+      if (idMatch && targetMatch) {
+        const cleanTarget = targetMatch[1].replace(/^\/+/, '').replace(/^(?:\.\.\/)+/, '');
+        const resolved = cleanTarget.startsWith('ppt/') ? cleanTarget : `ppt/${cleanTarget}`;
+        relTargets.set(idMatch[1], resolved);
+      }
+    }
+    const ordered: Array<{ slideNumber: number; name: string; data: Buffer }> = [];
+    const seenNames = new Set<string>();
+    const sldIdRegex = /<p:sldId\b[^>]*r:id="([^"]+)"/gi;
+    let sm: RegExpExecArray | null;
+    while ((sm = sldIdRegex.exec(presXml)) !== null) {
+      const targetName = relTargets.get(sm[1]);
+      if (!targetName || seenNames.has(targetName)) continue;
+      const found = unorderedSlides.find((s) => s.name === targetName);
+      if (found) {
+        ordered.push(found);
+        seenNames.add(found.name);
+      }
+    }
+    if (ordered.length > 0) {
+      for (const s of unorderedSlides) {
+        if (!seenNames.has(s.name)) ordered.push(s);
+      }
+      slideFiles = ordered;
+    }
+  }
 
   if (slideFiles.length === 0) {
     throw new Error('Nenhum slide encontrado dentro do arquivo PowerPoint (.pptx).');

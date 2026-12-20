@@ -984,8 +984,8 @@ async function startServer() {
             ? input.body.idea.trim()
             : '';
         const preserveOriginalDeck =
-          input.body.preserveOriginalDeck === true ||
-          input.body.preserveOriginalDeck === 'true';
+          input.body.preserveOriginalDeck !== false &&
+          input.body.preserveOriginalDeck !== 'false';
 
         const wantsAsyncJob =
           req.query.async === '1' ||
@@ -1547,7 +1547,18 @@ DIRETRIZES DE EXCELÊNCIA:
     });
   } else {
     // Production static serving
-    app.use(express.static(path.resolve(__dirname, 'dist')));
+    app.use(
+      express.static(path.resolve(__dirname, 'dist'), {
+        setHeaders: (res, filePath) => {
+          if (
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('manifest.webmanifest')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
       res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
     });

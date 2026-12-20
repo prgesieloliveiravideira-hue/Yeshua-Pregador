@@ -43,6 +43,7 @@ import {
   clampAudioVolume,
   formatAudioVolumePercent,
 } from '../utils/audioSync';
+import { useBackButtonHandler } from '../utils/backNavigationRegistry';
 import { BIBLE_VERSIONS, parseScriptureReference } from '../data/bibleData';
 import { computeTimerStatus, getPhaseVisualConfig } from '../utils/timerLogic';
 import { fetchBibleChapter } from '../utils/bibleClient';
@@ -227,6 +228,9 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
     const id = setInterval(() => setNowClock(new Date()), 15000);
     return () => clearInterval(id);
   }, []);
+
+  useBackButtonHandler(isBibleDrawerOpen, () => setIsBibleDrawerOpen(false));
+  useBackButtonHandler(isSettingsOpen, () => setIsSettingsOpen(false));
 
   // Close settings popover on outside click
   useEffect(() => {

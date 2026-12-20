@@ -38,6 +38,7 @@ import {
   formatVerseGroupReference,
   formatVerseGroupText,
 } from '../utils/versePagination';
+import { useBackButtonHandler } from '../utils/backNavigationRegistry';
 
 export interface HighlightEntry {
   key: string;
@@ -90,6 +91,8 @@ export const BibleView: React.FC<BibleViewProps> = ({
   const [sidebarTab, setSidebarTab] = useState<'ALL' | 'AT' | 'NT' | 'HIGHLIGHTS'>('ALL');
   const [bookFilter, setBookFilter] = useState('');
   const [showChapterPicker, setShowChapterPicker] = useState(false);
+
+  useBackButtonHandler(showChapterPicker, () => setShowChapterPicker(false));
 
   // Chapter Content & Compare Mode
   const [verses, setVerses] = useState<BibleVerse[]>([]);

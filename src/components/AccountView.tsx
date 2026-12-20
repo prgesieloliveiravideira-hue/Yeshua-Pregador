@@ -49,7 +49,7 @@ interface AccountViewProps {
   preacherName: string;
   onChangePreacherName: (name: string) => void;
   onExportBackup?: () => void;
-  onImportBackupFile?: (file: File) => void | Promise<void>;
+  onImportBackupFile?: (file: File) => void | Promise<unknown>;
   backupFeedback?: { type: 'success' | 'error'; message: string } | null;
   uiTheme: AppUiTheme;
   onChangeUiTheme: (theme: AppUiTheme) => void;
@@ -92,6 +92,7 @@ interface AccountViewProps {
   onOpenTimer: () => void;
   onOpenImport: () => void;
   onOpenFlourish: () => void;
+  onRequestCloseApp?: () => void;
 }
 
 function formatBytesReadable(bytes: number | null | undefined): string {
@@ -188,6 +189,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
   onOpenTimer,
   onOpenImport,
   onOpenFlourish,
+  onRequestCloseApp,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const storageFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1212,6 +1214,28 @@ export const AccountView: React.FC<AccountViewProps> = ({
           </button>
         </div>
       </section>
+
+      {onRequestCloseApp && (
+        <section className="rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-5 shadow-sm flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div className="space-y-0.5">
+            <h2 className="font-display text-sm font-bold text-stone-900 dark:text-white">
+              Encerrar Aplicativo
+            </h2>
+            <p className="text-xs text-stone-500 dark:text-slate-400">
+              Seus sermões, anotações e preferências ficam salvos antes de sair.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onRequestCloseApp}
+            data-testid="account-close-app-btn"
+            className="inline-flex items-center justify-center gap-2 rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/70 dark:bg-rose-950/20 hover:bg-rose-100 dark:hover:bg-rose-950/40 px-4 py-2 text-xs font-bold text-rose-700 dark:text-rose-300 transition-colors cursor-pointer shrink-0"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Fechar Aplicativo</span>
+          </button>
+        </section>
+      )}
     </div>
   );
 };

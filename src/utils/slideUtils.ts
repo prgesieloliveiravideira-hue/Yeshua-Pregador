@@ -361,14 +361,12 @@ export function resolveWizardPresentationConfig(params: {
   backgroundMode: SlideBackgroundMode;
 } {
   if (params.isUploadedDeck) {
-    const resolvedStyle: SlideVisualStyle =
-      params.visualStyle === 'ai' ? 'original' : params.visualStyle;
     return {
       allowAiVisualStyleChoice: false,
       allowBackgroundModeChoice: false,
       allowAiSlideRegeneration: false,
-      preserveOriginalVisual: resolvedStyle === 'original',
-      visualStyle: resolvedStyle,
+      preserveOriginalVisual: true,
+      visualStyle: 'original',
       backgroundMode: 'single',
     };
   }

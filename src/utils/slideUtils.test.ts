@@ -159,8 +159,12 @@ test('PowerPoint + Word wizard flow defaults AI selection to original and isolat
     visualStyle: 'cinematic',
     backgroundMode: 'per-topic',
   });
-  assert.equal(customDeckStyleConfig.preserveOriginalVisual, false);
-  assert.equal(customDeckStyleConfig.visualStyle, 'cinematic');
+  assert.equal(customDeckStyleConfig.allowAiVisualStyleChoice, false);
+  assert.equal(customDeckStyleConfig.allowBackgroundModeChoice, false);
+  assert.equal(customDeckStyleConfig.allowAiSlideRegeneration, false);
+  assert.equal(customDeckStyleConfig.preserveOriginalVisual, true);
+  assert.equal(customDeckStyleConfig.visualStyle, 'original');
+  assert.equal(customDeckStyleConfig.backgroundMode, 'single');
 
   const ideaConfig = resolveWizardPresentationConfig({
     isUploadedDeck: false,

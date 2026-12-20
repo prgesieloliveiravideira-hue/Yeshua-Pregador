@@ -40,6 +40,7 @@ import {
   SlideVisualStyle,
 } from '../types';
 import { SlideCanvas } from './SlideCanvas';
+import { useBackButtonHandler } from '../utils/backNavigationRegistry';
 import {
   SLIDE_BACKGROUND_ASSETS,
   SLIDE_BACKGROUND_LABELS,
@@ -481,10 +482,12 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
         setAspectPreset('custom');
         setCustomAspectRatio(savedAspect);
       }
-      setBackgroundMode(activeSermon.presentationBackgroundMode || 'single');
       const isUploadedActive = isUploadedDeckSermon('active-sermon', activeSermon.tags);
+      setBackgroundMode(
+        isUploadedActive ? 'single' : activeSermon.presentationBackgroundMode || 'single'
+      );
       setVisualStyle(
-        activeSermon.presentationVisualStyle || (isUploadedActive ? 'original' : 'ai')
+        isUploadedActive ? 'original' : activeSermon.presentationVisualStyle || 'ai'
       );
       setDraftTitle(activeSermon.title);
       setDraftTheme(activeSermon.theme);
@@ -502,6 +505,16 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
     isUploadedDeck: isDualPdfFlow,
     visualStyle,
     backgroundMode,
+  });
+
+  useBackButtonHandler(isOpen, () => {
+    if (isBusy) return;
+    if (step > 1) {
+      setErrorMsg(null);
+      setStep((prev) => (prev > 1 ? ((prev - 1) as 1 | 2 | 3 | 4) : 1));
+      return;
+    }
+    onClose();
   });
 
   if (!isOpen) return null;
@@ -551,9 +564,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
         return;
       }
       setBackgroundMode('single');
-      if (visualStyle === 'ai') {
-        setVisualStyle('original');
-      }
+      setVisualStyle('original');
     }
     if (sourceMode === 'active-sermon' && activeSermon) {
       setDraftTitle(activeSermon.title);
@@ -590,7 +601,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
           targetMinutes,
           bibleVersion,
           fidelityMode: dualPdfFidelity,
-          preserveOriginalVisual: wizardPresentationPolicy.preserveOriginalVisual,
+          preserveOriginalVisual: true,
           optionalInstruction: idea.trim(),
           onProgress: (label) => setBusyLabel(label),
         });
@@ -759,59 +770,23 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
     setErrorMsg(null);
     setInfoNote(null);
 
-    // When coming from PowerPoint+Word / Dual-PDF cross-referencing (directly or via ImportOutlineModal),
-    // keep the exact slide content synthesized from the deck unless the user clicks "Regerar com IA".
-    if (
-      !forceAiRegenerate &&
-      isDualPdfFlow &&
-      draftTopics.every((t) => Boolean(t.slide))
-    ) {
-      if (wizardPresentationPolicy.preserveOriginalVisual) {
-        const originalSlides: SermonSlide[] = draftTopics.map((topic) => {
-          const s = topic.slide!;
-          return {
-            ...s,
-            topicId: topic.id,
-            visualStyle: 'original',
-            preserveOriginalVisual: true,
-            backgroundPreset: undefined,
-            eyebrow: undefined,
-            footerCallout: undefined,
-            scriptureReference: topic.scriptureReference || s.scriptureReference,
-            scriptureText: topic.scriptureText || s.scriptureText,
-          };
-        });
-        setGeneratedSlides(originalSlides);
-        setPreviewSlideIndex(0);
-        setStep(4);
-        return;
-      }
-
-      const resolvedStyle: ResolvedSlideVisualStyle =
-        wizardPresentationPolicy.visualStyle === 'ai'
-          ? 'cinematic'
-          : wizardPresentationPolicy.visualStyle;
-      const styledTheme = visualStyleToSlideTheme(resolvedStyle);
-      const preservedSlides: SermonSlide[] = draftTopics.map((topic, idx) => {
+    // In PowerPoint + Word / Dual-PDF flow, ALWAYS keep slides 100% faithful to the attached deck.
+    if (isDualPdfFlow && draftTopics.every((t) => Boolean(t.slide))) {
+      const originalSlides: SermonSlide[] = draftTopics.map((topic) => {
         const s = topic.slide!;
         return {
           ...s,
           topicId: topic.id,
-          layout: topic.slideLayout || s.layout,
-          theme: styledTheme || s.theme,
-          headline: topic.slideHeadline || s.headline,
+          visualStyle: 'original',
+          preserveOriginalVisual: true,
+          backgroundPreset: undefined,
+          eyebrow: undefined,
+          footerCallout: undefined,
           scriptureReference: topic.scriptureReference || s.scriptureReference,
           scriptureText: topic.scriptureText || s.scriptureText,
-          visualStyle: resolvedStyle,
-          preserveOriginalVisual: false,
-          backgroundPreset: pickBackgroundPresetForTopic(
-            resolvedStyle,
-            wizardPresentationPolicy.backgroundMode,
-            idx
-          ),
         };
       });
-      setGeneratedSlides(preservedSlides);
+      setGeneratedSlides(originalSlides);
       setPreviewSlideIndex(0);
       setStep(4);
       return;
@@ -945,7 +920,19 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
   const handleFinalizePresentation = (openProjectionAfter: boolean) => {
     const nowIso = new Date().toISOString();
     const today = nowIso.split('T')[0];
-    const mergedTopics = mergeSlidesIntoTopics(draftTopics, generatedSlides);
+    const mergedTopicsRaw = mergeSlidesIntoTopics(draftTopics, generatedSlides);
+    const mergedTopics = isDualPdfFlow
+      ? mergedTopicsRaw.map((topic) => ({
+          ...topic,
+          slide: topic.slide
+            ? {
+                ...topic.slide,
+                visualStyle: 'original' as const,
+                preserveOriginalVisual: true,
+              }
+            : topic.slide,
+        }))
+      : mergedTopicsRaw;
 
     if (sourceMode === 'active-sermon' && activeSermon) {
       const updatedSermon: Sermon = {
@@ -955,8 +942,8 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
         mainPassage: draftPassage.trim() || activeSermon.mainPassage,
         topics: mergedTopics,
         presentationAspect: effectiveAspectRatio,
-        presentationBackgroundMode: backgroundMode,
-        presentationVisualStyle: visualStyle,
+        presentationBackgroundMode: wizardPresentationPolicy.backgroundMode,
+        presentationVisualStyle: wizardPresentationPolicy.visualStyle,
         updatedAt: nowIso,
       };
       onApplyToActiveSermon(updatedSermon, openProjectionAfter);
@@ -986,8 +973,8 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
             : ['PDF Imagens + Mensagem', 'PowerPoint IA']
           : ['Apresentação IA', 'PowerPoint Telão'],
       presentationAspect: effectiveAspectRatio,
-      presentationBackgroundMode: backgroundMode,
-      presentationVisualStyle: visualStyle,
+      presentationBackgroundMode: wizardPresentationPolicy.backgroundMode,
+      presentationVisualStyle: wizardPresentationPolicy.visualStyle,
       ...(dualPdfAudit ? { importAudit: dualPdfAudit } : {}),
       topics: mergedTopics,
     };
@@ -1161,7 +1148,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
                 onClick={() => {
                   setSourceMode('dual-pdf');
                   setBackgroundMode('single');
-                  if (visualStyle === 'ai') setVisualStyle('original');
+                  setVisualStyle('original');
                 }}
                 className={`relative rounded-xl border p-4 text-left transition-all ${
                   sourceMode === 'dual-pdf'
@@ -1785,50 +1772,69 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
                 </h3>
                 <p className="text-xs text-stone-500 dark:text-slate-400">
                   {isDualPdfFlow
-                    ? 'Escolha manter o PowerPoint anexado 100% original ou aplicar um estilo da plataforma'
+                    ? 'Neste modo, cada slide é mantido 100% fiel ao PowerPoint ou PDF anexado'
                     : 'A cor e a luz da arte vão seguir o tema da sua mensagem'}
                 </p>
               </div>
 
-              <div className="space-y-2.5">
-                {VISUAL_STYLE_OPTIONS.filter((opt) =>
-                  isDualPdfFlow ? opt.id !== 'ai' : opt.id !== 'original'
-                ).map((opt) => {
-                  const isSelected = wizardPresentationPolicy.visualStyle === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      data-testid={`visual-style-${opt.id}`}
-                      onClick={() => setVisualStyle(opt.id)}
-                      className={`flex w-full items-center justify-between gap-3 rounded-xl border px-4 py-3.5 text-left transition-all cursor-pointer ${
-                        isSelected
-                          ? 'border-[#F5B700] bg-[#FEF8E3] dark:bg-amber-500/15'
-                          : 'border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] hover:border-[#F5B700]/60'
-                      }`}
-                    >
-                      <div>
-                        <div
-                          className={`text-xs sm:text-sm font-bold ${
-                            isSelected
-                              ? 'text-[#8C5B00] dark:text-[#F5B700]'
-                              : 'text-stone-900 dark:text-white'
-                          }`}
-                        >
-                          {opt.title}
-                        </div>
-                        <div className="text-[11px] text-stone-500 dark:text-slate-400 mt-0.5">
-                          {opt.subtitle}
-                        </div>
-                      </div>
+              {isDualPdfFlow ? (
+                <div
+                  data-testid="visual-style-original-locked"
+                  className="flex w-full items-center justify-between gap-3 rounded-xl border border-[#F5B700] bg-[#FEF8E3] dark:bg-amber-500/15 px-4 py-3.5 text-left"
+                >
+                  <div>
+                    <div className="flex items-center gap-2 text-xs sm:text-sm font-bold text-[#8C5B00] dark:text-[#F5B700]">
+                      <ShieldCheck className="w-4 h-4 shrink-0" />
+                      <span>Manter PowerPoint anexado 100% original</span>
+                    </div>
+                    <div className="text-[11px] text-stone-600 dark:text-slate-300 mt-1">
+                      Preserva integralmente o visual, textos, fontes e imagens dos slides anexados, alinhando apenas suas notas e versículos do Word.
+                    </div>
+                  </div>
 
-                      {isSelected && (
-                        <Check className="w-4 h-4 text-[#9C6F00] dark:text-[#F5B700] shrink-0" />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
+                  <span className="shrink-0 rounded-md bg-[#F5B700]/25 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#8C5B00] dark:text-[#F5B700]">
+                    Fixo
+                  </span>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {VISUAL_STYLE_OPTIONS.filter((opt) => opt.id !== 'original').map((opt) => {
+                    const isSelected = wizardPresentationPolicy.visualStyle === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`visual-style-${opt.id}`}
+                        onClick={() => setVisualStyle(opt.id)}
+                        className={`flex w-full items-center justify-between gap-3 rounded-xl border px-4 py-3.5 text-left transition-all cursor-pointer ${
+                          isSelected
+                            ? 'border-[#F5B700] bg-[#FEF8E3] dark:bg-amber-500/15'
+                            : 'border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] hover:border-[#F5B700]/60'
+                        }`}
+                      >
+                        <div>
+                          <div
+                            className={`text-xs sm:text-sm font-bold ${
+                              isSelected
+                                ? 'text-[#8C5B00] dark:text-[#F5B700]'
+                                : 'text-stone-900 dark:text-white'
+                            }`}
+                          >
+                            {opt.title}
+                          </div>
+                          <div className="text-[11px] text-stone-500 dark:text-slate-400 mt-0.5">
+                            {opt.subtitle}
+                          </div>
+                        </div>
+
+                        {isSelected && (
+                          <Check className="w-4 h-4 text-[#9C6F00] dark:text-[#F5B700] shrink-0" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </section>
           </div>
         )}

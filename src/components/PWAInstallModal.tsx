@@ -16,6 +16,7 @@ import {
   type InstallPlatform,
   type PlatformDetectionResult,
 } from '../utils/pwaInstall';
+import { useBackButtonHandler } from '../utils/backNavigationRegistry';
 
 interface PWAInstallModalProps {
   isOpen: boolean;
@@ -56,6 +57,8 @@ export const PWAInstallModal: React.FC<PWAInstallModalProps> = ({
   const [selectedPlatform, setSelectedPlatform] = useState<InstallPlatform>(initialPlatform);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [installing, setInstalling] = useState(false);
+
+  useBackButtonHandler(isOpen, onClose);
 
   useEffect(() => {
     if (isOpen) {

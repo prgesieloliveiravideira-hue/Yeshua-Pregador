@@ -28,6 +28,23 @@ import { DriveConfirmModal, type DriveConfirmAction } from './components/DriveCo
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ProjectorReceiverView } from './components/ProjectorReceiverView';
 import { PresentationLaunchModal } from './components/PresentationLaunchModal';
+import { DuplicateSermonModal } from './components/DuplicateSermonModal';
+import { ExitAppConfirmModal } from './components/ExitAppConfirmModal';
+import {
+  type AppNavLocation,
+  ROOT_HOME_LOCATION,
+  recordNavTransition,
+  resolveBackNavigation,
+} from './utils/appNavigation';
+import {
+  hasRegisteredBackHandler,
+  invokeTopBackHandler,
+} from './utils/backNavigationRegistry';
+import {
+  buildFreshSermonCopy,
+  findDuplicateSermon,
+  type DuplicateSermonMatch,
+} from './utils/sermonDuplicates';
 import { DEFAULT_SERMONS } from './data/defaultSermons';
 import { parseScriptureReference } from './data/bibleData';
 import { fetchBibleChapter } from './utils/bibleClient';
@@ -46,8 +63,11 @@ import {
 import { useBluetoothProjectionHost } from './utils/bluetoothClient';
 import {
   buildSermonBackupBundle,
+  buildSingleSermonBackupBundle,
+  buildSingleSermonBackupFilename,
   compareRevisionDates,
   mergeCloudAndLocalSermons,
+  mergeImportedSermonBackup,
   parseSermonBackupBundle,
   parseStoredSermons,
   reconcileAccountSermons,
@@ -310,18 +330,70 @@ function writePendingDeleteSermonIdsForUid(uid: string, ids: Iterable<string>): 
   } catch {}
 }
 
+function isNavGuardState(state: unknown): boolean {
+  return Boolean(
+    state && typeof state === 'object' && (state as Record<string, unknown>).__yeshuaNavGuard === true
+  );
+}
+
+function isNavRootState(state: unknown): boolean {
+  return Boolean(
+    state && typeof state === 'object' && (state as Record<string, unknown>).__yeshuaRoot === true
+  );
+}
+
+function armSingleHistoryGuard(): void {
+  if (typeof window === 'undefined' || !window.history) return;
+  try {
+    const currentState = window.history.state;
+    if (isNavGuardState(currentState)) return;
+    const url = window.location.href;
+    if (!isNavRootState(currentState)) {
+      window.history.replaceState({ __yeshuaRoot: true }, '', url);
+    }
+    window.history.pushState({ __yeshuaNavGuard: true }, '', url);
+  } catch {
+    // Ignore restricted history API environments
+  }
+}
+
 export default function App() {
   const initialParams = useMemo(() => readUrlReceiverParams(), []);
   const [isReceiverMode, setIsReceiverMode] = useState<boolean>(initialParams.isReceiver);
   const [initialReceiverCode, setInitialReceiverCode] = useState<string>(initialParams.code);
 
-  const handleExitReceiverMode = () => {
+  const handleExitReceiverMode = useCallback(() => {
     setIsReceiverMode(false);
     setInitialReceiverCode('');
     if (typeof window !== 'undefined' && window.location.search) {
-      window.history.replaceState({}, '', window.location.pathname);
+      try {
+        window.history.replaceState({ __yeshuaRoot: true }, '', window.location.pathname);
+      } catch {}
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!isReceiverMode || typeof window === 'undefined') return undefined;
+    armSingleHistoryGuard();
+
+    const handleGesture = () => {
+      armSingleHistoryGuard();
+    };
+
+    const handleReceiverPopState = () => {
+      armSingleHistoryGuard();
+      handleExitReceiverMode();
+    };
+
+    window.addEventListener('pointerdown', handleGesture, { capture: true, passive: true });
+    window.addEventListener('keydown', handleGesture, { capture: true, passive: true });
+    window.addEventListener('popstate', handleReceiverPopState);
+    return () => {
+      window.removeEventListener('pointerdown', handleGesture, true);
+      window.removeEventListener('keydown', handleGesture, true);
+      window.removeEventListener('popstate', handleReceiverPopState);
+    };
+  }, [isReceiverMode, handleExitReceiverMode]);
 
   if (isReceiverMode) {
     return (
@@ -518,6 +590,13 @@ function PreacherConsoleApp({
   const [aiWizardSource, setAiWizardSource] = useState<WizardStartMode>('active-sermon');
   const [aiWizardInitialStep, setAiWizardInitialStep] = useState<1 | 2>(1);
   const [isImportOpen, setIsImportOpen] = useState(false);
+  const [isExitConfirmOpen, setIsExitConfirmOpen] = useState(false);
+  const [exitFallbackNotice, setExitFallbackNotice] = useState<string | null>(null);
+  const [pendingDuplicateSermon, setPendingDuplicateSermon] = useState<{
+    sermon: Sermon;
+    match: DuplicateSermonMatch;
+    afterCommit?: (savedSermon: Sermon) => void;
+  } | null>(null);
   const [isBibleDrawerOpen, setIsBibleDrawerOpen] = useState(false);
   const [bibleDrawerTarget, setBibleDrawerTarget] = useState<{
     book: string;
@@ -1666,6 +1745,135 @@ function PreacherConsoleApp({
     setUiTheme(nextTheme);
   };
 
+  const commitFreshSermonRecord = useCallback(
+    (
+      incoming: Sermon,
+      options?: {
+        replaceId?: string;
+        overrideTitle?: string;
+        afterCommit?: (savedSermon: Sermon) => void;
+      }
+    ): Sermon => {
+      const currentList = sermonsRef.current;
+      const fresh = buildFreshSermonCopy(incoming, currentList, {
+        overrideTitle: options?.overrideTitle,
+      });
+
+      let replaceCleanId: string | null = null;
+      if (options?.replaceId) {
+        replaceCleanId = sanitizeId(options.replaceId, 'sermon');
+        pendingDeleteSermonIdsRef.current.add(replaceCleanId);
+        pendingDeleteSermonIdsRef.current.add(options.replaceId);
+        clearLocalSermonPending(options.replaceId);
+        syncedSermonIdsRef.current.delete(replaceCleanId);
+        syncedSermonRefsRef.current.delete(replaceCleanId);
+        if (googleUser) {
+          const uid = sanitizeId(googleUser.uid, 'user');
+          writeSyncedIdsForUid('sermons', uid, syncedSermonIdsRef.current);
+          writePendingDeleteSermonIdsForUid(uid, pendingDeleteSermonIdsRef.current);
+          const targetOldId = options.replaceId;
+          const targetCleanId = replaceCleanId;
+          void deleteSermonFromFirestore(uid, targetOldId).then((res) => {
+            if (res.ok) {
+              pendingDeleteSermonIdsRef.current.delete(targetCleanId);
+              pendingDeleteSermonIdsRef.current.delete(targetOldId);
+              writePendingDeleteSermonIdsForUid(uid, pendingDeleteSermonIdsRef.current);
+            }
+          });
+        }
+      }
+
+      markLocalSermonPending(fresh.id);
+      const nextSermonsList = commitLocalSermons((prev) => {
+        const filtered = replaceCleanId
+          ? prev.filter(
+              (s) =>
+                s.id !== options?.replaceId &&
+                sanitizeId(s.id, 'sermon') !== replaceCleanId
+            )
+          : prev;
+        return [fresh, ...filtered];
+      });
+
+      const nowMs = Date.now();
+      if (typeof window !== 'undefined') {
+        const saveRes = safeLocalStorageSetItem(
+          window.localStorage,
+          'ide_app_sermons',
+          JSON.stringify(nextSermonsList)
+        );
+        if (saveRes.ok) {
+          safeLocalStorageSetItem(window.localStorage, LOCAL_UPDATED_AT_KEY, String(nowMs));
+          safeLocalStorageSetItem(window.localStorage, 'ide_app_active_sermon_id', fresh.id);
+          lastPersistedSermonsRef.current = nextSermonsList;
+        }
+      }
+      if (hasHydratedLocalDbRef.current) {
+        void saveSnapshotToIndexedDb({
+          ...buildCurrentLocalSnapshot(),
+          updatedAt: nowMs,
+          sermons: nextSermonsList,
+          activeSermonId: fresh.id,
+        });
+      }
+
+      flushCreatedSermonImmediately(googleUser?.uid, fresh);
+      setActiveSermonId(fresh.id);
+      setCurrentTopicIndex(0);
+      if (fresh.folder && !folders.includes(fresh.folder)) {
+        setFolders((prev) => (prev.includes(fresh.folder!) ? prev : [...prev, fresh.folder!]));
+      }
+      options?.afterCommit?.(fresh);
+      return fresh;
+    },
+    [
+      googleUser,
+      folders,
+      buildCurrentLocalSnapshot,
+      clearLocalSermonPending,
+      commitLocalSermons,
+      flushCreatedSermonImmediately,
+      markLocalSermonPending,
+    ]
+  );
+
+  const enqueueSermonWithDuplicateCheck = useCallback(
+    (incoming: Sermon, afterCommit?: (savedSermon: Sermon) => void): string => {
+      const match = findDuplicateSermon(sermonsRef.current, incoming);
+      if (match) {
+        setPendingDuplicateSermon({
+          sermon: incoming,
+          match,
+          afterCommit,
+        });
+        return '';
+      }
+      const saved = commitFreshSermonRecord(incoming, { afterCommit });
+      return saved.id;
+    },
+    [commitFreshSermonRecord]
+  );
+
+  const handleResolveDuplicateReplace = useCallback(() => {
+    if (!pendingDuplicateSermon) return;
+    const { sermon, match, afterCommit } = pendingDuplicateSermon;
+    setPendingDuplicateSermon(null);
+    commitFreshSermonRecord(sermon, {
+      replaceId: match.existing.id,
+      afterCommit,
+    });
+  }, [pendingDuplicateSermon, commitFreshSermonRecord]);
+
+  const handleResolveDuplicateKeepBoth = useCallback(() => {
+    if (!pendingDuplicateSermon) return;
+    const { sermon, match, afterCommit } = pendingDuplicateSermon;
+    setPendingDuplicateSermon(null);
+    commitFreshSermonRecord(sermon, {
+      overrideTitle: match.nextVersionTitle,
+      afterCommit,
+    });
+  }, [pendingDuplicateSermon, commitFreshSermonRecord]);
+
   const handleCreateSermon = (folderName?: string, subFolderName?: string): string => {
     const targetFolder = (folderName || selectedFolder || folders[0] || 'Pregação').trim();
     const targetSubFolder =
@@ -1755,35 +1963,11 @@ function PreacherConsoleApp({
         },
       ],
     };
-    markLocalSermonPending(newS.id);
-    const nextSermonsList = commitLocalSermons((prev) => [newS, ...prev]);
-    const nowMs = Date.now();
-    if (typeof window !== 'undefined') {
-      const saveRes = safeLocalStorageSetItem(
-        window.localStorage,
-        'ide_app_sermons',
-        JSON.stringify(nextSermonsList)
-      );
-      if (saveRes.ok) {
-        safeLocalStorageSetItem(window.localStorage, LOCAL_UPDATED_AT_KEY, String(nowMs));
-        safeLocalStorageSetItem(window.localStorage, 'ide_app_active_sermon_id', newS.id);
-      }
-    }
-    if (hasHydratedLocalDbRef.current) {
-      void saveSnapshotToIndexedDb({
-        ...buildCurrentLocalSnapshot(),
-        updatedAt: nowMs,
-        sermons: nextSermonsList,
-        activeSermonId: newS.id,
-      });
-    }
-    flushCreatedSermonImmediately(googleUser?.uid, newS);
-    setActiveSermonId(newS.id);
-    if (!folders.includes(targetFolder)) {
-      const nextFolders = [...folders, targetFolder];
-      setFolders(nextFolders);
-    }
-    return newS.id;
+    return enqueueSermonWithDuplicateCheck(newS, (saved) => {
+      setTotalSeconds((saved.targetTotalMinutes || 30) * 60);
+      setMessagesView('editor');
+      setActiveTab('sermons');
+    });
   };
 
   const handleUpdateSermon = (updated: Sermon) => {
@@ -1953,36 +2137,11 @@ function PreacherConsoleApp({
       folder: targetFolder,
       ...(targetSubFolder ? { subFolder: targetSubFolder } : {}),
     };
-    markLocalSermonPending(enriched.id);
-    const nextSermonsList = commitLocalSermons((prev) => [
-      enriched,
-      ...prev.filter((s) => sanitizeId(s.id, 'sermon') !== sanitizeId(enriched.id, 'sermon')),
-    ]);
-    const nowMs = Date.now();
-    if (typeof window !== 'undefined') {
-      const saveRes = safeLocalStorageSetItem(
-        window.localStorage,
-        'ide_app_sermons',
-        JSON.stringify(nextSermonsList)
-      );
-      if (saveRes.ok) {
-        safeLocalStorageSetItem(window.localStorage, LOCAL_UPDATED_AT_KEY, String(nowMs));
-        safeLocalStorageSetItem(window.localStorage, 'ide_app_active_sermon_id', enriched.id);
-      }
-    }
-    if (hasHydratedLocalDbRef.current) {
-      void saveSnapshotToIndexedDb({
-        ...buildCurrentLocalSnapshot(),
-        updatedAt: nowMs,
-        sermons: nextSermonsList,
-        activeSermonId: enriched.id,
-      });
-    }
-    flushCreatedSermonImmediately(googleUser?.uid, enriched);
-    setActiveSermonId(enriched.id);
-    setTotalSeconds((enriched.targetTotalMinutes || 35) * 60);
-    setMessagesView('editor');
-    setActiveTab('sermons');
+    enqueueSermonWithDuplicateCheck(enriched, (saved) => {
+      setTotalSeconds((saved.targetTotalMinutes || 35) * 60);
+      setMessagesView('editor');
+      setActiveTab('sermons');
+    });
   };
 
   const openAiWizard = (source: WizardStartMode = 'active-sermon', initialStep: 1 | 2 = 1) => {
@@ -1992,11 +2151,25 @@ function PreacherConsoleApp({
   };
 
   const handleImportAndOpenAiWizard = (importedSermon: Sermon) => {
-    handleApplyFlourishOutline(importedSermon);
-    setActiveTab('sermons');
-    setAiWizardSource('active-sermon');
-    setAiWizardInitialStep(2);
-    setIsAiWizardOpen(true);
+    const targetFolder = importedSermon.folder || selectedFolder || folders[0] || 'Pregação';
+    const targetSubFolder =
+      targetFolder === 'Pregação'
+        ? importedSermon.subFolder || selectedPreachingTheme || preachingThemes[0] || 'Culto'
+        : importedSermon.subFolder;
+    const enriched: Sermon = {
+      ...importedSermon,
+      updatedAt: new Date().toISOString(),
+      folder: targetFolder,
+      ...(targetSubFolder ? { subFolder: targetSubFolder } : {}),
+    };
+    enqueueSermonWithDuplicateCheck(enriched, (saved) => {
+      setTotalSeconds((saved.targetTotalMinutes || 35) * 60);
+      setMessagesView('editor');
+      setActiveTab('sermons');
+      setAiWizardSource('active-sermon');
+      setAiWizardInitialStep(2);
+      setIsAiWizardOpen(true);
+    });
   };
 
   const handleApplyWizardToActiveSermon = (
@@ -2051,40 +2224,15 @@ function PreacherConsoleApp({
       folder: targetFolder,
       ...(targetSubFolder ? { subFolder: targetSubFolder } : {}),
     };
-    markLocalSermonPending(enriched.id);
-    const nextSermonsList = commitLocalSermons((prev) => [
-      enriched,
-      ...prev.filter((s) => sanitizeId(s.id, 'sermon') !== sanitizeId(enriched.id, 'sermon')),
-    ]);
-    const nowMs = Date.now();
-    if (typeof window !== 'undefined') {
-      const saveRes = safeLocalStorageSetItem(
-        window.localStorage,
-        'ide_app_sermons',
-        JSON.stringify(nextSermonsList)
-      );
-      if (saveRes.ok) {
-        safeLocalStorageSetItem(window.localStorage, LOCAL_UPDATED_AT_KEY, String(nowMs));
-        safeLocalStorageSetItem(window.localStorage, 'ide_app_active_sermon_id', enriched.id);
+    enqueueSermonWithDuplicateCheck(enriched, (saved) => {
+      setTotalSeconds((saved.targetTotalMinutes || 35) * 60);
+      setCurrentTopicIndex(0);
+      setMessagesView('editor');
+      setActiveTab('sermons');
+      if (openProjectionAfter) {
+        setIsProjectionOpen(true);
       }
-    }
-    if (hasHydratedLocalDbRef.current) {
-      void saveSnapshotToIndexedDb({
-        ...buildCurrentLocalSnapshot(),
-        updatedAt: nowMs,
-        sermons: nextSermonsList,
-        activeSermonId: enriched.id,
-      });
-    }
-    flushCreatedSermonImmediately(googleUser?.uid, enriched);
-    setActiveSermonId(enriched.id);
-    setTotalSeconds((enriched.targetTotalMinutes || 35) * 60);
-    setCurrentTopicIndex(0);
-    setMessagesView('editor');
-    setActiveTab('sermons');
-    if (openProjectionAfter) {
-      setIsProjectionOpen(true);
-    }
+    });
   };
 
   const handleSelectSermon = (id: string) => {
@@ -2547,37 +2695,138 @@ function PreacherConsoleApp({
     }
   };
 
-  const handleImportBackupFile = async (file: File) => {
+  const triggerJsonFileDownload = (jsonText: string, fileName: string) => {
+    const blob = new Blob([jsonText], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleExportSingleSermonBackup = (
+    targetSermon: Sermon
+  ): { ok: boolean; fileName?: string; message: string } => {
+    try {
+      const bundle = buildSingleSermonBackupBundle({
+        sermon: targetSermon,
+        backgroundAssets,
+        preacherName,
+        bibleVersion,
+        slideTheme,
+      });
+      const fileName = buildSingleSermonBackupFilename(targetSermon.title);
+      const jsonText = JSON.stringify(bundle, null, 2);
+      triggerJsonFileDownload(jsonText, fileName);
+      const msg = `Backup individual de "${targetSermon.title}" baixado (${fileName}). Envie para outro aparelho e abra em Mensagens > Importar Backup (.json) ou Ajustes > Importar Backup.`;
+      setBackupFeedback({
+        type: 'success',
+        message: msg,
+      });
+      return { ok: true, fileName, message: msg };
+    } catch {
+      const errMsg = 'Não foi possível gerar o backup individual desta mensagem.';
+      setBackupFeedback({
+        type: 'error',
+        message: errMsg,
+      });
+      return { ok: false, message: errMsg };
+    }
+  };
+
+  const handleShareSingleSermonBackup = async (
+    targetSermon: Sermon
+  ): Promise<{ ok: boolean; fileName?: string; message: string }> => {
+    try {
+      const bundle = buildSingleSermonBackupBundle({
+        sermon: targetSermon,
+        backgroundAssets,
+        preacherName,
+        bibleVersion,
+        slideTheme,
+      });
+      const fileName = buildSingleSermonBackupFilename(targetSermon.title);
+      const jsonText = JSON.stringify(bundle, null, 2);
+      const file = new File([jsonText], fileName, {
+        type: 'application/json',
+      });
+
+      if (
+        typeof navigator !== 'undefined' &&
+        typeof navigator.share === 'function' &&
+        (!navigator.canShare || navigator.canShare({ files: [file] }))
+      ) {
+        try {
+          await navigator.share({
+            title: `Mensagem: ${targetSermon.title}`,
+            text: `Backup individual da mensagem "${targetSermon.title}" (YESHUA)`,
+            files: [file],
+          });
+          return {
+            ok: true,
+            fileName,
+            message: `Backup individual "${fileName}" pronto para envio.`,
+          };
+        } catch (shareErr: unknown) {
+          if (shareErr instanceof Error && shareErr.name === 'AbortError') {
+            return {
+              ok: false,
+              message: 'Compartilhamento cancelado.',
+            };
+          }
+        }
+      }
+
+      triggerJsonFileDownload(jsonText, fileName);
+      return {
+        ok: true,
+        fileName,
+        message: `Backup individual "${fileName}" baixado neste aparelho para você enviar.`,
+      };
+    } catch {
+      return {
+        ok: false,
+        message: 'Não foi possível preparar o envio do backup desta mensagem.',
+      };
+    }
+  };
+
+  const handleImportBackupFile = async (
+    file: File
+  ): Promise<{
+    ok: boolean;
+    message: string;
+    scope?: 'full' | 'single-sermon';
+    importedSermonId?: string;
+  }> => {
     try {
       const raw = await file.text();
       const parsed = parseSermonBackupBundle(raw);
       if (!parsed) {
+        const errMsg = 'Arquivo inválido. Selecione um backup .json exportado pelo YESHUA.';
         setBackupFeedback({
           type: 'error',
-          message: 'Arquivo inválido. Selecione um backup .json exportado pelo YESHUA.',
+          message: errMsg,
         });
-        return;
+        return { ok: false, message: errMsg };
       }
 
-      const existingMap = new Map(sermons.map((s) => [sanitizeId(s.id, 'sermon'), s]));
-      let addedCount = 0;
-      let updatedCount = 0;
+      const mergedResult = mergeImportedSermonBackup({
+        existingSermons: sermons,
+        incomingSermons: parsed.sermons,
+        scope: parsed.scope,
+      });
 
-      for (const incoming of parsed.sermons) {
-        const cleanId = sanitizeId(incoming.id, 'sermon');
-        const current = existingMap.get(cleanId);
-        if (!current) {
-          existingMap.set(cleanId, incoming);
-          markLocalSermonPending(incoming.id);
-          addedCount += 1;
-        } else if (compareRevisionDates(incoming.updatedAt, current.updatedAt) > 0) {
-          existingMap.set(cleanId, incoming);
-          markLocalSermonPending(incoming.id);
-          updatedCount += 1;
-        }
+      for (const touchedId of mergedResult.touchedSermonIds) {
+        markLocalSermonPending(touchedId);
       }
 
-      const nextSermons = Array.from(existingMap.values());
+      const nextSermons = mergedResult.sermons;
       const nextFolders = Array.from(new Set([...folders, ...parsed.folders]));
       const nextThemes = Array.from(new Set([...preachingThemes, ...parsed.preachingThemes]));
       const existingNoteIds = new Set(quickNotes.map((n) => n.id));
@@ -2612,15 +2861,37 @@ function PreacherConsoleApp({
         setPreacherName(parsed.preacherName);
       }
 
+      const singleSermon =
+        parsed.scope === 'single-sermon' && parsed.sermons.length === 1
+          ? parsed.sermons[0]
+          : null;
+      const successMsg = singleSermon
+        ? `Mensagem "${singleSermon.title}" restaurada com sucesso (${
+            mergedResult.addedCount > 0
+              ? 'adicionada'
+              : mergedResult.updatedCount > 0
+              ? 'atualizada'
+              : 'já atualizada neste aparelho'
+          }). Total neste aparelho: ${nextSermons.length} mensagem(ns).`
+        : `Importação concluída: ${mergedResult.addedCount} nova(s), ${mergedResult.updatedCount} atualizada(s). Total neste aparelho: ${nextSermons.length} mensagem(ns).`;
+
       setBackupFeedback({
         type: 'success',
-        message: `Importação concluída: ${addedCount} nova(s), ${updatedCount} atualizada(s). Total neste aparelho: ${nextSermons.length} mensagem(ns).`,
+        message: successMsg,
       });
+      return {
+        ok: true,
+        message: successMsg,
+        scope: parsed.scope,
+        importedSermonId: singleSermon?.id,
+      };
     } catch {
+      const errMsg = 'Não foi possível ler o arquivo selecionado.';
       setBackupFeedback({
         type: 'error',
-        message: 'Não foi possível ler o arquivo selecionado.',
+        message: errMsg,
       });
+      return { ok: false, message: errMsg };
     }
   };
 
@@ -3260,6 +3531,216 @@ function PreacherConsoleApp({
     }
   };
 
+  const currentNavLoc: AppNavLocation = useMemo(
+    () => ({
+      isReceiverMode: false,
+      isPulpitActive,
+      activeTab,
+      messagesView,
+      selectedFolder,
+      selectedPreachingTheme,
+    }),
+    [isPulpitActive, activeTab, messagesView, selectedFolder, selectedPreachingTheme]
+  );
+
+  const navStackRef = useRef<AppNavLocation[]>([]);
+  const prevNavLocRef = useRef<AppNavLocation>(currentNavLoc);
+  const isRestoringFromBackRef = useRef<boolean>(false);
+  const allowProgrammaticExitRef = useRef<boolean>(false);
+
+  const backNavContextRef = useRef({
+    currentNavLoc,
+    isExitConfirmOpen,
+    isPendingDriveConfirmOpen: Boolean(pendingDriveConfirmAction),
+    isPendingDuplicateOpen: Boolean(pendingDuplicateSermon),
+    isSlideStyleModalOpen: slideStyleModalIndex !== null,
+    isBibleDrawerOpen,
+    isAiWizardOpen,
+    isImportOpen,
+    isFlourishOpen,
+    isLaunchModalOpen: launchModalState !== null,
+    isProjectionOpen,
+    hasActiveSermon: Boolean(activeSermon),
+    transmissionTarget,
+    isSyncingDrive,
+  });
+  backNavContextRef.current = {
+    currentNavLoc,
+    isExitConfirmOpen,
+    isPendingDriveConfirmOpen: Boolean(pendingDriveConfirmAction),
+    isPendingDuplicateOpen: Boolean(pendingDuplicateSermon),
+    isSlideStyleModalOpen: slideStyleModalIndex !== null,
+    isBibleDrawerOpen,
+    isAiWizardOpen,
+    isImportOpen,
+    isFlourishOpen,
+    isLaunchModalOpen: launchModalState !== null,
+    isProjectionOpen,
+    hasActiveSermon: Boolean(activeSermon),
+    transmissionTarget,
+    isSyncingDrive,
+  };
+
+  useEffect(() => {
+    if (isRestoringFromBackRef.current) {
+      isRestoringFromBackRef.current = false;
+      prevNavLocRef.current = currentNavLoc;
+      return;
+    }
+    navStackRef.current = recordNavTransition(
+      navStackRef.current,
+      prevNavLocRef.current,
+      currentNavLoc
+    );
+    prevNavLocRef.current = currentNavLoc;
+    armSingleHistoryGuard();
+  }, [currentNavLoc]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    armSingleHistoryGuard();
+
+    const handleGesture = () => {
+      if (!allowProgrammaticExitRef.current) {
+        armSingleHistoryGuard();
+      }
+    };
+
+    const handlePopState = () => {
+      if (allowProgrammaticExitRef.current) {
+        return;
+      }
+
+      armSingleHistoryGuard();
+      setExitFallbackNotice(null);
+
+      const ctx = backNavContextRef.current;
+      const action = resolveBackNavigation({
+        currentLocation: ctx.currentNavLoc,
+        stack: navStackRef.current,
+        hasActiveSermon: ctx.hasActiveSermon,
+        overlays: {
+          isExitConfirmOpen: ctx.isExitConfirmOpen,
+          isPendingDriveConfirmOpen: ctx.isPendingDriveConfirmOpen,
+          isPendingDuplicateOpen: ctx.isPendingDuplicateOpen,
+          isSlideStyleModalOpen: ctx.isSlideStyleModalOpen,
+          isBibleDrawerOpen: ctx.isBibleDrawerOpen,
+          isAiWizardOpen: ctx.isAiWizardOpen,
+          isImportOpen: ctx.isImportOpen,
+          isFlourishOpen: ctx.isFlourishOpen,
+          isLaunchModalOpen: ctx.isLaunchModalOpen,
+          isProjectionOpen: ctx.isProjectionOpen,
+          hasRegisteredSubModal: hasRegisteredBackHandler(),
+        },
+      });
+
+      switch (action.type) {
+        case 'close-sub-modal':
+          invokeTopBackHandler();
+          break;
+        case 'close-exit-confirm':
+          setIsExitConfirmOpen(false);
+          break;
+        case 'close-overlay':
+          switch (action.overlay) {
+            case 'isPendingDriveConfirmOpen':
+              if (!ctx.isSyncingDrive) setPendingDriveConfirmAction(null);
+              break;
+            case 'isPendingDuplicateOpen':
+              setPendingDuplicateSermon(null);
+              break;
+            case 'isSlideStyleModalOpen':
+              setSlideStyleModalIndex(null);
+              break;
+            case 'isBibleDrawerOpen':
+              setIsBibleDrawerOpen(false);
+              break;
+            case 'isAiWizardOpen':
+              setIsAiWizardOpen(false);
+              break;
+            case 'isImportOpen':
+              setIsImportOpen(false);
+              break;
+            case 'isFlourishOpen':
+              setIsFlourishOpen(false);
+              break;
+            case 'isLaunchModalOpen':
+              setLaunchModalState(null);
+              break;
+            case 'isProjectionOpen':
+              setIsProjectionOpen(false);
+              break;
+            default:
+              break;
+          }
+          break;
+        case 'navigate': {
+          isRestoringFromBackRef.current = true;
+          navStackRef.current = action.nextStack;
+          const target = action.target;
+          if (ctx.currentNavLoc.isPulpitActive && !target.isPulpitActive) {
+            if (shouldDisconnectOnExitPulpit(ctx.transmissionTarget)) {
+              stopTransmission();
+            }
+            setIsProjectionOpen(false);
+            setIsPulpitActive(false);
+          }
+          setSelectedFolder(target.selectedFolder || 'Pregação');
+          setSelectedPreachingTheme(target.selectedPreachingTheme ?? null);
+          setMessagesView(target.messagesView || 'folders');
+          setActiveTab(target.activeTab || ROOT_HOME_LOCATION.activeTab);
+          break;
+        }
+        case 'prompt-exit':
+          setIsExitConfirmOpen(true);
+          break;
+      }
+    };
+
+    window.addEventListener('pointerdown', handleGesture, { capture: true, passive: true });
+    window.addEventListener('keydown', handleGesture, { capture: true, passive: true });
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('pointerdown', handleGesture, true);
+      window.removeEventListener('keydown', handleGesture, true);
+      window.removeEventListener('popstate', handlePopState);
+    };
+  }, [stopTransmission]);
+
+  const handleConfirmExitApp = useCallback(() => {
+    setIsExitConfirmOpen(false);
+    setExitFallbackNotice(null);
+    allowProgrammaticExitRef.current = true;
+
+    if (typeof window === 'undefined') return;
+
+    try {
+      window.close();
+    } catch {}
+
+    window.setTimeout(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      const isGuard = isNavGuardState(window.history.state);
+      if (window.history.length > 2) {
+        try {
+          window.history.go(isGuard ? -2 : -1);
+        } catch {}
+      }
+      window.setTimeout(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          return;
+        }
+        allowProgrammaticExitRef.current = false;
+        armSingleHistoryGuard();
+        setExitFallbackNotice(
+          'Seus dados estão salvos com segurança. Como esta janela está aberta no navegador, feche a aba normalmente para encerrar.'
+        );
+      }, 320);
+    }, 120);
+  }, []);
+
   // If Pulpit Mode is active, render full-screen pulpit focus interface
   if (isPulpitActive && activeSermon) {
     return (
@@ -3478,9 +3959,11 @@ function PreacherConsoleApp({
             onOpenFlourish={() => setIsFlourishOpen(true)}
             onOpenAiPresentation={(source) => openAiWizard(source || 'new-idea')}
             onCreateBlankSermon={() => {
-              handleCreateSermon(selectedFolder || 'Pregação');
-              setMessagesView('editor');
-              setActiveTab('sermons');
+              const createdId = handleCreateSermon(selectedFolder || 'Pregação');
+              if (createdId) {
+                setMessagesView('editor');
+                setActiveTab('sermons');
+              }
             }}
             onOpenBiblePassage={(book, chapter, verse) => {
               setRequestedBiblePassage({
@@ -3637,6 +4120,9 @@ function PreacherConsoleApp({
             hasDriveToken={Boolean(driveAccessToken)}
             onRequestUploadAudioToDrive={handleRequestUploadAudioToDrive}
             onEnsurePlayableAudioUrl={ensurePlayableAudioUrl}
+            onExportSingleSermonBackup={handleExportSingleSermonBackup}
+            onShareSingleSermonBackup={handleShareSingleSermonBackup}
+            onImportBackupFile={handleImportBackupFile}
           />
         )}
 
@@ -4546,6 +5032,7 @@ function PreacherConsoleApp({
             onOpenTimer={() => setActiveTab('pulpit')}
             onOpenImport={() => setIsImportOpen(true)}
             onOpenFlourish={() => setIsFlourishOpen(true)}
+            onRequestCloseApp={() => setIsExitConfirmOpen(true)}
           />
         )}
       </main>
@@ -4694,9 +5181,17 @@ function PreacherConsoleApp({
         onClose={() => setIsImportOpen(false)}
         onImportComplete={(importedSermon) => {
           handleApplyFlourishOutline(importedSermon);
-          setActiveTab('sermons');
         }}
         onImportAndOpenAiWizard={handleImportAndOpenAiWizard}
+      />
+
+      <DuplicateSermonModal
+        isOpen={Boolean(pendingDuplicateSermon)}
+        match={pendingDuplicateSermon?.match || null}
+        incomingTitle={pendingDuplicateSermon?.sermon.title || ''}
+        onReplace={handleResolveDuplicateReplace}
+        onKeepBoth={handleResolveDuplicateKeepBoth}
+        onCancel={() => setPendingDuplicateSermon(null)}
       />
 
       <BibleDrawer
@@ -4879,6 +5374,36 @@ function PreacherConsoleApp({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      <ExitAppConfirmModal
+        isOpen={isExitConfirmOpen}
+        onStay={() => {
+          setIsExitConfirmOpen(false);
+          armSingleHistoryGuard();
+        }}
+        onConfirmExit={handleConfirmExitApp}
+      />
+
+      {exitFallbackNotice && (
+        <div
+          role="status"
+          data-testid="exit-app-fallback-notice"
+          className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[85] max-w-md w-[calc(100%-2rem)] rounded-2xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] px-4 py-3 shadow-xl flex items-start gap-3"
+        >
+          <Power className="w-4 h-4 text-[#D99B00] shrink-0 mt-0.5" />
+          <p className="text-xs text-stone-700 dark:text-slate-200 leading-relaxed flex-1">
+            {exitFallbackNotice}
+          </p>
+          <button
+            type="button"
+            onClick={() => setExitFallbackNotice(null)}
+            aria-label="Fechar aviso"
+            className="text-stone-400 hover:text-stone-700 dark:hover:text-white p-0.5 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 

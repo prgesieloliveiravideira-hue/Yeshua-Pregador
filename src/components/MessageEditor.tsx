@@ -36,6 +36,9 @@ import {
   CalendarCheck,
   MapPin,
   Church,
+  HardDrive,
+  Download,
+  Share2,
 } from 'lucide-react';
 import {
   BibleVersion,
@@ -79,6 +82,7 @@ import { PreachedRecordsModal } from './PreachedRecordsModal';
 import { RichNotesEditor } from './RichNotesEditor';
 import type { WizardStartMode } from './AiPresentationWizardModal';
 import type { FolderHeaderConfig } from './Header';
+import { useBackButtonHandler } from '../utils/backNavigationRegistry';
 
 export type MessagesScreenView = 'folders' | 'folder' | 'favorites' | 'editor';
 
@@ -123,6 +127,22 @@ interface MessageEditorProps {
     track: NonNullable<Sermon['audioTrack']>,
     sermonId: string
   ) => Promise<string>;
+  onExportSingleSermonBackup?: (sermon: Sermon) => {
+    ok: boolean;
+    fileName?: string;
+    message: string;
+  };
+  onShareSingleSermonBackup?: (sermon: Sermon) => Promise<{
+    ok: boolean;
+    fileName?: string;
+    message: string;
+  }>;
+  onImportBackupFile?: (file: File) => Promise<{
+    ok: boolean;
+    message: string;
+    scope?: 'full' | 'single-sermon';
+    importedSermonId?: string;
+  }>;
 }
 
 function downloadSermonOutlineTxt(sermon: Sermon) {
@@ -206,6 +226,9 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
   hasDriveToken = false,
   onRequestUploadAudioToDrive,
   onEnsurePlayableAudioUrl,
+  onExportSingleSermonBackup,
+  onShareSingleSermonBackup,
+  onImportBackupFile,
 }) => {
   const activeSermon = sermons.find((s) => s.id === activeSermonId) || sermons[0];
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
@@ -239,11 +262,72 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
   const [isPreachedModalOpen, setIsPreachedModalOpen] = useState(false);
   const [modalSermon, setModalSermon] = useState<Sermon | null>(null);
 
+  useBackButtonHandler(showAddMenu, () => setShowAddMenu(false));
+  useBackButtonHandler(openRowMenuId !== null, () => setOpenRowMenuId(null));
+  useBackButtonHandler(isCreatingFolder, () => setIsCreatingFolder(false));
+  useBackButtonHandler(isCreatingThemeFolder, () => setIsCreatingThemeFolder(false));
+  useBackButtonHandler(confirmDeleteFolder, () => setConfirmDeleteFolder(false));
+  useBackButtonHandler(confirmDeleteThemeFolder, () => setConfirmDeleteThemeFolder(false));
+  useBackButtonHandler(confirmDeleteSermonId !== null, () => setConfirmDeleteSermonId(null));
+  useBackButtonHandler(isPreachedModalOpen, () => {
+    setIsPreachedModalOpen(false);
+    setModalSermon(null);
+  });
+  useBackButtonHandler(styleModalTopicIndex !== null, () => setStyleModalTopicIndex(null));
+
   // Inline editor state for active sermon
   const [isInlineAddingPreached, setIsInlineAddingPreached] = useState(false);
   const [inlineEditingPreachedId, setInlineEditingPreachedId] = useState<string | null>(null);
   const [inlinePreachedDate, setInlinePreachedDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [inlinePreachedNotes, setInlinePreachedNotes] = useState('');
+
+  // Individual sermon backup & .json restore state
+  const backupImportInputRef = useRef<HTMLInputElement | null>(null);
+  const [sermonBackupNotice, setSermonBackupNotice] = useState<{
+    type: 'success' | 'error';
+    message: string;
+    sermonId?: string;
+  } | null>(null);
+
+  const canShareSingleBackup =
+    typeof navigator !== 'undefined' && typeof navigator.share === 'function';
+
+  const handleExportIndividualBackup = (targetSermon: Sermon) => {
+    if (!onExportSingleSermonBackup) return;
+    const res = onExportSingleSermonBackup(targetSermon);
+    setSermonBackupNotice({
+      type: res.ok ? 'success' : 'error',
+      message: res.message,
+      sermonId: targetSermon.id,
+    });
+  };
+
+  const handleShareIndividualBackup = async (targetSermon: Sermon) => {
+    if (!onShareSingleSermonBackup) return;
+    const res = await onShareSingleSermonBackup(targetSermon);
+    setSermonBackupNotice({
+      type: res.ok ? 'success' : 'error',
+      message: res.message,
+      sermonId: targetSermon.id,
+    });
+  };
+
+  const handleBackupImportFileSelected = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onImportBackupFile) return;
+    const res = await onImportBackupFile(file);
+    setSermonBackupNotice({
+      type: res.ok ? 'success' : 'error',
+      message: res.message,
+      sermonId: res.importedSermonId,
+    });
+    if (res.ok && res.importedSermonId) {
+      onSelectSermon(res.importedSermonId);
+    }
+  };
 
   const defaultThemeName = preachingThemes.includes('Culto')
     ? 'Culto'
@@ -391,8 +475,10 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
             <button
               type="button"
               onClick={() => {
-                onCreateSermon(selectedFolder || folders[0] || 'Pregação');
-                onChangeScreenView('editor');
+                const createdId = onCreateSermon(selectedFolder || folders[0] || 'Pregação');
+                if (createdId) {
+                  onChangeScreenView('editor');
+                }
               }}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-4 py-2 text-xs font-bold text-stone-950 shadow-sm transition-colors whitespace-nowrap"
             >
@@ -536,7 +622,55 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
               </button>
             </>
           )}
+          {onImportBackupFile && (
+            <button
+              type="button"
+              data-testid="folders-import-backup-btn"
+              onClick={() => backupImportInputRef.current?.click()}
+              className="inline-flex items-center gap-2 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] px-4 py-2.5 text-xs font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700] transition-colors"
+            >
+              <HardDrive className="w-4 h-4 text-[#D99B00]" />
+              <span>Importar Backup (.json)</span>
+            </button>
+          )}
         </div>
+
+        <input
+          ref={backupImportInputRef}
+          type="file"
+          accept=".json,application/json"
+          data-testid="message-backup-import-input"
+          className="hidden"
+          onChange={(e) => void handleBackupImportFileSelected(e)}
+        />
+
+        {sermonBackupNotice && (
+          <div
+            role="status"
+            data-testid="sermon-backup-feedback"
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-xs ${
+              sermonBackupNotice.type === 'success'
+                ? 'border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-900 dark:text-emerald-200'
+                : 'border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {sermonBackupNotice.type === 'success' ? (
+                <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
+              )}
+              <span>{sermonBackupNotice.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSermonBackupNotice(null)}
+              className="font-semibold underline shrink-0"
+            >
+              Fechar
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -717,6 +851,21 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                       <span>Já Ministrei (Datas)</span>
                     </button>
 
+                    {onExportSingleSermonBackup && (
+                      <button
+                        type="button"
+                        data-testid={`row-menu-backup-${s.id}`}
+                        onClick={() => {
+                          setOpenRowMenuId(null);
+                          handleExportIndividualBackup(s);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
+                      >
+                        <HardDrive className="w-3.5 h-3.5 text-[#D99B00]" />
+                        <span>Backup da Mensagem (.json)</span>
+                      </button>
+                    )}
+
                     {sermonFolder === 'Pregação' && orderedThemeNames.length > 1 && (
                       <div className="border-t border-[#EFECE4] dark:border-slate-800 pt-1 mt-1">
                         <span className="block px-2.5 py-1 text-[10px] font-mono uppercase text-stone-400">
@@ -871,6 +1020,43 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
           </div>
         )}
 
+        <input
+          ref={backupImportInputRef}
+          type="file"
+          accept=".json,application/json"
+          data-testid="message-backup-import-input"
+          className="hidden"
+          onChange={(e) => void handleBackupImportFileSelected(e)}
+        />
+
+        {sermonBackupNotice && (
+          <div
+            role="status"
+            data-testid="sermon-backup-feedback"
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-xs ${
+              sermonBackupNotice.type === 'success'
+                ? 'border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-900 dark:text-emerald-200'
+                : 'border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {sermonBackupNotice.type === 'success' ? (
+                <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              ) : (
+                <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
+              )}
+              <span>{sermonBackupNotice.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSermonBackupNotice(null)}
+              className="font-semibold underline shrink-0"
+            >
+              Fechar
+            </button>
+          </div>
+        )}
+
         {/* Search bar: "Buscar nesta pasta..." */}
         <div className="relative">
           <Search className="w-4 h-4 text-stone-400 absolute left-4 top-3" />
@@ -942,11 +1128,13 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                 type="button"
                 onClick={() => {
                   setShowAddMenu(false);
-                  onCreateSermon(
+                  const createdId = onCreateSermon(
                     screenView === 'folder' ? selectedFolder : folders[0] || 'Pregação',
                     isPreachingFolder ? selectedPreachingTheme || defaultThemeName : undefined
                   );
-                  onChangeScreenView('editor');
+                  if (createdId) {
+                    onChangeScreenView('editor');
+                  }
                 }}
                 className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
               >
@@ -1004,6 +1192,20 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                     <span>Criar Apresentação por IA</span>
                   </button>
                 </>
+              )}
+              {onImportBackupFile && (
+                <button
+                  type="button"
+                  data-testid="folder-import-backup-btn"
+                  onClick={() => {
+                    setShowAddMenu(false);
+                    backupImportInputRef.current?.click();
+                  }}
+                  className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800 border-t border-[#EFECE4] dark:border-slate-800 mt-1"
+                >
+                  <HardDrive className="w-3.5 h-3.5 text-[#D99B00]" />
+                  <span>Importar Backup (.json)</span>
+                </button>
               )}
             </div>
           )}
@@ -2286,6 +2488,81 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
             </div>
           )}
         </div>
+
+        {onExportSingleSermonBackup && (
+          <div
+            data-testid="sermon-individual-backup-card"
+            className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 p-3.5 space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#FDF8EC] dark:bg-amber-500/15 text-[#D99B00] shrink-0">
+                  <HardDrive className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-xs font-bold text-stone-900 dark:text-white">
+                    Backup da Mensagem (Individual)
+                  </h3>
+                  <p className="text-[11px] text-stone-500 dark:text-slate-400">
+                    Gera um arquivo só desta mensagem (.json) com tópicos, slides e fundos para enviar a outro aparelho.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {canShareSingleBackup && onShareSingleSermonBackup && (
+                  <button
+                    type="button"
+                    data-testid="sermon-individual-share-btn"
+                    onClick={() => void handleShareIndividualBackup(activeSermon)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] hover:border-[#F5B700] px-3 py-1.5 text-xs font-semibold text-stone-700 dark:text-slate-200 transition-colors cursor-pointer"
+                  >
+                    <Share2 className="w-3.5 h-3.5 text-[#D99B00]" />
+                    <span>Enviar</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  data-testid="sermon-individual-backup-btn"
+                  onClick={() => handleExportIndividualBackup(activeSermon)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#F5B700]/60 bg-[#FEF8E3] dark:bg-amber-500/15 hover:bg-[#F5B700]/25 px-3.5 py-1.5 text-xs font-bold text-[#8C5B00] dark:text-[#F5B700] transition-colors cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Backup da Mensagem</span>
+                </button>
+              </div>
+            </div>
+
+            {sermonBackupNotice && sermonBackupNotice.sermonId === activeSermon.id && (
+              <div
+                role="status"
+                data-testid="editor-sermon-backup-feedback"
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+                  sermonBackupNotice.type === 'success'
+                    ? 'border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/35 text-emerald-900 dark:text-emerald-200'
+                    : 'border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200'
+                }`}
+              >
+                <span className="flex items-center gap-1.5 min-w-0">
+                  {sermonBackupNotice.type === 'success' ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                  )}
+                  <span>{sermonBackupNotice.message}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSermonBackupNotice(null)}
+                  className="font-semibold underline shrink-0"
+                >
+                  Fechar
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {activeSermon.importAudit && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#EFECE4] dark:border-slate-800 pt-3 text-xs text-stone-700 dark:text-slate-300">

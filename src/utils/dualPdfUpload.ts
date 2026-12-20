@@ -9,11 +9,16 @@ import {
   applyOriginalDeckToSermon,
   type ExtractedOriginalSlide,
 } from './originalDeckBuilder';
+import {
+  normalizeZipEntryPath,
+  renderPptxSlidesToExtractedSlides,
+} from './pptxCanvasRenderer';
+import { auth } from '../firebase';
+import { uploadFileToFirebaseStorage } from './firebaseStorageSync';
 
 export const MAX_DUAL_PDF_CLIENT_BYTES = 50 * 1024 * 1024;
 const MAX_INLINE_MESSAGE_PDF_BYTES = 4 * 1024 * 1024;
 const MAX_INLINE_PPTX_BYTES = 6 * 1024 * 1024;
-const MAX_RENDERED_IMAGES_TOTAL_BYTES = 3.5 * 1024 * 1024;
 
 export type CrossRefSlidesKind = 'pptx' | 'pdf';
 export type CrossRefMessageKind = 'docx' | 'doc' | 'pdf' | 'txt';
@@ -233,42 +238,7 @@ async function inflateRawBrowser(compressed: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(buf);
 }
 
-function decodeXmlText(raw: string): string {
-  return raw
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'");
-}
-
-function parsePptxParagraphsBrowser(xmlStr: string): string[] {
-  const paragraphs: string[] = [];
-  const pRegex = /<a:p(?:\s[^>]*)?>([\s\S]*?)<\/a:p>/gi;
-  let pm: RegExpExecArray | null;
-  while ((pm = pRegex.exec(xmlStr)) !== null) {
-    const inner = pm[1];
-    const parts: string[] = [];
-    const tRegex = /<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>/gi;
-    let tm: RegExpExecArray | null;
-    while ((tm = tRegex.exec(inner)) !== null) {
-      parts.push(decodeXmlText(tm[1]));
-    }
-    const line = parts.join('').replace(/\s+/g, ' ').trim();
-    if (line) paragraphs.push(line);
-  }
-  return paragraphs;
-}
-
-const MAX_SLIDE_DATA_URL_CHARS = 650_000;
-
-function mimeFromMediaPath(entryName: string): string {
-  const lower = entryName.toLowerCase();
-  if (lower.endsWith('.png')) return 'image/png';
-  if (lower.endsWith('.webp')) return 'image/webp';
-  if (lower.endsWith('.gif')) return 'image/gif';
-  return 'image/jpeg';
-}
+const MAX_SLIDE_DATA_URL_CHARS = 190_000;
 
 async function compressDataUrlToMaxChars(
   dataUrl: string,
@@ -283,11 +253,13 @@ async function compressDataUrlToMaxChars(
     const img = new Image();
     img.onload = () => {
       try {
-        const steps: Array<{ maxWidth: number; quality: number }> = [
-          { maxWidth: 1920, quality: 0.92 },
-          { maxWidth: 1440, quality: 0.88 },
-          { maxWidth: 1200, quality: 0.82 },
-          { maxWidth: 960, quality: 0.78 },
+        const steps: Array<{ mime: string; maxWidth: number; quality: number }> = [
+          { mime: 'image/webp', maxWidth: 1440, quality: 0.86 },
+          { mime: 'image/webp', maxWidth: 1280, quality: 0.78 },
+          { mime: 'image/jpeg', maxWidth: 1440, quality: 0.84 },
+          { mime: 'image/jpeg', maxWidth: 1280, quality: 0.76 },
+          { mime: 'image/jpeg', maxWidth: 1080, quality: 0.72 },
+          { mime: 'image/jpeg', maxWidth: 900, quality: 0.66 },
         ];
         const canvas = document.createElement('canvas');
         const ctx = canvas.getContext('2d');
@@ -302,7 +274,7 @@ async function compressDataUrlToMaxChars(
           canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
           ctx.clearRect(0, 0, canvas.width, canvas.height);
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          const candidate = canvas.toDataURL('image/jpeg', step.quality);
+          const candidate = canvas.toDataURL(step.mime, step.quality);
           best = candidate;
           if (candidate.length <= maxChars) {
             resolve(candidate);
@@ -319,13 +291,77 @@ async function compressDataUrlToMaxChars(
   });
 }
 
-async function compressMediaBytesToDataUrl(
-  bytes: Uint8Array,
-  mimeType: string,
-  _maxChars = 15_000_000
-): Promise<string | undefined> {
-  if (!bytes || bytes.length === 0) return undefined;
-  return `data:${mimeType};base64,${uint8ArrayToBase64(bytes)}`;
+function dataUrlToBlobClient(dataUrl: string): { blob: Blob; ext: string; mime: string } | null {
+  const match = /^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/.exec(dataUrl);
+  if (!match) return null;
+  try {
+    const mime = match[1].toLowerCase();
+    const binary = atob(match[2]);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const ext =
+      mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : mime === 'image/gif' ? 'gif' : 'jpg';
+    return { blob: new Blob([bytes.buffer], { type: mime }), ext, mime };
+  } catch {
+    return null;
+  }
+}
+
+export async function uploadOriginalSlideImagesToCloudIfSignedIn(
+  slides: ExtractedOriginalSlide[],
+  onProgress?: (label: string) => void
+): Promise<ExtractedOriginalSlide[]> {
+  const uid = auth?.currentUser?.uid;
+  if (!uid || !Array.isArray(slides) || slides.length === 0) {
+    return slides;
+  }
+
+  const next = slides.map((s) => ({ ...s }));
+  const pendingIndices = next
+    .map((s, idx) => (s.imageDataUrl && s.imageDataUrl.startsWith('data:image/') ? idx : -1))
+    .filter((idx) => idx >= 0);
+
+  if (pendingIndices.length === 0) return next;
+
+  const CONCURRENCY = 4;
+  let completed = 0;
+  for (let start = 0; start < pendingIndices.length; start += CONCURRENCY) {
+    const batch = pendingIndices.slice(start, start + CONCURRENCY);
+    onProgress?.(
+      `Salvando slides originais na nuvem (${Math.min(
+        pendingIndices.length,
+        start + batch.length
+      )}/${pendingIndices.length})...`
+    );
+    await Promise.all(
+      batch.map(async (idx) => {
+        const slide = next[idx];
+        if (!slide.imageDataUrl) return;
+        const parsed = dataUrlToBlobClient(slide.imageDataUrl);
+        if (!parsed) return;
+        try {
+          const uploaded = await uploadFileToFirebaseStorage({
+            uid,
+            file: parsed.blob,
+            fileName: `slide-${String(slide.slideNumber || idx + 1).padStart(2, '0')}.${parsed.ext}`,
+            contentType: parsed.mime,
+            category: 'backgrounds',
+          });
+          if (uploaded?.url) {
+            slide.imageDataUrl = uploaded.url;
+          }
+        } catch {
+          // Graceful fallback: keep compressed <=190KB data URL locally
+        } finally {
+          completed++;
+        }
+      })
+    );
+  }
+  void completed;
+  return next;
 }
 
 export async function extractOriginalPptxSlides(
@@ -369,12 +405,13 @@ export async function extractOriginalPptxSlides(
     const entryName = utf8Decoder.decode(bytes.subarray(cursor + 46, cursor + 46 + nameLen));
     cursor += 46 + nameLen + extraLen + commentLen;
 
+    const normName = normalizeZipEntryPath(entryName);
     const isXmlEntry =
-      /^ppt\/(?:slides\/(?:slide\d+\.xml|_rels\/slide\d+\.xml\.rels)|notesSlides\/notesSlide\d+\.xml)$/i.test(
-        entryName
+      /^ppt\/(?:presentation\.xml|_rels\/presentation\.xml\.rels|theme\/[^/]+\.xml|slideMasters\/(?:slideMaster\d+\.xml|_rels\/slideMaster\d+\.xml\.rels)|slideLayouts\/(?:slideLayout\d+\.xml|_rels\/slideLayout\d+\.xml\.rels)|slides\/(?:slide\d+\.xml|_rels\/slide\d+\.xml\.rels)|notesSlides\/notesSlide\d+\.xml)$/i.test(
+        normName
       );
     const isMediaEntry =
-      includeImages && /^ppt\/media\/.+\.(?:png|jpe?g|webp|gif)$/i.test(entryName);
+      includeImages && /^ppt\/media\/.+\.(?:png|jpe?g|webp|gif|svg|bmp)$/i.test(normName);
 
     if (!isXmlEntry && !isMediaEntry) {
       continue;
@@ -398,9 +435,9 @@ export async function extractOriginalPptxSlides(
           : null;
       if (rawData) {
         if (isXmlEntry) {
-          xmlEntries.set(entryName, utf8Decoder.decode(rawData));
-        } else if (isMediaEntry && rawData.length <= 6 * 1024 * 1024) {
-          mediaEntries.set(entryName.toLowerCase(), rawData);
+          xmlEntries.set(normName, utf8Decoder.decode(rawData));
+        } else if (isMediaEntry && rawData.length <= 10 * 1024 * 1024) {
+          mediaEntries.set(normName.toLowerCase(), rawData);
         }
       }
     } catch {
@@ -408,119 +445,13 @@ export async function extractOriginalPptxSlides(
     }
   }
 
-  const slideKeys = Array.from(xmlEntries.keys())
-    .map((k) => {
-      const m = /^ppt\/slides\/slide(\d+)\.xml$/i.exec(k);
-      return m ? { num: parseInt(m[1], 10), key: k } : null;
-    })
-    .filter((v): v is { num: number; key: string } => v !== null)
-    .sort((a, b) => a.num - b.num);
-
-  const summaryBlocks: string[] = [];
-  const textBlocks: string[] = [];
-  const originalSlides: ExtractedOriginalSlide[] = [];
-
-  for (let i = 0; i < slideKeys.length; i++) {
-    const orderNum = i + 1;
-    const xmlStr = xmlEntries.get(slideKeys[i].key) || '';
-
-    let title = '';
-    const bodyLines: string[] = [];
-    const spRegex = /<p:sp\b[^>]*>([\s\S]*?)<\/p:sp>/gi;
-    let spMatch: RegExpExecArray | null;
-
-    while ((spMatch = spRegex.exec(xmlStr)) !== null) {
-      const spXml = spMatch[1];
-      const isSlideNum = /<p:ph[^>]*type="sldNum"/i.test(spXml);
-      if (isSlideNum) continue;
-      const isTitlePlaceholder = /<p:ph[^>]*type="(?:title|ctrTitle)"/i.test(spXml);
-      const paras = parsePptxParagraphsBrowser(spXml);
-      if (paras.length === 0) continue;
-      if (isTitlePlaceholder && !title) {
-        title = paras.join(' ').trim();
-      } else {
-        bodyLines.push(...paras);
-      }
-    }
-
-    if (!title && bodyLines.length === 0) {
-      const allParas = parsePptxParagraphsBrowser(xmlStr);
-      if (allParas.length > 0) {
-        title = allParas[0];
-        bodyLines.push(...allParas.slice(1));
-      }
-    } else if (!title && bodyLines.length > 0) {
-      title = bodyLines.shift() || '';
-    }
-
-    const bgHexMatch = /<p:bg\b[\s\S]*?<a:srgbClr\s+val="([0-9A-Fa-f]{6})"/i.exec(xmlStr);
-    const backgroundHex = bgHexMatch ? `#${bgHexMatch[1].toUpperCase()}` : undefined;
-
-    let notesText = '';
-    let imageDataUrl: string | undefined;
-    const rels = xmlEntries.get(`ppt/slides/_rels/slide${slideKeys[i].num}.xml.rels`);
-    if (rels) {
-      const notesMatch = /Target="[^"]*?(notesSlide\d+\.xml)"/i.exec(rels);
-      if (notesMatch) {
-        const notesXml = xmlEntries.get(`ppt/notesSlides/${notesMatch[1]}`);
-        if (notesXml) {
-          notesText = parsePptxParagraphsBrowser(notesXml)
-            .filter((l) => !/^\d{1,3}$/.test(l.trim()))
-            .join('\n')
-            .trim();
-        }
-      }
-
-      if (includeImages) {
-        const imgTargets: Array<{ key: string; bytes: Uint8Array }> = [];
-        const imgRegex = /Target="[^"]*?(media\/[^"]+\.(?:png|jpe?g|webp|gif))"/gi;
-        let im: RegExpExecArray | null;
-        while ((im = imgRegex.exec(rels)) !== null) {
-          const mediaKey = `ppt/${im[1].replace(/^\/+/, '').toLowerCase()}`;
-          const mediaBytes = mediaEntries.get(mediaKey);
-          if (mediaBytes) {
-            imgTargets.push({ key: mediaKey, bytes: mediaBytes });
-          }
-        }
-        imgTargets.sort((a, b) => b.bytes.length - a.bytes.length);
-        if (imgTargets[0]) {
-          imageDataUrl = await compressMediaBytesToDataUrl(
-            imgTargets[0].bytes,
-            mimeFromMediaPath(imgTargets[0].key)
-          );
-        }
-      }
-    }
-
-    const textCombinedLen = `${title} ${bodyLines.join(' ')}`.trim().length;
-    const isFullImageSlide = Boolean(imageDataUrl && textCombinedLen < 35);
-    const promptTitle = title || `Slide ${orderNum}`;
-
-    originalSlides.push({
-      slideNumber: orderNum,
-      title: isFullImageSlide ? '' : title,
-      bodyLines: isFullImageSlide ? [] : bodyLines,
-      notesText,
-      ...(imageDataUrl ? { imageDataUrl } : {}),
-      isFullImageSlide,
-      ...(backgroundHex ? { backgroundHex } : {}),
-    });
-
-    textBlocks.push(
-      `[Slide ${orderNum}] ${[promptTitle, ...bodyLines, notesText].filter(Boolean).join('\n')}`
-    );
-    const block = [`[Slide ${orderNum} de ${slideKeys.length}] Título: ${promptTitle}`];
-    if (bodyLines.length > 0) block.push(`  Pontos no slide: ${bodyLines.join(' | ')}`);
-    if (notesText) block.push(`  Notas do apresentador no PowerPoint: ${notesText}`);
-    summaryBlocks.push(block.join('\n'));
-  }
-
-  return {
-    slideCount: slideKeys.length,
-    combinedText: textBlocks.join('\n\n'),
-    summaryForPrompt: summaryBlocks.join('\n\n'),
-    originalSlides,
-  };
+  return await renderPptxSlidesToExtractedSlides({
+    xmlEntries,
+    mediaEntries,
+    includeImages,
+    maxDataUrlChars: MAX_SLIDE_DATA_URL_CHARS,
+    targetWidthPx: 1440,
+  });
 }
 
 async function renderPdfInBrowser(
@@ -598,14 +529,9 @@ async function renderPdfInBrowser(
         return out;
       };
 
-      const initialWidth = pageCount > 18 ? Math.min(options.width, 800) : options.width;
-      const initialQuality = pageCount > 18 ? Math.min(options.quality, 0.68) : options.quality;
-      let rendered = await renderBatch(initialWidth, initialQuality);
-
-      const totalB64Bytes = rendered.reduce((acc, item) => acc + item.dataBase64.length, 0);
-      if (totalB64Bytes > MAX_RENDERED_IMAGES_TOTAL_BYTES) {
-        rendered = await renderBatch(640, 0.58);
-      }
+      const initialWidth = pageCount > 18 ? Math.min(options.width, 1180) : options.width;
+      const initialQuality = pageCount > 18 ? Math.min(options.quality, 0.78) : options.quality;
+      const rendered = await renderBatch(initialWidth, initialQuality);
 
       pageImages.push(...rendered);
     }
@@ -624,20 +550,20 @@ export async function extractOriginalDeckSlides(
     deckFile.fileKind === 'pptx' || deckFile.fileName.toLowerCase().endsWith('.pptx');
 
   if (isPptx) {
-    onProgress?.('Lendo slides originais do PowerPoint...');
+    onProgress?.('Renderizando slides originais do PowerPoint...');
     const parsed = await extractOriginalPptxSlides(deckFile.bytes, { includeImages: true });
     if (parsed.originalSlides.length === 0) {
       throw new Error('Nenhum slide encontrado no arquivo PowerPoint enviado.');
     }
-    return parsed.originalSlides;
+    return await uploadOriginalSlideImagesToCloudIfSignedIn(parsed.originalSlides, onProgress);
   }
 
   onProgress?.('Capturando imagem fiel de cada slide do PDF...');
   const rendered = await renderPdfInBrowser(deckFile.bytes, {
     renderImages: true,
     maxPages: 40,
-    width: 1920,
-    quality: 0.95,
+    width: 1440,
+    quality: 0.86,
     extractPerPageTitles: true,
     onProgress,
     progressPrefix: 'Convertendo slide',
@@ -647,7 +573,7 @@ export async function extractOriginalDeckSlides(
     throw new Error('Não foi possível ler as páginas do PDF de slides enviado.');
   }
 
-  return rendered.pageImages.map((img, idx) => ({
+  const mappedSlides: ExtractedOriginalSlide[] = rendered.pageImages.map((img, idx) => ({
     slideNumber: img.pageNumber || idx + 1,
     title: rendered.pageTitles[idx] || `Slide ${img.pageNumber || idx + 1}`,
     bodyLines: [],
@@ -655,6 +581,8 @@ export async function extractOriginalDeckSlides(
     imageDataUrl: `data:${img.mimeType || 'image/jpeg'};base64,${img.dataBase64}`,
     isFullImageSlide: true,
   }));
+
+  return await uploadOriginalSlideImagesToCloudIfSignedIn(mappedSlides, onProgress);
 }
 
 async function buildCompactAiThumbnails(
@@ -741,7 +669,8 @@ export async function postDualPdfCrossReference(params: {
   onProgress?: (label: string) => void;
 }): Promise<{ sermon: Sermon; audit: OutlineImportAudit }> {
   const { slidesPdf, messagePdf, onProgress } = params;
-  const preserveOriginal = params.preserveOriginalVisual !== false;
+  // PowerPoint + Word / Slides + Word ALWAYS locks original slides 100% faithful to the attached deck.
+  const preserveOriginal = true;
   const slidesKind: CrossRefSlidesKind =
     slidesPdf.fileKind === 'pptx' || slidesPdf.fileName.toLowerCase().endsWith('.pptx')
       ? 'pptx'
@@ -775,20 +704,23 @@ export async function postDualPdfCrossReference(params: {
   let preparedCompactPayload = false;
   let originalSlidesForLock: ExtractedOriginalSlide[] = [];
 
-  // 1) Prepare Arquivo 1 (PowerPoint .pptx or Slides PDF)
+  // 1) Prepare Arquivo 1 (PowerPoint .pptx or Slides PDF) — ALWAYS capture faithful slide visuals
   if (slidesKind === 'pptx') {
-    onProgress?.('Lendo slides do PowerPoint...');
+    onProgress?.('Renderizando slides do PowerPoint 100% fiéis...');
     const extracted = await extractOriginalPptxSlides(slidesPdf.bytes, {
-      includeImages: preserveOriginal,
+      includeImages: true,
     });
     originalSlidesForLock = extracted.originalSlides;
+    if (originalSlidesForLock.length === 0) {
+      throw new Error('Nenhum slide encontrado no PowerPoint enviado.');
+    }
     bodyPayload.slidesPageCount = extracted.slideCount;
     bodyPayload.slidesExtractedText = extracted.combinedText;
     bodyPayload.pptxSlidesBreakdown = extracted.summaryForPrompt;
 
     // Only attach compact AI thumbnails for picture-heavy PPTX slides lacking text
     const imageOnlySlides: RenderedPageImagePayload[] = extracted.originalSlides
-      .filter((s) => s.isFullImageSlide && s.imageDataUrl)
+      .filter((s) => s.isFullImageSlide && s.imageDataUrl && !s.title)
       .slice(0, 6)
       .map((s) => ({
         pageNumber: s.slideNumber,
@@ -812,29 +744,27 @@ export async function postDualPdfCrossReference(params: {
     preparedCompactPayload = true;
   } else {
     try {
-      onProgress?.('Otimizando páginas do PDF de slides para leitura rápida...');
+      onProgress?.('Capturando cada página do PDF de slides 100% fiel...');
       const rendered = await renderPdfInBrowser(slidesPdf.bytes, {
         renderImages: true,
         maxPages: 32,
-        width: preserveOriginal ? 1920 : 560,
-        quality: preserveOriginal ? 0.95 : 0.56,
+        width: 1440,
+        quality: 0.86,
         extractPerPageTitles: true,
         onProgress,
-        progressPrefix: 'Otimizando slide',
+        progressPrefix: 'Capturando slide',
       });
       bodyPayload.slidesPageCount = rendered.pageCount;
       bodyPayload.slidesExtractedText = rendered.extractedText;
       if (rendered.pageImages.length > 0) {
-        if (preserveOriginal) {
-          originalSlidesForLock = rendered.pageImages.map((img, idx) => ({
-            slideNumber: img.pageNumber || idx + 1,
-            title: rendered.pageTitles[idx] || `Slide ${img.pageNumber || idx + 1}`,
-            bodyLines: [],
-            notesText: '',
-            imageDataUrl: `data:${img.mimeType || 'image/jpeg'};base64,${img.dataBase64}`,
-            isFullImageSlide: true,
-          }));
-        }
+        originalSlidesForLock = rendered.pageImages.map((img, idx) => ({
+          slideNumber: img.pageNumber || idx + 1,
+          title: rendered.pageTitles[idx] || `Slide ${img.pageNumber || idx + 1}`,
+          bodyLines: [],
+          notesText: '',
+          imageDataUrl: `data:${img.mimeType || 'image/jpeg'};base64,${img.dataBase64}`,
+          isFullImageSlide: true,
+        }));
         bodyPayload.slidePageImages = await buildCompactAiThumbnails(rendered.pageImages, {
           extractedText: rendered.extractedText,
           pageCount: rendered.pageCount,
@@ -842,17 +772,14 @@ export async function postDualPdfCrossReference(params: {
           quality: 0.55,
         });
         preparedCompactPayload = true;
-      } else if (slidesPdf.size <= MAX_INLINE_MESSAGE_PDF_BYTES) {
-        bodyPayload.slidesPdfBase64 = uint8ArrayToBase64(slidesPdf.bytes);
-        preparedCompactPayload = true;
       }
     } catch (renderErr) {
-      if (slidesPdf.size <= MAX_INLINE_MESSAGE_PDF_BYTES) {
-        bodyPayload.slidesPdfBase64 = uint8ArrayToBase64(slidesPdf.bytes);
-        preparedCompactPayload = true;
-      } else {
-        console.warn('[IDE APP][DualUpload] Falha ao otimizar PDF de slides no navegador:', renderErr);
-      }
+      console.warn('[IDE APP][DualUpload] Falha ao capturar PDF de slides no navegador:', renderErr);
+    }
+    if (originalSlidesForLock.length === 0) {
+      throw new Error(
+        'Não foi possível capturar a imagem fiel das páginas do PDF de slides para manter o anexo 100% original. Verifique o PDF e tente novamente.'
+      );
     }
   }
 
@@ -895,12 +822,16 @@ export async function postDualPdfCrossReference(params: {
     bodyPayload.messagePdfBase64 = uint8ArrayToBase64(messagePdf.bytes);
   }
 
-  const finalizeResult = (sermon: Sermon, audit: OutlineImportAudit) => ({
-    sermon: preserveOriginal
-      ? applyOriginalDeckToSermon(sermon, originalSlidesForLock, { preserveVisual: true })
-      : sermon,
-    audit,
-  });
+  const finalizeResult = async (sermon: Sermon, audit: OutlineImportAudit) => {
+    const cloudSyncedSlides = await uploadOriginalSlideImagesToCloudIfSignedIn(
+      originalSlidesForLock,
+      onProgress
+    );
+    return {
+      sermon: applyOriginalDeckToSermon(sermon, cloudSyncedSlides, { preserveVisual: true }),
+      audit,
+    };
+  };
 
   const pollDualPdfJobUntilComplete = async (
     jobId: string
@@ -1026,11 +957,11 @@ export async function postDualPdfCrossReference(params: {
     if (jsonRes.ok && jsonData?.ok && jsonData.async && jsonData.jobId) {
       if (jsonData.stageLabel) onProgress?.(jsonData.stageLabel);
       const completed = await pollDualPdfJobUntilComplete(jsonData.jobId);
-      return finalizeResult(completed.sermon, completed.audit);
+      return await finalizeResult(completed.sermon, completed.audit);
     }
 
     if (jsonRes.ok && jsonData?.ok && jsonData.sermon && jsonData.audit) {
-      return finalizeResult(jsonData.sermon, jsonData.audit);
+      return await finalizeResult(jsonData.sermon, jsonData.audit);
     }
 
     const previewErr = rawText
@@ -1102,7 +1033,7 @@ export async function postDualPdfCrossReference(params: {
   if (formRes.ok && formDataParsed?.ok && formDataParsed.async && formDataParsed.jobId) {
     if (formDataParsed.stageLabel) onProgress?.(formDataParsed.stageLabel);
     const completed = await pollDualPdfJobUntilComplete(formDataParsed.jobId);
-    return finalizeResult(completed.sermon, completed.audit);
+    return await finalizeResult(completed.sermon, completed.audit);
   }
 
   if (!formRes.ok || !formDataParsed?.ok || !formDataParsed.sermon || !formDataParsed.audit) {
@@ -1119,5 +1050,5 @@ export async function postDualPdfCrossReference(params: {
     );
   }
 
-  return finalizeResult(formDataParsed.sermon, formDataParsed.audit);
+  return await finalizeResult(formDataParsed.sermon, formDataParsed.audit);
 }
