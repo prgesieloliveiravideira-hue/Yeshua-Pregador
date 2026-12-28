@@ -7,9 +7,12 @@ import {
 import {
   buildUserStoragePath,
   inferStorageCategoryFromFile,
+  isFirebaseStorageUnavailable,
   isFirebaseStorageUrl,
   mapFirebaseStorageError,
+  resetFirebaseStorageAvailability,
   sanitizeStorageFileName,
+  uploadAudioFileWithFallback,
   validateStorageUploadFile,
 } from './firebaseStorageSync.ts';
 
@@ -165,5 +168,68 @@ describe('firebaseStorageSync path sanitization, validation, and URL checks', ()
       mapFirebaseStorageError({ code: 'storage/unauthorized' }),
       /Permissão negada no Firebase Storage/i
     );
+    assert.match(
+      mapFirebaseStorageError({ code: 'storage/unknown' }),
+      /não está disponível/i
+    );
+    assert.match(
+      mapFirebaseStorageError(
+        new Error('Firebase Storage: An unknown error occurred. (storage/unknown)')
+      ),
+      /não está disponível/i
+    );
+  });
+
+  it('falls back to /api/audio/upload when Firebase Storage returns storage/unknown and skips it on subsequent uploads', async () => {
+    resetFirebaseStorageAvailability();
+    let firebaseCalls = 0;
+    let serverCalls = 0;
+    const dummyMp3 = new Blob(['ID3'], { type: 'audio/mpeg' });
+
+    const fakeFirebaseUpload = async () => {
+      firebaseCalls += 1;
+      throw new Error(
+        'Firebase Storage: An unknown error occurred, please check the error payload for server response. (storage/unknown)'
+      );
+    };
+    const fakeFetch = (async () => {
+      serverCalls += 1;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          url: `/api/audio/aud-fallback-${serverCalls}.mp3`,
+          fileName: 'louvor.mp3',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const first = await uploadAudioFileWithFallback({
+      uid: 'uid-123',
+      file: dummyMp3,
+      fileName: 'louvor.mp3',
+      contentType: 'audio/mpeg',
+      firebaseUploadFn: fakeFirebaseUpload,
+      fetchFn: fakeFetch,
+    });
+    assert.equal(first.source, 'server');
+    assert.equal(first.url, '/api/audio/aud-fallback-1.mp3');
+    assert.equal(firebaseCalls, 1);
+    assert.equal(serverCalls, 1);
+    assert.equal(isFirebaseStorageUnavailable(), true);
+
+    const second = await uploadAudioFileWithFallback({
+      uid: 'uid-123',
+      file: dummyMp3,
+      fileName: 'louvor2.mp3',
+      contentType: 'audio/mpeg',
+      firebaseUploadFn: fakeFirebaseUpload,
+      fetchFn: fakeFetch,
+    });
+    assert.equal(second.source, 'server');
+    assert.equal(second.url, '/api/audio/aud-fallback-2.mp3');
+    assert.equal(firebaseCalls, 1);
+    assert.equal(serverCalls, 2);
+    resetFirebaseStorageAvailability();
   });
 });

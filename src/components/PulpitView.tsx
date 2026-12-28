@@ -27,6 +27,7 @@ import {
   Minus,
   Plus,
   Copy,
+  Zap,
 } from 'lucide-react';
 import {
   BibleVerse,
@@ -41,7 +42,9 @@ import type { TransmissionTarget } from '../utils/projectionSessionRules';
 import {
   buildAudioStateFromTrack,
   clampAudioVolume,
+  findAudioTrackIndex,
   formatAudioVolumePercent,
+  getSermonAudioTracks,
 } from '../utils/audioSync';
 import { useBackButtonHandler } from '../utils/backNavigationRegistry';
 import { BIBLE_VERSIONS, parseScriptureReference } from '../data/bibleData';
@@ -62,6 +65,7 @@ import {
 } from '../utils/versePagination';
 import { BibleDrawer } from './BibleDrawer';
 import { SlideCanvas } from './SlideCanvas';
+import type { QuickBibleStep } from '../utils/quickBibleNav';
 
 interface PulpitViewProps {
   sermon: Sermon;
@@ -77,6 +81,7 @@ interface PulpitViewProps {
   soundEnabled: boolean;
   onToggleSound: () => void;
   onOpenProjection: () => void;
+  onOpenSlideFullscreen?: () => void;
   onUpdateTopicScripture?: (topicId: string, scriptureRef: string, scriptureText: string) => void;
   bibleVersion?: BibleVersion;
   onChangeBibleVersion?: (version: BibleVersion) => void;
@@ -93,7 +98,7 @@ interface PulpitViewProps {
   versesPerScreen?: VersesPerTelaoScreen;
   onChangeVersesPerScreen?: (count: VersesPerTelaoScreen) => void;
   audioState?: ProjectionAudioState | null;
-  onToggleAudioPlay?: () => void;
+  onToggleAudioPlay?: (trackIndex?: number) => void;
   onAdjustAudioVolume?: (delta: number) => void;
   onSetAudioVolume?: (volume: number) => void;
   onToggleAudioLoop?: () => void;
@@ -162,6 +167,7 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
   soundEnabled,
   onToggleSound,
   onOpenProjection,
+  onOpenSlideFullscreen,
   onUpdateTopicScripture,
   bibleVersion = 'NVI',
   onChangeBibleVersion,
@@ -194,6 +200,7 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
   const [isBibleFooterOpen, setIsBibleFooterOpen] = useState(false);
   const [selectedFooterVerseId, setSelectedFooterVerseId] = useState<string | null>(null);
   const [isBibleDrawerOpen, setIsBibleDrawerOpen] = useState(false);
+  const [bibleDrawerInitialStep, setBibleDrawerInitialStep] = useState<QuickBibleStep>('closed');
   const [bibleTarget, setBibleTarget] = useState<{ book: string; chapter: number; verse?: number }>({
     book: 'Romanos',
     chapter: 8,
@@ -211,6 +218,22 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
     }
   });
   const [activeChunkIndex, setActiveChunkIndex] = useState(0);
+  const [isTopSlidePanelCollapsed, setIsTopSlidePanelCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('ide_app_pulpit_top_panel_collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleTopSlidePanel = () => {
+    setIsTopSlidePanelCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('ide_app_pulpit_top_panel_collapsed', next ? '1' : '0');
+      } catch {}
+      return next;
+    });
+  };
   const settingsRef = useRef<HTMLDivElement>(null);
   const isBibleFooterOpenRef = useRef(false);
   const projectRequestSeqRef = useRef(0);
@@ -219,8 +242,13 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
     propVersesPerScreen ?? internalVersesPerScreen
   );
   const isDark = pulpitTheme === 'dark';
+  const sermonAudioTracks = useMemo(
+    () => getSermonAudioTracks(sermon),
+    [sermon]
+  );
   const effectiveAudio: ProjectionAudioState | null =
-    audioState ?? buildAudioStateFromTrack(sermon.audioTrack);
+    audioState ?? buildAudioStateFromTrack(sermonAudioTracks[0] ?? sermon.audioTrack);
+  const activeAudioTrackIndex = findAudioTrackIndex(sermonAudioTracks, effectiveAudio?.url);
   const isLastTopic = currentTopicIndex >= Math.max(0, sermon.topics.length - 1);
 
   // Live clock update (HH MM shown in header pill)
@@ -571,6 +599,7 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
   };
 
   const openBibleDrawerAt = (scriptureRef?: string) => {
+    setBibleDrawerInitialStep('closed');
     if (!scriptureRef) {
       setBibleTarget({ book: 'Romanos', chapter: 8, verse: 28 });
       setIsBibleDrawerOpen(true);
@@ -586,6 +615,20 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
     } else {
       setBibleTarget({ book: 'Romanos', chapter: 8, verse: 28 });
     }
+    setIsBibleDrawerOpen(true);
+  };
+
+  const openQuickBiblePicker = () => {
+    const targetRef = customVerseSlide?.reference || activeFooterVerseItem?.reference;
+    const parsed = targetRef ? parseScriptureReference(targetRef) : null;
+    if (parsed) {
+      setBibleTarget({
+        book: parsed.book.name,
+        chapter: parsed.chapter,
+        verse: parsed.verseStart,
+      });
+    }
+    setBibleDrawerInitialStep('books');
     setIsBibleDrawerOpen(true);
   };
 
@@ -778,7 +821,7 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
                 <button
                   type="button"
                   data-testid="pulpit-header-audio-play"
-                  onClick={onToggleAudioPlay}
+                  onClick={() => onToggleAudioPlay()}
                   title={
                     effectiveAudio.isPlaying
                       ? 'Pausar MP3 no Telão (mantém o slide atual)'
@@ -796,7 +839,9 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
                     <Play className="w-3 h-3 fill-current" />
                   )}
                   <span className="hidden sm:inline">
-                    {effectiveAudio.isPlaying ? 'MP3' : 'MP3'}
+                    {sermonAudioTracks.length > 1
+                      ? `MP3 ${Math.max(1, activeAudioTrackIndex + 1)}`
+                      : 'MP3'}
                   </span>
                 </button>
                 {onAdjustAudioVolume && (
@@ -1061,10 +1106,36 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
                           Mantém slide
                         </span>
                       </div>
+                      {sermonAudioTracks.length > 1 && (
+                        <div className="grid grid-cols-3 gap-1">
+                          {sermonAudioTracks.map((track, idx) => {
+                            const isSelected = idx === activeAudioTrackIndex;
+                            const isThisPlaying = isSelected && effectiveAudio.isPlaying;
+                            return (
+                              <button
+                                key={`${track.id || track.url}-${idx}`}
+                                type="button"
+                                data-testid={`pulpit-settings-audio-slot-${idx}`}
+                                onClick={() => onToggleAudioPlay(idx)}
+                                title={track.fileName}
+                                className={`rounded-lg border px-1.5 py-1 text-[10px] font-bold truncate transition-colors ${
+                                  isThisPlaying
+                                    ? 'border-emerald-500 bg-emerald-600 text-white'
+                                    : isSelected
+                                    ? 'border-amber-500 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                    : 'border-current/15 opacity-80 hover:opacity-100'
+                                }`}
+                              >
+                                {idx + 1}. {isThisPlaying ? 'Tocando' : 'MP3'}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                       <div className="flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={onToggleAudioPlay}
+                          onClick={() => onToggleAudioPlay()}
                           className={`flex-1 flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-bold transition-colors ${
                             effectiveAudio.isPlaying
                               ? 'bg-emerald-600 text-white'
@@ -1141,110 +1212,205 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
           isDark ? 'bg-[#070A0F]/95' : 'bg-[#FBF7EE]/95'
         } backdrop-blur-md`}
         data-testid="pulpit-pinned-slide-window"
+        data-collapsed={isTopSlidePanelCollapsed ? 'true' : 'false'}
       >
-        <div className="mx-auto w-full max-w-3xl px-3 sm:px-6 pt-2.5 pb-2">
-          <div
-            className={`rounded-2xl border p-2.5 sm:p-3 shadow-md transition-colors space-y-2 ${
-              isDark
-                ? 'border-amber-500/45 bg-[#0F1420] text-slate-100'
-                : 'border-[#EAE2D0] bg-white text-stone-900'
-            }`}
-          >
-            <div className="grid grid-cols-[120px_1fr] md:grid-cols-12 gap-2.5 md:gap-3 items-center">
-              <div className="md:col-span-5 overflow-hidden rounded-xl border border-current/15 bg-black/5 dark:bg-black/40">
-                <SlideCanvas
-                  compact
-                  respectSlideTheme
-                  aspectRatio={sermon.presentationAspect || '16:9'}
-                  sermonTitle={sermon.title}
-                  mainPassage={sermon.mainPassage}
-                  topics={sermon.topics}
-                  currentTopicIndex={currentTopicIndex}
-                  isBlackout={false}
-                  slideTheme={'noir'}
-                />
-              </div>
-              <div className="md:col-span-7 min-w-0 space-y-0.5 md:space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400 truncate">
-                    Slide {currentTopicIndex + 1} de {sermon.topics.length}
-                    <span className="hidden sm:inline"> · Janela Congelada</span>
-                  </span>
-                  <span className="hidden sm:inline text-[10px] font-mono opacity-60 shrink-0">
-                    Sincronizado
-                  </span>
-                </div>
-                <h3 className="font-display text-xs sm:text-sm font-bold truncate">
-                  {activeTopic.title}
-                </h3>
-                <p className="text-[11px] sm:text-xs font-serif opacity-80 line-clamp-1 md:line-clamp-2">
-                  {(
-                    notes[0] ||
-                    activeTopic.scriptureReference ||
-                    sermon.mainPassage ||
-                    'Acompanhe o slide e o esboço simultaneamente.'
-                  ).replace(/==/g, '')}
-                </p>
-              </div>
-            </div>
-
-            {/* Fixed Centered Slide Cursor (always visible in the middle while scrolling) */}
+        <div className="mx-auto w-full max-w-3xl px-3 sm:px-6 pt-2 pb-2">
+          {isTopSlidePanelCollapsed ? (
             <div
-              data-testid="pulpit-fixed-slide-cursor"
-              className={`flex items-center justify-center gap-2.5 sm:gap-4 border-t pt-2 ${
-                isDark ? 'border-slate-800' : 'border-[#EFE8D6]'
-              }`}
-            >
-            <button
-              type="button"
-              data-testid="pulpit-slide-prev-btn"
-              onClick={() => selectTopicIndexSafe(Math.max(0, currentTopicIndex - 1))}
-              disabled={currentTopicIndex === 0}
-              aria-label="Voltar um slide (Tópico anterior)"
-              title="Voltar um slide (←)"
-              className={`inline-flex h-9 items-center justify-center gap-1 rounded-full px-3 sm:px-3.5 text-xs font-bold transition-all active:scale-95 disabled:opacity-35 ${
+              data-testid="pulpit-collapsed-top-bar"
+              className={`flex items-center justify-between gap-2 rounded-full border px-2 py-1.5 shadow-sm transition-colors ${
                 isDark
-                  ? 'bg-slate-800 text-slate-100 hover:bg-slate-700'
-                  : 'bg-[#F3E9D2] text-[#7E5A11] hover:bg-[#EBDCB9]'
+                  ? 'border-amber-500/35 bg-[#0F1420] text-slate-100'
+                  : 'border-[#E6DBC2] bg-white text-stone-900'
               }`}
             >
-              <ChevronLeft className="w-4 h-4 shrink-0" />
-              <span className="hidden sm:inline">Voltar</span>
-            </button>
+              <button
+                type="button"
+                data-testid="pulpit-slide-prev-btn"
+                onClick={() => selectTopicIndexSafe(Math.max(0, currentTopicIndex - 1))}
+                disabled={currentTopicIndex === 0}
+                aria-label="Voltar um slide (Tópico anterior)"
+                title="Voltar um slide (←)"
+                className={`inline-flex h-8 items-center justify-center gap-1 rounded-full px-2.5 text-xs font-bold transition-all active:scale-95 disabled:opacity-35 ${
+                  isDark
+                    ? 'bg-slate-800 text-slate-100 hover:bg-slate-700'
+                    : 'bg-[#F3E9D2] text-[#7E5A11] hover:bg-[#EBDCB9]'
+                }`}
+              >
+                <ChevronLeft className="w-4 h-4 shrink-0" />
+                <span className="hidden sm:inline">Voltar</span>
+              </button>
 
-            <div className="min-w-[130px] sm:min-w-[180px] max-w-[260px] text-center">
-              <div
-                className={`text-[11px] font-mono font-bold uppercase tracking-wider tabular-nums ${
-                  isDark ? 'text-amber-300' : 'text-[#8C6413]'
+              <button
+                type="button"
+                data-testid="pulpit-expand-top-panel-btn"
+                onClick={toggleTopSlidePanel}
+                aria-label="Mostrar aba superior do slide"
+                title="Mostrar prévia do slide"
+                className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-[11px] font-bold transition-colors ${
+                  isDark
+                    ? 'bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                    : 'bg-[#FBF4E2] text-[#8C6413] hover:bg-[#F3E5C2]'
                 }`}
               >
-                Slide {currentTopicIndex + 1} / {sermon.topics.length}
-              </div>
-              <div
-                className={`text-[11px] truncate ${
-                  isDark ? 'text-slate-400' : 'text-stone-500'
-                }`}
+                <span className="font-mono uppercase tracking-wider tabular-nums">
+                  Slide {currentTopicIndex + 1} / {sermon.topics.length}
+                </span>
+                <span className="opacity-40">·</span>
+                <span>Mostrar slide</span>
+                <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                data-testid="pulpit-slide-next-btn"
+                onClick={() =>
+                  selectTopicIndexSafe(Math.min(sermon.topics.length - 1, currentTopicIndex + 1))
+                }
+                disabled={currentTopicIndex >= sermon.topics.length - 1}
+                aria-label="Avançar um slide (Próximo tópico)"
+                title="Avançar um slide (→)"
+                className="inline-flex h-8 items-center justify-center gap-1 rounded-full bg-[#F2C344] px-2.5 text-xs font-bold text-stone-950 shadow-sm hover:bg-[#E7B530] active:scale-95 disabled:opacity-35 transition-all"
               >
-                {nextTopic ? `Próximo: ${nextTopic.title}` : 'Conclusão da Mensagem'}
-              </div>
+                <span className="hidden sm:inline">Avançar</span>
+                <ChevronRight className="w-4 h-4 shrink-0" />
+              </button>
             </div>
-
-            <button
-              type="button"
-              data-testid="pulpit-slide-next-btn"
-              onClick={() =>
-                selectTopicIndexSafe(Math.min(sermon.topics.length - 1, currentTopicIndex + 1))
-              }
-              disabled={currentTopicIndex >= sermon.topics.length - 1}
-              aria-label="Avançar um slide (Próximo tópico)"
-              title="Avançar um slide (→)"
-              className="inline-flex h-9 items-center justify-center gap-1 rounded-full bg-[#F2C344] px-3 sm:px-3.5 text-xs font-bold text-stone-950 shadow-sm hover:bg-[#E7B530] active:scale-95 disabled:opacity-35 transition-all"
+          ) : (
+            <div
+              className={`rounded-2xl border p-2.5 sm:p-3 shadow-md transition-colors space-y-2 ${
+                isDark
+                  ? 'border-amber-500/45 bg-[#0F1420] text-slate-100'
+                  : 'border-[#EAE2D0] bg-white text-stone-900'
+              }`}
             >
-              <span className="hidden sm:inline">Avançar</span>
-              <ChevronRight className="w-4 h-4 shrink-0" />
-            </button>
+              <div className="grid grid-cols-[120px_1fr] md:grid-cols-12 gap-2.5 md:gap-3 items-center">
+                <div className="md:col-span-5 overflow-hidden rounded-xl border border-current/15 bg-black/5 dark:bg-black/40">
+                  <SlideCanvas
+                    compact
+                    respectSlideTheme
+                    aspectRatio={sermon.presentationAspect || '16:9'}
+                    sermonTitle={sermon.title}
+                    mainPassage={sermon.mainPassage}
+                    topics={sermon.topics}
+                    currentTopicIndex={currentTopicIndex}
+                    isBlackout={false}
+                    slideTheme={'noir'}
+                  />
+                </div>
+                <div className="md:col-span-7 min-w-0 space-y-0.5 md:space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400 truncate">
+                      Slide {currentTopicIndex + 1} de {sermon.topics.length}
+                      <span className="hidden sm:inline"> · Janela Congelada</span>
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {onOpenSlideFullscreen && (
+                        <button
+                          type="button"
+                          data-testid="pulpit-slide-fullscreen-btn"
+                          onClick={onOpenSlideFullscreen}
+                          aria-label="Abrir slide atual em tela cheia"
+                          title="Abrir slide atual em tela cheia"
+                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                            isDark
+                              ? 'border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                              : 'border-[#E2D3B0] bg-[#FBF4E2] text-[#8C6413] hover:bg-[#F3E5C2]'
+                          }`}
+                        >
+                          <Maximize2 className="w-3 h-3 shrink-0" />
+                          <span>Tela cheia</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="pulpit-collapse-top-panel-btn"
+                        onClick={toggleTopSlidePanel}
+                        aria-label="Recolher aba do slide e mostrar somente o esboço"
+                        title="Recolher aba e ver só o esboço"
+                        className={`inline-flex items-center gap-0.5 rounded-md border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                          isDark
+                            ? 'border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white'
+                            : 'border-[#E5DEC9] bg-stone-100 text-stone-600 hover:bg-stone-200 hover:text-stone-900'
+                        }`}
+                      >
+                        <ChevronUp className="w-3 h-3 shrink-0" />
+                        <span className="hidden sm:inline">Recolher</span>
+                      </button>
+                    </div>
+                  </div>
+                  <h3 className="font-display text-xs sm:text-sm font-bold truncate">
+                    {activeTopic.title}
+                  </h3>
+                  <p className="text-[11px] sm:text-xs font-serif opacity-80 line-clamp-1 md:line-clamp-2">
+                    {(
+                      notes[0] ||
+                      activeTopic.scriptureReference ||
+                      sermon.mainPassage ||
+                      'Acompanhe o slide e o esboço simultaneamente.'
+                    ).replace(/==/g, '')}
+                  </p>
+                </div>
+              </div>
+
+              {/* Fixed Centered Slide Cursor (always visible in the middle while scrolling) */}
+              <div
+                data-testid="pulpit-fixed-slide-cursor"
+                className={`flex items-center justify-center gap-2.5 sm:gap-4 border-t pt-2 ${
+                  isDark ? 'border-slate-800' : 'border-[#EFE8D6]'
+                }`}
+              >
+                <button
+                  type="button"
+                  data-testid="pulpit-slide-prev-btn"
+                  onClick={() => selectTopicIndexSafe(Math.max(0, currentTopicIndex - 1))}
+                  disabled={currentTopicIndex === 0}
+                  aria-label="Voltar um slide (Tópico anterior)"
+                  title="Voltar um slide (←)"
+                  className={`inline-flex h-9 items-center justify-center gap-1 rounded-full px-3 sm:px-3.5 text-xs font-bold transition-all active:scale-95 disabled:opacity-35 ${
+                    isDark
+                      ? 'bg-slate-800 text-slate-100 hover:bg-slate-700'
+                      : 'bg-[#F3E9D2] text-[#7E5A11] hover:bg-[#EBDCB9]'
+                  }`}
+                >
+                  <ChevronLeft className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">Voltar</span>
+                </button>
+
+                <div className="min-w-[130px] sm:min-w-[180px] max-w-[260px] text-center">
+                  <div
+                    className={`text-[11px] font-mono font-bold uppercase tracking-wider tabular-nums ${
+                      isDark ? 'text-amber-300' : 'text-[#8C6413]'
+                    }`}
+                  >
+                    Slide {currentTopicIndex + 1} / {sermon.topics.length}
+                  </div>
+                  <div
+                    className={`text-[11px] truncate ${
+                      isDark ? 'text-slate-400' : 'text-stone-500'
+                    }`}
+                  >
+                    {nextTopic ? `Próximo: ${nextTopic.title}` : 'Conclusão da Mensagem'}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="pulpit-slide-next-btn"
+                  onClick={() =>
+                    selectTopicIndexSafe(Math.min(sermon.topics.length - 1, currentTopicIndex + 1))
+                  }
+                  disabled={currentTopicIndex >= sermon.topics.length - 1}
+                  aria-label="Avançar um slide (Próximo tópico)"
+                  title="Avançar um slide (→)"
+                  className="inline-flex h-9 items-center justify-center gap-1 rounded-full bg-[#F2C344] px-3 sm:px-3.5 text-xs font-bold text-stone-950 shadow-sm hover:bg-[#E7B530] active:scale-95 disabled:opacity-35 transition-all"
+                >
+                  <span className="hidden sm:inline">Avançar</span>
+                  <ChevronRight className="w-4 h-4 shrink-0" />
+                </button>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
 
@@ -1402,12 +1568,52 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
                   : 'border-[#EDE3CA] bg-[#FAF6EA]'
               }`}
             >
+              {sermonAudioTracks.length > 1 && (
+                <div
+                  data-testid="pulpit-card-audio-options"
+                  className="mb-3 flex flex-wrap items-center gap-1.5"
+                >
+                  {sermonAudioTracks.map((track, idx) => {
+                    const isSelected = idx === activeAudioTrackIndex;
+                    const isThisPlaying = isSelected && effectiveAudio.isPlaying;
+                    return (
+                      <button
+                        key={`${track.id || track.url}-${idx}`}
+                        type="button"
+                        data-testid={`pulpit-card-audio-slot-${idx}`}
+                        onClick={() => onToggleAudioPlay(idx)}
+                        title={track.fileName}
+                        className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer max-w-[220px] ${
+                          isThisPlaying
+                            ? 'border-emerald-600 bg-emerald-600 text-white shadow-xs'
+                            : isSelected
+                            ? isDark
+                              ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                              : 'border-[#D99B00] bg-white text-[#8C5B00]'
+                            : isDark
+                            ? 'border-slate-700 bg-slate-900/70 text-slate-300 hover:border-amber-400/50'
+                            : 'border-[#E0D4B4] bg-white/75 text-stone-700 hover:border-[#D99B00]'
+                        }`}
+                      >
+                        {isThisPlaying ? (
+                          <Pause className="w-3 h-3 fill-current shrink-0" />
+                        ) : (
+                          <Play className="w-3 h-3 fill-current shrink-0" />
+                        )}
+                        <span className="truncate">
+                          Opção {idx + 1}: {track.fileName}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <button
                     type="button"
                     data-testid="pulpit-card-audio-play"
-                    onClick={onToggleAudioPlay}
+                    onClick={() => onToggleAudioPlay()}
                     className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold shadow-xs transition-all cursor-pointer ${
                       effectiveAudio.isPlaying
                         ? 'bg-emerald-600 text-white hover:bg-emerald-500'
@@ -1438,7 +1644,7 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
                         isDark ? 'text-slate-400' : 'text-stone-500'
                       }`}
                     >
-                      Mantém o slide atual no Telão · só o áudio MP3
+                      Mantém o slide atual no Telão · 1 MP3 por vez
                     </div>
                   </div>
                 </div>
@@ -1570,9 +1776,9 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
                     VERSÍCULO BASE
                   </span>
                   {customVerseSlide && (
-                    <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-mono font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                      <Tv className="w-2.5 h-2.5" />
-                      Telão: {customVerseSlide.reference}
+                    <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-mono font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 whitespace-nowrap max-w-full truncate">
+                      <Tv className="w-2.5 h-2.5 shrink-0" />
+                      <span className="truncate">Telão: {customVerseSlide.reference}</span>
                     </span>
                   )}
                 </div>
@@ -1660,6 +1866,23 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
                   </button>
                 </div>
               )}
+
+              <button
+                type="button"
+                data-testid="pulpit-quick-bible-btn"
+                onClick={openQuickBiblePicker}
+                title="Abrir leitura rápida: Livros → Capítulos → Versículos para projetar"
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold whitespace-nowrap transition-colors ${
+                  isDark
+                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                    : 'border-[#D9A726] bg-[#FFF8E2] text-[#8A5D00] hover:bg-[#FCEEC3]'
+                }`}
+              >
+                <Zap className="w-3.5 h-3.5 text-[#D99B00]" />
+                <span>
+                  <span className="hidden sm:inline">Bíblia </span>Rápida
+                </span>
+              </button>
 
               <button
                 type="button"
@@ -1994,6 +2217,7 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
         initialBook={bibleTarget.book}
         initialChapter={bibleTarget.chapter}
         initialVerse={bibleTarget.verse}
+        initialQuickStep={bibleDrawerInitialStep}
         defaultVersion={bibleVersion}
         onChangeVersion={onChangeBibleVersion}
         highlightedVerses={highlightedVerses}

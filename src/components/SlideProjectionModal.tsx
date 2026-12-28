@@ -42,7 +42,13 @@ import type {
 } from '../utils/projectionSessionRules';
 import { BluetoothStatus } from '../utils/bluetoothClient';
 import { clampSlideFontScale } from '../utils/versePagination';
-import { clampAudioVolume, formatAudioVolumePercent } from '../utils/audioSync';
+import {
+  MAX_MP3_TRACKS_PER_SERMON,
+  clampAudioVolume,
+  findAudioTrackIndex,
+  formatAudioVolumePercent,
+  getSermonAudioTracks,
+} from '../utils/audioSync';
 import { SlideCanvas } from './SlideCanvas';
 
 interface SlideProjectionModalProps {
@@ -83,8 +89,9 @@ interface SlideProjectionModalProps {
   activeFontScale?: number;
   onAdjustActiveFontScale?: (delta: number) => void;
   onOpenSlideStyleModal?: () => void;
+  onOpenSlideFullscreen?: () => void;
   audioState?: ProjectionAudioState | null;
-  onToggleAudioPlay?: () => void;
+  onToggleAudioPlay?: (trackIndex?: number) => void;
   onAdjustAudioVolume?: (delta: number) => void;
   onSetAudioVolume?: (volume: number) => void;
   onToggleAudioLoop?: () => void;
@@ -134,6 +141,7 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
   activeFontScale,
   onAdjustActiveFontScale,
   onOpenSlideStyleModal,
+  onOpenSlideFullscreen,
   audioState = null,
   onToggleAudioPlay,
   onAdjustAudioVolume,
@@ -155,6 +163,8 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
   const sharedRoomLink = publicReceiverDirectUrl || receiverDirectUrl || receiverBaseUrl;
   const fixedChurchLink = publicFixedChurchReceiverUrl || fixedChurchReceiverUrl || '';
   const isLiveConnected = connectedDisplays > 0 || cloudRelayActive || isSocketConnected || isHttpFallbackActive;
+  const sermonAudioTracks = getSermonAudioTracks(sermon);
+  const activeAudioTrackIndex = findAudioTrackIndex(sermonAudioTracks, audioState?.url);
 
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
@@ -324,13 +334,21 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
               <span>{isBlackout ? 'Restaurar Slide' : 'Blackout'}</span>
             </button>
 
-            {/* Fullscreen */}
+            {/* Fullscreen current slide */}
             <button
-              onClick={toggleFullscreen}
-              className="p-2 rounded-lg border border-slate-700 bg-slate-800 text-slate-300 hover:text-white transition-colors"
-              title="Tela Cheia do Telão"
+              type="button"
+              data-testid="modal-slide-fullscreen-btn"
+              onClick={onOpenSlideFullscreen || toggleFullscreen}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 text-xs font-semibold text-amber-200 hover:bg-amber-500/25 transition-colors"
+              title="Abrir slide atual em tela cheia"
+              aria-label="Abrir slide atual em tela cheia"
             >
-              {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+              {isFullscreen && !onOpenSlideFullscreen ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">Tela cheia</span>
             </button>
 
             {/* Close */}
@@ -361,38 +379,107 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
 
           <div
             data-testid="modal-audio-control-bar"
-            className="w-full max-w-4xl rounded-xl border border-slate-800 bg-slate-900/90 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+            className="w-full max-w-4xl rounded-xl border border-slate-800 bg-slate-900/90 px-4 py-2.5 space-y-2.5 text-xs"
           >
             {audioState && onToggleAudioPlay ? (
               <>
-                <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-                  <button
-                    type="button"
-                    onClick={onToggleAudioPlay}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-bold transition-colors ${
-                      audioState.isPlaying
-                        ? 'bg-emerald-600 text-white hover:bg-emerald-500'
-                        : 'bg-amber-500 text-slate-950 hover:bg-amber-400'
-                    }`}
-                  >
-                    {audioState.isPlaying ? (
-                      <Pause className="w-3.5 h-3.5 fill-current" />
-                    ) : (
-                      <Play className="w-3.5 h-3.5 fill-current" />
+                {sermonAudioTracks.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1.5 pb-2 border-b border-slate-800">
+                    {sermonAudioTracks.map((track, idx) => {
+                      const isSelected = idx === activeAudioTrackIndex;
+                      const isThisPlaying = isSelected && audioState.isPlaying;
+                      return (
+                        <button
+                          key={`${track.id || track.url}-${idx}`}
+                          type="button"
+                          data-testid={`modal-audio-slot-${idx}`}
+                          onClick={() => onToggleAudioPlay(idx)}
+                          title={track.fileName}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition-colors max-w-[200px] ${
+                            isThisPlaying
+                              ? 'border-emerald-500 bg-emerald-600 text-white'
+                              : isSelected
+                              ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                              : 'border-slate-700 bg-slate-800 text-slate-300 hover:border-amber-400/50'
+                          }`}
+                        >
+                          {isThisPlaying ? (
+                            <Pause className="w-3 h-3 fill-current shrink-0" />
+                          ) : (
+                            <Play className="w-3 h-3 fill-current shrink-0" />
+                          )}
+                          <span className="truncate">
+                            Opção {idx + 1}: {track.fileName}
+                          </span>
+                        </button>
+                      );
+                    })}
+                    {onQuickUploadAudio && sermonAudioTracks.length < MAX_MP3_TRACKS_PER_SERMON && (
+                      <label className="inline-flex items-center gap-1 rounded-lg border border-dashed border-slate-600 hover:border-amber-400 px-2.5 py-1 text-[11px] font-semibold text-slate-300 hover:text-amber-300 cursor-pointer transition-colors">
+                        <Plus className="w-3 h-3" />
+                        <span>+ MP3 ({sermonAudioTracks.length}/{MAX_MP3_TRACKS_PER_SERMON})</span>
+                        <input
+                          type="file"
+                          accept="audio/mpeg,audio/mp3,audio/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = '';
+                            if (f) onQuickUploadAudio(f);
+                          }}
+                        />
+                      </label>
                     )}
-                    <span>{audioState.isPlaying ? 'Pausar MP3 no Telão' : 'Tocar MP3 no Telão'}</span>
-                  </button>
-                  <div className="flex items-center gap-1.5 min-w-0 text-slate-200">
-                    <Music className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    <span className="font-semibold truncate max-w-[180px]">{audioState.fileName}</span>
-                    <span className="text-[11px] text-slate-400 hidden sm:inline">
-                      · Mantém o slide atual
-                    </span>
                   </div>
-                </div>
+                )}
 
-                <div className="flex flex-wrap items-center gap-2">
-                  {onToggleAudioLoop && (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => onToggleAudioPlay()}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-bold transition-colors ${
+                        audioState.isPlaying
+                          ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                          : 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                      }`}
+                    >
+                      {audioState.isPlaying ? (
+                        <Pause className="w-3.5 h-3.5 fill-current" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                      )}
+                      <span>{audioState.isPlaying ? 'Pausar MP3 no Telão' : 'Tocar MP3 no Telão'}</span>
+                    </button>
+                    <div className="flex items-center gap-1.5 min-w-0 text-slate-200">
+                      <Music className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span className="font-semibold truncate max-w-[180px]">{audioState.fileName}</span>
+                      <span className="text-[11px] text-slate-400 hidden sm:inline">
+                        · 1 MP3 por vez
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onQuickUploadAudio &&
+                      sermonAudioTracks.length === 1 &&
+                      sermonAudioTracks.length < MAX_MP3_TRACKS_PER_SERMON && (
+                        <label className="inline-flex items-center gap-1 rounded-lg border border-dashed border-slate-600 hover:border-amber-400 px-2.5 py-1 text-[11px] font-semibold text-slate-300 hover:text-amber-300 cursor-pointer transition-colors">
+                          <Plus className="w-3 h-3" />
+                          <span>+ MP3 (1/{MAX_MP3_TRACKS_PER_SERMON})</span>
+                          <input
+                            type="file"
+                            accept="audio/mpeg,audio/mp3,audio/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              e.target.value = '';
+                              if (f) onQuickUploadAudio(f);
+                            }}
+                          />
+                        </label>
+                      )}
+                    {onToggleAudioLoop && (
                     <button
                       type="button"
                       onClick={onToggleAudioLoop}
@@ -441,6 +528,7 @@ export const SlideProjectionModal: React.FC<SlideProjectionModalProps> = ({
                       </span>
                     </div>
                   )}
+                  </div>
                 </div>
               </>
             ) : (

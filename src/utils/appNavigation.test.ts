@@ -2,9 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   areNavLocationsEqual,
+  readActivePulpitSession,
+  readActiveReceiverSession,
   recordNavTransition,
   resolveBackNavigation,
+  resolveReceiverBackAction,
   ROOT_HOME_LOCATION,
+  saveActivePulpitSession,
+  saveActiveReceiverSession,
   type AppNavLocation,
 } from './appNavigation';
 
@@ -12,6 +17,21 @@ const makeLoc = (overrides: Partial<AppNavLocation> = {}): AppNavLocation => ({
   ...ROOT_HOME_LOCATION,
   ...overrides,
 });
+
+function createMemorySessionStorage() {
+  const store = new Map<string, string>();
+  return {
+    getItem(k: string) {
+      return store.has(k) ? store.get(k)! : null;
+    },
+    setItem(k: string, v: string) {
+      store.set(k, v);
+    },
+    removeItem(k: string) {
+      store.delete(k);
+    },
+  };
+}
 
 test('recordNavTransition tracks nested screen stack and resets when returning to Home', () => {
   const home = ROOT_HOME_LOCATION;
@@ -159,4 +179,50 @@ test('resolveBackNavigation handles receiver mode and empty-stack parent fallbac
     assert.equal(deepEditorFallback.target.messagesView, 'folder');
     assert.equal(deepEditorFallback.target.selectedFolder, 'Jovens');
   }
+});
+
+test('resolveReceiverBackAction protects live/fixed telão with confirmation prompt and persists pulpit/receiver sessions', () => {
+  assert.deepEqual(
+    resolveReceiverBackAction({ isActiveProjectionOrFixed: true, isExitConfirmAlreadyOpen: false }),
+    { type: 'prompt-confirm' }
+  );
+  assert.deepEqual(
+    resolveReceiverBackAction({ isActiveProjectionOrFixed: true, isExitConfirmAlreadyOpen: true }),
+    { type: 'exit-now' }
+  );
+  assert.deepEqual(
+    resolveReceiverBackAction({ isActiveProjectionOrFixed: false, isExitConfirmAlreadyOpen: false }),
+    { type: 'exit-now' }
+  );
+
+  const ss = createMemorySessionStorage();
+  const now = 1_700_000_000_000;
+  saveActivePulpitSession(ss, {
+    isPulpitActive: true,
+    sermonId: 'sermon-123',
+    currentTopicIndex: 2,
+    updatedAt: now,
+  });
+  const loadedPulpit = readActivePulpitSession(ss, 12 * 3600 * 1000, now + 5000);
+  assert.deepEqual(loadedPulpit, {
+    isPulpitActive: true,
+    sermonId: 'sermon-123',
+    currentTopicIndex: 2,
+    updatedAt: now,
+  });
+  assert.equal(readActivePulpitSession(ss, 1000, now + 5000), null);
+
+  saveActiveReceiverSession(ss, {
+    isReceiverMode: true,
+    code: 'FIXO',
+    updatedAt: now,
+  });
+  const loadedReceiver = readActiveReceiverSession(ss, 12 * 3600 * 1000, now + 5000);
+  assert.deepEqual(loadedReceiver, {
+    isReceiverMode: true,
+    code: 'FIXO',
+    updatedAt: now,
+  });
+  saveActiveReceiverSession(ss, null);
+  assert.equal(readActiveReceiverSession(ss), null);
 });

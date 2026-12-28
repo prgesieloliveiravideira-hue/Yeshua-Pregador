@@ -250,6 +250,169 @@ describe('Firestore Security Rules & Dirty Dozen Specification', () => {
       /allow update: if isEmailVerified\(\) &&[\s\S]*isValidSermon\(incoming\(\), sermonId, userId\)/
     );
   });
+
+  it('allows real AI wizard, Flourish, and PowerPoint+Word sermons through sanitizeSermonForFirestore and update diff rules', async () => {
+    const {
+      sanitizeSermonForFirestore,
+      fitSermonPayloadToFirestoreLimit,
+      extractMutableSermonUpdateFields,
+    } = await import('./src/utils/sermonSync.ts');
+
+    const uid = 'oyyIGhRVgDOwIwgnbcRPWRp0km22';
+    const ts1 = { seconds: 1797791237, nanoseconds: 0 };
+    const ts2 = { seconds: 1797791299, nanoseconds: 0 };
+
+    const validateSlideRule = (slide: Record<string, unknown>) => {
+      const allowed = new Set([
+        'topicId', 'layout', 'theme', 'eyebrow', 'headline',
+        'subtitle', 'keyPoints', 'scriptureReference', 'scriptureText', 'footerCallout',
+        'visualStyle', 'backgroundPreset', 'customBackgroundUrl', 'fontScale',
+        'preserveOriginalVisual',
+      ]);
+      for (const req of ['topicId', 'layout', 'theme', 'headline', 'keyPoints']) {
+        assert.ok(req in slide, `slide missing ${req}`);
+      }
+      for (const k of Object.keys(slide)) {
+        assert.ok(allowed.has(k), `slide unexpected key ${k}`);
+      }
+      assert.ok(['hero', 'scripture', 'points', 'appeal'].includes(String(slide.layout)));
+      assert.ok(['noir', 'gold', 'minimal', 'warm'].includes(String(slide.theme)));
+      assert.ok(typeof slide.headline === 'string' && slide.headline.length <= 200);
+      assert.ok(Array.isArray(slide.keyPoints) && slide.keyPoints.length <= 10);
+      if ('visualStyle' in slide) {
+        assert.ok(
+          ['original', 'cinematic', 'airy', 'dramatic', 'documentary', 'minimal_editorial'].includes(
+            String(slide.visualStyle)
+          )
+        );
+      }
+      if ('preserveOriginalVisual' in slide) {
+        assert.equal(typeof slide.preserveOriginalVisual, 'boolean');
+      }
+    };
+
+    const validateTopic0Rule = (topic: Record<string, unknown>) => {
+      const allowed = new Set([
+        'id', 'order', 'title', 'scriptureReference', 'scriptureText',
+        'supportingScriptures', 'targetMinutes', 'notes', 'slide',
+        'slideHeadline', 'slideSubtitle', 'slideKeyPoints', 'slideVerse',
+        'slideLayout', 'slideTheme', 'customBackgroundUrl', 'fontScale', 'completed',
+      ]);
+      for (const req of ['id', 'order', 'title', 'targetMinutes', 'notes']) {
+        assert.ok(req in topic, `topic missing ${req}`);
+      }
+      for (const k of Object.keys(topic)) {
+        assert.ok(allowed.has(k), `topic unexpected key ${k}`);
+      }
+      assert.ok(ID_REGEX.test(String(topic.id)));
+      assert.ok(typeof topic.title === 'string' && topic.title.length >= 1 && topic.title.length <= 240);
+      if (topic.slide) {
+        validateSlideRule(topic.slide as Record<string, unknown>);
+      }
+    };
+
+    const pptxWordSermon = {
+      id: 'sermon-ai-1797791237845',
+      title: 'A Esperança da Glória',
+      theme: 'Cruzado PowerPoint + Word',
+      mainPassage: 'Romanos 8:18-25',
+      targetTotalMinutes: 40,
+      createdAt: '2026-12-20',
+      updatedAt: '2026-12-20T18:27:17.845Z',
+      speakerNotes: 'Cruzado a partir de slides.pptx e mensagem.docx.',
+      tags: ['PowerPoint + Word', 'PDF Imagens + Mensagem', 'PowerPoint IA'],
+      folder: 'Pregação',
+      subFolder: 'Culto',
+      presentationAspect: '16:9' as const,
+      presentationBackgroundMode: 'single' as const,
+      presentationVisualStyle: 'original' as const,
+      importAudit: {
+        fileName: 'slides.pptx + mensagem.docx',
+        fileFormat: 'pptx' as const,
+        extractedCharacters: 4200,
+        totalBibleVersesDetected: 4,
+        totalBibleVersesPreserved: 4,
+        reconciledCount: 4,
+        verses: [{ reference: 'Romanos 8:18', text: 'Pois considero...' }],
+      },
+      topics: [
+        {
+          id: 'top-dualpdf-1797791237845-1',
+          order: 1,
+          title: '1. ABERTURA DO CULTO',
+          scriptureReference: 'Romanos 8:18',
+          scriptureText: 'Pois considero que os sofrimentos...',
+          targetMinutes: 10,
+          notes: ['Primeiro parágrafo do Word preservado.'],
+          slide: {
+            topicId: 'top-dualpdf-1797791237845-1',
+            layout: 'hero' as const,
+            theme: 'noir' as const,
+            headline: '',
+            keyPoints: [],
+            scriptureReference: 'Romanos 8:18',
+            scriptureText: 'Pois considero que os sofrimentos...',
+            visualStyle: 'original' as const,
+            preserveOriginalVisual: true,
+            customBackgroundUrl: 'https://firebasestorage.googleapis.com/v0/b/test/o/slide1.jpg',
+          },
+          slideHeadline: '',
+          slideKeyPoints: [],
+          slideVerse: 'Romanos 8:18',
+          slideLayout: 'hero' as const,
+          slideTheme: 'noir' as const,
+          customBackgroundUrl: 'https://firebasestorage.googleapis.com/v0/b/test/o/slide1.jpg',
+          completed: false,
+        },
+      ],
+    };
+
+    const createdPayload = fitSermonPayloadToFirestoreLimit(
+      sanitizeSermonForFirestore(pptxWordSermon, uid, { createdAt: ts1, updatedAt: ts1 })
+    );
+    assert.equal(
+      evaluateSermonWrite({ uid, email_verified: true }, uid, 'sermon-ai-1797791237845', createdPayload, ts1 as unknown as number),
+      'ALLOW'
+    );
+    validateTopic0Rule((createdPayload.topics as Record<string, unknown>[])[0]);
+    assert.equal((createdPayload.importAudit as Record<string, unknown>).fileFormat, 'pptx');
+    assert.equal(createdPayload.presentationVisualStyle, 'original');
+
+    // Simulate subsequent update via extractMutableSermonUpdateFields & updateDoc merge
+    const mutable = extractMutableSermonUpdateFields(
+      fitSermonPayloadToFirestoreLimit(
+        sanitizeSermonForFirestore(
+          { ...pptxWordSermon, title: 'A Esperança da Glória (Editado)', updatedAt: '2026-12-20T18:28:00.000Z' },
+          uid,
+          { createdAt: ts2, updatedAt: ts2 }
+        )
+      )
+    );
+    const mergedAfterUpdate = { ...createdPayload, ...mutable };
+    const allowedUpdateKeys = new Set([
+      'title', 'theme', 'mainPassage', 'targetTotalMinutes',
+      'dateUpdated', 'topics', 'speakerNotes', 'tags', 'folder',
+      'subFolder', 'isFavorite', 'importAudit', 'presentationAspect',
+      'presentationBackgroundMode', 'presentationVisualStyle', 'audioTrack',
+      'audioTracks', 'preachedRecords', 'updatedAt',
+    ]);
+    for (const k of Object.keys(mutable)) {
+      assert.ok(allowedUpdateKeys.has(k), `mutable update key ${k} must be permitted`);
+    }
+    assert.equal(mergedAfterUpdate.createdAt, createdPayload.createdAt);
+    assert.equal(mergedAfterUpdate.dateCreated, createdPayload.dateCreated);
+    assert.equal(
+      evaluateSermonWrite(
+        { uid, email_verified: true },
+        uid,
+        'sermon-ai-1797791237845',
+        mergedAfterUpdate,
+        ts2 as unknown as number,
+        createdPayload
+      ),
+      'ALLOW'
+    );
+  });
 });
 
 

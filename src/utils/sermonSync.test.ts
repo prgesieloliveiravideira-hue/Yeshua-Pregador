@@ -1197,6 +1197,162 @@ describe('sermonSync payload sanitization and multi-device merge', () => {
     assert.equal(reimportSame.updatedCount, 1);
     assert.equal(reimportSame.sermons.find((s) => s.id === 'imported-one')?.theme, 'Fé Renovada');
   });
+
+  it('sanitizes and restores up to 3 audioTracks for Firestore while capping excess and rejecting blob URLs', () => {
+    const sermonWith4Tracks: Sermon = {
+      ...DEFAULT_SERMONS[0],
+      id: 'sermon-3mp3-firestore',
+      audioTracks: [
+        { url: 'blob:http://localhost:3000/unsafe', fileName: 'unsafe.mp3', defaultVolume: 0.5, loop: true },
+        { url: '/api/audio/aud-opt1.mp3', fileName: 'opcao-1.mp3', defaultVolume: 0.7, loop: true },
+        { url: '/api/audio/aud-opt2.mp3', fileName: 'opcao-2.mp3', defaultVolume: 0.6, loop: false },
+        { url: '/api/audio/aud-opt3.mp3', fileName: 'opcao-3.mp3', defaultVolume: 0.8, loop: true },
+        { url: '/api/audio/aud-opt4.mp3', fileName: 'opcao-4.mp3', defaultVolume: 0.5, loop: true },
+      ],
+    };
+
+    const payload = sanitizeSermonForFirestore(sermonWith4Tracks, 'uid-mp3', ts);
+    const tracks = payload.audioTracks as Array<Record<string, unknown>>;
+    assert.equal(Array.isArray(tracks), true);
+    assert.equal(tracks.length, 3);
+    assert.deepEqual(
+      tracks.map((t) => t.fileName),
+      ['opcao-1.mp3', 'opcao-2.mp3', 'opcao-3.mp3']
+    );
+    assert.equal((payload.audioTrack as Record<string, unknown>).fileName, 'opcao-1.mp3');
+
+    const restored = firestoreDocToSermon(payload);
+    assert.ok(restored);
+    assert.equal(restored.audioTracks?.length, 3);
+    assert.equal(restored.audioTrack?.fileName, 'opcao-1.mp3');
+  });
+
+  it('keeps local sermons safe when nonDestructiveMode is active even if previously synced ID is missing on cloud', () => {
+    const localSermon: Sermon = {
+      id: 'sermon-local-safe',
+      title: 'Mensagem Salva Localmente',
+      theme: 'Fé',
+      mainPassage: 'Salmos 91',
+      targetTotalMinutes: 30,
+      createdAt: '2026-12-20T12:00:00.000Z',
+      updatedAt: '2026-12-20T12:00:00.000Z',
+      topics: [{ id: 't1', order: 1, title: 'Salmos 91', targetMinutes: 30, notes: ['Proteção local'] }],
+    };
+    const otherCloudSermon: Sermon = {
+      id: 'sermon-cloud-other',
+      title: 'Outro Sermão na Nuvem',
+      theme: 'Amor',
+      mainPassage: 'João 3:16',
+      targetTotalMinutes: 25,
+      createdAt: '2026-12-19T12:00:00.000Z',
+      updatedAt: '2026-12-19T12:00:00.000Z',
+      topics: [{ id: 't2', order: 1, title: 'João 3:16', targetMinutes: 25, notes: ['Outro conteúdo'] }],
+    };
+
+    const result = reconcileAccountSermons({
+      cloudSermons: [otherCloudSermon],
+      localSermons: [localSermon],
+      defaultSermonIds: new Set<string>(),
+      previouslySyncedIds: new Set<string>(['sermon-local-safe']),
+      lastCloudOwnerUid: 'uid-a',
+      currentUid: 'uid-a',
+      nonDestructiveMode: true,
+    });
+
+    assert.equal(result.sermons.some((s) => s.id === 'sermon-local-safe'), true);
+    assert.equal(result.sermons.some((s) => s.id === 'sermon-cloud-other'), true);
+    assert.equal(result.displacedSermons.length, 0);
+  });
+
+  it('preserves custom local drafts when switching accounts onto an empty cloud if preserveCustomLocalOnEmptyCloud is true', () => {
+    const customLocal: Sermon = {
+      id: 'sermon-tablet-preacher',
+      title: 'Culto da Noite',
+      theme: 'Avivamento',
+      mainPassage: 'Atos 2',
+      targetTotalMinutes: 40,
+      createdAt: '2026-12-20T18:00:00.000Z',
+      updatedAt: '2026-12-20T18:00:00.000Z',
+      topics: [{ id: 't1', order: 1, title: 'Culto', targetMinutes: 40, notes: ['Mensagem gravada no tablet'] }],
+    };
+
+    const result = reconcileAccountSermons({
+      cloudSermons: [],
+      localSermons: [customLocal],
+      defaultSermons: DEFAULT_SERMONS,
+      defaultSermonIds: new Set(DEFAULT_SERMONS.map((d) => d.id)),
+      lastCloudOwnerUid: 'uid-old',
+      currentUid: 'uid-new',
+      nonDestructiveMode: true,
+      preserveCustomLocalOnEmptyCloud: true,
+    });
+
+    assert.equal(result.sermons.length, 1);
+    assert.equal(result.sermons[0].id, 'sermon-tablet-preacher');
+    assert.equal(result.sermonsToUpload[0].id, 'sermon-tablet-preacher');
+    assert.equal(result.displacedSermons.length, 0);
+  });
+
+  it('records displaced local sermons when switching to an account that has its own cloud sermons', () => {
+    const customOld: Sermon = {
+      id: 'sermon-account-old',
+      title: 'Sermão Conta Antiga',
+      theme: 'Graça',
+      mainPassage: 'Romanos 8',
+      targetTotalMinutes: 30,
+      createdAt: '2026-12-10T10:00:00.000Z',
+      updatedAt: '2026-12-10T10:00:00.000Z',
+      topics: [{ id: 't1', order: 1, title: 'Romanos 8', targetMinutes: 30, notes: ['Conteúdo antigo'] }],
+    };
+    const newAccountCloud: Sermon = {
+      id: 'sermon-account-new',
+      title: 'Sermão Conta Nova',
+      theme: 'Salvação',
+      mainPassage: 'Efésios 2',
+      targetTotalMinutes: 35,
+      createdAt: '2026-12-15T10:00:00.000Z',
+      updatedAt: '2026-12-15T10:00:00.000Z',
+      topics: [{ id: 't2', order: 1, title: 'Efésios 2', targetMinutes: 35, notes: ['Conteúdo novo'] }],
+    };
+
+    const result = reconcileAccountSermons({
+      cloudSermons: [newAccountCloud],
+      localSermons: [customOld],
+      defaultSermonIds: new Set<string>(),
+      lastCloudOwnerUid: 'uid-old',
+      currentUid: 'uid-new',
+      nonDestructiveMode: true,
+      preserveCustomLocalOnEmptyCloud: true,
+    });
+
+    assert.equal(result.sermons.length, 1);
+    assert.equal(result.sermons[0].id, 'sermon-account-new');
+    assert.equal(result.displacedSermons.length, 1);
+    assert.equal(result.displacedSermons[0].reason, 'account-switch');
+    assert.equal(result.displacedSermons[0].sermon.id, 'sermon-account-old');
+  });
+
+  it('never drops local sermons in mergeCloudAndLocalSermons when cloudSermons is empty', () => {
+    const localSermon: Sermon = {
+      id: 'sermon-keep-me',
+      title: 'Não Apagar',
+      theme: 'Força',
+      mainPassage: 'Isaías 41:10',
+      targetTotalMinutes: 25,
+      createdAt: '2026-12-20T10:00:00.000Z',
+      updatedAt: '2026-12-20T10:00:00.000Z',
+      topics: [{ id: 't1', order: 1, title: 'Isaías 41:10', targetMinutes: 25, notes: ['Não temas'] }],
+    };
+
+    const merged = mergeCloudAndLocalSermons({
+      cloudSermons: [],
+      localSermons: [localSermon],
+      previouslySyncedIds: new Set(['sermon-keep-me']),
+    });
+
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].id, 'sermon-keep-me');
+  });
 });
 
 

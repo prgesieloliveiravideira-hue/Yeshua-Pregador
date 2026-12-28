@@ -440,41 +440,70 @@ export function mergeDriveBundleWithLocalState(
       const incDate = String(inc.updatedAt || '');
       const curDate = String(current.updatedAt || '');
       const currentIsUntouchedDefault =
-        defaultSermonIds.has(current.id) && !current.audioTrack && !inc.audioTrack
+        defaultSermonIds.has(current.id) &&
+        !current.audioTrack &&
+        !(current.audioTracks?.length) &&
+        !inc.audioTrack &&
+        !(inc.audioTracks?.length)
           ? false
           : false;
       void currentIsUntouchedDefault;
+      const curTracks =
+        Array.isArray(current.audioTracks) && current.audioTracks.length > 0
+          ? current.audioTracks
+          : current.audioTrack
+          ? [current.audioTrack]
+          : [];
+      const incTracks =
+        Array.isArray(inc.audioTracks) && inc.audioTracks.length > 0
+          ? inc.audioTracks
+          : inc.audioTrack
+          ? [inc.audioTrack]
+          : [];
+      const curDriveByUrl = new Map(
+        curTracks.filter((t) => t.driveFileId).map((t) => [t.url, t.driveFileId!])
+      );
+      const incDriveByUrl = new Map(
+        incTracks.filter((t) => t.driveFileId).map((t) => [t.url, t.driveFileId!])
+      );
+      const hasNewDriveId = incTracks.some(
+        (t) => t.driveFileId && !curDriveByUrl.get(t.url)
+      );
       const shouldTakeIncoming =
-        compareRevisionDates(inc.updatedAt, current.updatedAt) > 0 ||
-        (!current.audioTrack?.driveFileId && Boolean(inc.audioTrack?.driveFileId));
+        compareRevisionDates(inc.updatedAt, current.updatedAt) > 0 || hasNewDriveId;
+
       if (shouldTakeIncoming) {
-        const mergedAudioTrack =
-          inc.audioTrack || current.audioTrack
-            ? {
-                ...(current.audioTrack || {}),
-                ...(inc.audioTrack || {}),
-                url: inc.audioTrack?.url || current.audioTrack?.url || '',
-                fileName: inc.audioTrack?.fileName || current.audioTrack?.fileName || 'audio.mp3',
-                defaultVolume:
-                  inc.audioTrack?.defaultVolume ?? current.audioTrack?.defaultVolume ?? 0.7,
-                loop: inc.audioTrack?.loop ?? current.audioTrack?.loop ?? true,
-                ...(inc.audioTrack?.driveFileId || current.audioTrack?.driveFileId
-                  ? { driveFileId: inc.audioTrack?.driveFileId || current.audioTrack?.driveFileId }
-                  : {}),
-              }
-            : undefined;
+        const baseTracks = incTracks.length > 0 ? incTracks : curTracks;
+        const mergedTracks = baseTracks.slice(0, 3).map((t, idx) => {
+          const fallbackCur = curTracks[idx];
+          const driveFileId =
+            t.driveFileId || curDriveByUrl.get(t.url) || fallbackCur?.driveFileId;
+          return {
+            ...(fallbackCur || {}),
+            ...t,
+            url: t.url || fallbackCur?.url || '',
+            fileName: t.fileName || fallbackCur?.fileName || 'audio.mp3',
+            defaultVolume: t.defaultVolume ?? fallbackCur?.defaultVolume ?? 0.7,
+            loop: t.loop ?? fallbackCur?.loop ?? true,
+            ...(driveFileId ? { driveFileId } : {}),
+          };
+        });
         existingMap.set(cleanId, {
           ...inc,
-          ...(mergedAudioTrack ? { audioTrack: mergedAudioTrack } : {}),
+          ...(mergedTracks.length > 0
+            ? { audioTrack: mergedTracks[0], audioTracks: mergedTracks }
+            : {}),
         });
         updatedSermons += 1;
-      } else if (inc.audioTrack?.driveFileId && current.audioTrack && !current.audioTrack.driveFileId) {
+      } else if (hasNewDriveId && curTracks.length > 0) {
+        const patchedTracks = curTracks.map((t) => {
+          const foundDriveId = !t.driveFileId ? incDriveByUrl.get(t.url) : undefined;
+          return foundDriveId ? { ...t, driveFileId: foundDriveId } : t;
+        });
         existingMap.set(cleanId, {
           ...current,
-          audioTrack: {
-            ...current.audioTrack,
-            driveFileId: inc.audioTrack.driveFileId,
-          },
+          audioTrack: patchedTracks[0],
+          audioTracks: patchedTracks,
         });
       }
     }

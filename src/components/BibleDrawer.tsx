@@ -11,8 +11,9 @@ import {
   ChevronRight,
   Loader2,
   Tv,
+  Zap,
 } from 'lucide-react';
-import { BIBLE_BOOKS, BIBLE_VERSIONS, findBibleBook } from '../data/bibleData';
+import { BIBLE_BOOKS, BIBLE_VERSIONS, BibleBookInfo, findBibleBook } from '../data/bibleData';
 import { fetchBibleChapter } from '../utils/bibleClient';
 import { BibleVersion, BibleVerse, VersesPerTelaoScreen } from '../types';
 import {
@@ -20,6 +21,15 @@ import {
   formatVerseGroupReference,
   formatVerseGroupText,
 } from '../utils/versePagination';
+import {
+  filterQuickBibleBooks,
+  findVerseInChapter,
+  getStepAfterBookSelect,
+  QuickBibleStep,
+  QuickBibleTestamentFilter,
+  stepVerseNumber,
+} from '../utils/quickBibleNav';
+import { stripOuterQuotes } from '../utils/sermonFormatting';
 
 interface BibleDrawerProps {
   isOpen: boolean;
@@ -36,6 +46,7 @@ interface BibleDrawerProps {
   activeProjectedReference?: string;
   versesPerScreen?: VersesPerTelaoScreen;
   onChangeVersesPerScreen?: (count: VersesPerTelaoScreen) => void;
+  initialQuickStep?: QuickBibleStep;
 }
 
 export const BibleDrawer: React.FC<BibleDrawerProps> = ({
@@ -53,6 +64,7 @@ export const BibleDrawer: React.FC<BibleDrawerProps> = ({
   activeProjectedReference,
   versesPerScreen: propVersesPerScreen,
   onChangeVersesPerScreen,
+  initialQuickStep = 'closed',
 }) => {
   const [selectedBook, setSelectedBook] = useState<string>(initialBook);
   const [selectedChapter, setSelectedChapter] = useState<number>(initialChapter);
@@ -62,6 +74,10 @@ export const BibleDrawer: React.FC<BibleDrawerProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [verses, setVerses] = useState<BibleVerse[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [quickStep, setQuickStep] = useState<QuickBibleStep>(initialQuickStep);
+  const [quickBookQuery, setQuickBookQuery] = useState('');
+  const [quickTestament, setQuickTestament] = useState<QuickBibleTestamentFilter>('ALL');
+  const [focusedVerseNumber, setFocusedVerseNumber] = useState<number | null>(initialVerse ?? null);
   const [internalPerScreen, setInternalPerScreen] = useState<VersesPerTelaoScreen>(() => {
     try {
       return clampVersesPerScreen(localStorage.getItem('ide_app_verses_per_screen'));
@@ -81,8 +97,11 @@ export const BibleDrawer: React.FC<BibleDrawerProps> = ({
       setSelectedChapter(Math.max(1, initialChapter));
       setVersion(defaultVersion);
       setSearchQuery('');
+      setQuickStep(initialQuickStep);
+      setQuickBookQuery('');
+      setFocusedVerseNumber(initialVerse ?? null);
     }
-  }, [isOpen, initialBook, initialChapter, defaultVersion]);
+  }, [isOpen, initialBook, initialChapter, initialVerse, defaultVersion, initialQuickStep]);
 
   const currentBookInfo =
     findBibleBook(selectedBook) || BIBLE_BOOKS[44]; // default Romanos
@@ -111,14 +130,44 @@ export const BibleDrawer: React.FC<BibleDrawerProps> = ({
     };
   }, [isOpen, version, currentBookInfo.number, selectedChapter]);
 
-  // Scroll target verse into view when loaded
+  // Scroll target verse into view when loaded or selected via quick grid
   useEffect(() => {
-    if (!isOpen || !initialVerse || isLoading || verses.length === 0) return;
-    const el = document.getElementById(`drawer-verse-${initialVerse}`);
+    const activeTarget = focusedVerseNumber ?? initialVerse;
+    if (!isOpen || !activeTarget || isLoading || verses.length === 0) return;
+    const el = document.getElementById(`drawer-verse-${activeTarget}`);
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-  }, [isOpen, initialVerse, isLoading, verses.length]);
+  }, [isOpen, initialVerse, focusedVerseNumber, isLoading, verses.length]);
+
+  const quickFilteredBooks = filterQuickBibleBooks(BIBLE_BOOKS, quickTestament, quickBookQuery);
+  const focusedQuickVerse = findVerseInChapter(verses, focusedVerseNumber);
+
+  const handleQuickSelectBook = (book: BibleBookInfo) => {
+    setSelectedBook(book.name);
+    setSelectedChapter(1);
+    setFocusedVerseNumber(null);
+    setSearchQuery('');
+    setQuickStep(getStepAfterBookSelect(book));
+  };
+
+  const handleQuickSelectChapter = (chapter: number) => {
+    setSelectedChapter(chapter);
+    setFocusedVerseNumber(null);
+    setSearchQuery('');
+    setQuickStep('verses');
+  };
+
+  const handleQuickSelectVerse = (verseNum: number) => {
+    setFocusedVerseNumber(verseNum);
+  };
+
+  const handleQuickStepVerse = (delta: -1 | 1) => {
+    const nextNum = stepVerseNumber(verses, focusedVerseNumber, delta);
+    if (nextNum !== null) {
+      setFocusedVerseNumber(nextNum);
+    }
+  };
 
   if (!isOpen) return null;
 
@@ -266,82 +315,333 @@ export const BibleDrawer: React.FC<BibleDrawerProps> = ({
           </div>
         </div>
 
-        {/* Book & Chapter Navigator Bar */}
-        <div className="flex flex-wrap items-center gap-2 border-b border-slate-800/80 bg-slate-900/50 px-5 py-3">
-          {/* All 66 Books Select */}
-          <select
-            value={currentBookInfo.name}
-            onChange={(e) => {
-              setSelectedBook(e.target.value);
-              setSelectedChapter(1);
-            }}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-white focus:border-amber-400 focus:outline-none"
-            aria-label="Selecionar Livro"
-          >
-            <optgroup label="Novo Testamento (27 livros)">
-              {BIBLE_BOOKS.filter((b) => b.testament === 'NT').map((b) => (
-                <option key={b.id} value={b.name}>
-                  {b.name}
-                </option>
-              ))}
-            </optgroup>
-            <optgroup label="Antigo Testamento (39 livros)">
-              {BIBLE_BOOKS.filter((b) => b.testament === 'AT').map((b) => (
-                <option key={b.id} value={b.name}>
-                  {b.name}
-                </option>
-              ))}
-            </optgroup>
-          </select>
-
-          {/* Full Chapter Select (supports up to 150 chapters like Salmos) */}
-          <div className="flex items-center gap-1">
+        {/* Book, Chapter & Quick Verse Navigator Bar */}
+        <div className="border-b border-slate-800/80 bg-slate-900/50 px-5 py-3 space-y-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Step 1: Book Selector Button */}
             <button
-              onClick={handlePrevChapter}
-              disabled={currentBookInfo.number === 1 && selectedChapter === 1}
-              className="rounded-lg border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 disabled:opacity-30"
-              aria-label="Capítulo anterior"
+              type="button"
+              data-testid="drawer-quick-book-btn"
+              onClick={() => setQuickStep((prev) => (prev === 'books' ? 'closed' : 'books'))}
+              className={`rounded-lg border px-3 py-1.5 text-xs font-bold transition-colors flex items-center gap-1.5 ${
+                quickStep === 'books'
+                  ? 'border-amber-400 bg-amber-500 text-slate-950'
+                  : 'border-slate-700 bg-slate-800 text-white hover:border-amber-400/70'
+              }`}
+              title="Escolher livro da Bíblia"
             >
-              <ChevronLeft className="w-3.5 h-3.5" />
+              <span>{currentBookInfo.name}</span>
+              <span className="text-[10px] opacity-75">▾</span>
             </button>
 
-            <select
-              value={selectedChapter}
-              onChange={(e) => setSelectedChapter(parseInt(e.target.value, 10))}
-              className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 font-mono text-xs font-bold text-amber-300 focus:border-amber-400 focus:outline-none"
-              aria-label="Selecionar Capítulo"
+            {/* Step 2: Chapter Selector with Prev/Next */}
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={handlePrevChapter}
+                disabled={currentBookInfo.number === 1 && selectedChapter === 1}
+                className="rounded-lg border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 disabled:opacity-30"
+                aria-label="Capítulo anterior"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                data-testid="drawer-quick-chapter-btn"
+                onClick={() => setQuickStep((prev) => (prev === 'chapters' ? 'closed' : 'chapters'))}
+                className={`rounded-lg border px-2.5 py-1.5 font-mono text-xs font-bold transition-colors flex items-center gap-1 ${
+                  quickStep === 'chapters'
+                    ? 'border-amber-400 bg-amber-500 text-slate-950'
+                    : 'border-slate-700 bg-slate-800 text-amber-300 hover:border-amber-400/70'
+                }`}
+                title="Escolher número do capítulo"
+              >
+                <span>Cap. {selectedChapter}</span>
+                <span className="text-[10px] opacity-75">▾</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleNextChapter}
+                disabled={
+                  currentBookInfo.number === 66 &&
+                  selectedChapter === currentBookInfo.chaptersCount
+                }
+                className="rounded-lg border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 disabled:opacity-30"
+                aria-label="Próximo capítulo"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Step 3: Verse Numbers Grid Toggle */}
+            <button
+              type="button"
+              data-testid="drawer-quick-verse-btn"
+              onClick={() => setQuickStep((prev) => (prev === 'verses' ? 'closed' : 'verses'))}
+              className={`rounded-lg border px-2.5 py-1.5 font-mono text-xs font-bold transition-colors flex items-center gap-1 ${
+                quickStep === 'verses'
+                  ? 'border-amber-400 bg-amber-500 text-slate-950'
+                  : 'border-slate-700 bg-slate-800 text-emerald-300 hover:border-amber-400/70'
+              }`}
+              title="Escolher número do versículo para ler e projetar"
             >
-              {Array.from({ length: currentBookInfo.chaptersCount }, (_, i) => i + 1).map((ch) => (
-                <option key={ch} value={ch}>
-                  Cap. {ch}
-                </option>
-              ))}
-            </select>
+              <span>{focusedVerseNumber ? `Vers. ${focusedVerseNumber}` : 'Versículos'}</span>
+              <span className="text-[10px] opacity-75">▾</span>
+            </button>
 
             <button
-              onClick={handleNextChapter}
-              disabled={
-                currentBookInfo.number === 66 &&
-                selectedChapter === currentBookInfo.chaptersCount
-              }
-              className="rounded-lg border border-slate-700 bg-slate-800 p-1.5 text-slate-300 hover:bg-slate-700 disabled:opacity-30"
-              aria-label="Próximo capítulo"
+              type="button"
+              data-testid="drawer-quick-nav-toggle"
+              onClick={() => setQuickStep((prev) => (prev === 'closed' ? 'books' : 'closed'))}
+              className={`ml-auto inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors ${
+                quickStep !== 'closed'
+                  ? 'bg-slate-800 text-amber-300 border border-amber-500/40'
+                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25'
+              }`}
             >
-              <ChevronRight className="w-3.5 h-3.5" />
+              <Zap className="w-3.5 h-3.5" />
+              <span>{quickStep === 'closed' ? 'Leitura Rápida' : 'Fechar Atalho'}</span>
             </button>
           </div>
 
           {/* Search box within chapter */}
-          <div className="relative flex-1 min-w-[140px] ml-auto">
-            <Search className="absolute left-2.5 top-2 w-3.5 h-3.5 text-slate-400" />
-            <input
-              type="text"
-              placeholder="Filtrar versículo..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-800 pl-8 pr-3 py-1 text-xs text-white placeholder-slate-400 focus:border-amber-400 focus:outline-none"
-            />
-          </div>
+          {quickStep === 'closed' && (
+            <div className="relative">
+              <Search className="absolute left-2.5 top-2 w-3.5 h-3.5 text-slate-400" />
+              <input
+                type="text"
+                placeholder="Filtrar versículo neste capítulo..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-800 pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-400 focus:border-amber-400 focus:outline-none"
+              />
+            </div>
+          )}
+
+          {/* Quick Navigation Grid Panel: Livros -> Capítulos -> Versículos */}
+          {quickStep === 'books' && (
+            <div
+              data-testid="drawer-quick-books-panel"
+              className="rounded-xl border border-slate-700/80 bg-[#0A0E17] p-3.5 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1 rounded-lg bg-slate-900 p-0.5 text-[11px] font-bold">
+                  {(['ALL', 'AT', 'NT'] as QuickBibleTestamentFilter[]).map((tab) => (
+                    <button
+                      key={tab}
+                      type="button"
+                      onClick={() => setQuickTestament(tab)}
+                      className={`rounded-md px-2.5 py-1 transition-colors ${
+                        quickTestament === tab
+                          ? 'bg-amber-500 text-slate-950'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {tab === 'ALL' ? 'Todos (66)' : tab === 'AT' ? 'AT (39)' : 'NT (27)'}
+                    </button>
+                  ))}
+                </div>
+                <div className="relative flex-1 min-w-[150px]">
+                  <Search className="absolute left-2.5 top-2 w-3.5 h-3.5 text-slate-400" />
+                  <input
+                    type="text"
+                    value={quickBookQuery}
+                    onChange={(e) => setQuickBookQuery(e.target.value)}
+                    placeholder="Filtrar livro (ex: Salmos, João)..."
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 pl-8 pr-7 py-1.5 text-xs text-white placeholder-slate-400 focus:border-amber-400 focus:outline-none"
+                  />
+                  {quickBookQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setQuickBookQuery('')}
+                      className="absolute right-2 top-1.5 text-slate-400 hover:text-white"
+                      aria-label="Limpar filtro de livro"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-60 overflow-y-auto pr-1">
+                {quickFilteredBooks.map((book) => {
+                  const isCurrent = book.number === currentBookInfo.number;
+                  return (
+                    <button
+                      key={book.id}
+                      type="button"
+                      data-testid={`drawer-quick-book-${book.id}`}
+                      onClick={() => handleQuickSelectBook(book)}
+                      className={`flex items-center justify-between rounded-lg border px-2.5 py-2 text-left text-xs transition-colors ${
+                        isCurrent
+                          ? 'border-amber-400 bg-amber-500/20 text-amber-200 font-bold'
+                          : 'border-slate-800 bg-slate-900/70 text-slate-200 hover:border-amber-400/60 hover:bg-slate-800'
+                      }`}
+                    >
+                      <span className="truncate pr-1">{book.name}</span>
+                      <span className="font-mono text-[10px] text-slate-400 tabular-nums shrink-0">
+                        {book.chaptersCount}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {quickStep === 'chapters' && (
+            <div
+              data-testid="drawer-quick-chapters-panel"
+              className="rounded-xl border border-slate-700/80 bg-[#0A0E17] p-3.5 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-amber-300">
+                  Capítulos de {currentBookInfo.name} ({currentBookInfo.chaptersCount})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setQuickStep('books')}
+                  className="text-xs font-semibold text-slate-300 hover:text-amber-300"
+                >
+                  ‹ Trocar livro
+                </button>
+              </div>
+              <div className="grid grid-cols-6 sm:grid-cols-9 gap-1.5 max-h-56 overflow-y-auto pr-1">
+                {Array.from({ length: currentBookInfo.chaptersCount }, (_, idx) => idx + 1).map((ch) => (
+                  <button
+                    key={ch}
+                    type="button"
+                    data-testid={`drawer-quick-chapter-${ch}`}
+                    onClick={() => handleQuickSelectChapter(ch)}
+                    className={`h-9 rounded-lg font-mono text-xs font-bold tabular-nums transition-colors ${
+                      selectedChapter === ch
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'border border-slate-700 bg-slate-900 text-slate-200 hover:border-amber-400'
+                    }`}
+                  >
+                    {ch}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {quickStep === 'verses' && (
+            <div
+              data-testid="drawer-quick-verses-panel"
+              className="rounded-xl border border-slate-700/80 bg-[#0A0E17] p-3.5 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-amber-300">
+                  Versículos de {currentBookInfo.name} {selectedChapter}
+                </span>
+                <div className="flex items-center gap-3 text-xs">
+                  {currentBookInfo.chaptersCount > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setQuickStep('chapters')}
+                      className="font-semibold text-slate-300 hover:text-amber-300"
+                    >
+                      ‹ Capítulos
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setQuickStep('books')}
+                    className="font-semibold text-slate-300 hover:text-amber-300"
+                  >
+                    Trocar livro
+                  </button>
+                </div>
+              </div>
+
+              {isLoading ? (
+                <div className="flex items-center gap-2 py-4 text-xs text-slate-400">
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                  <span>Carregando números dos versículos...</span>
+                </div>
+              ) : (
+                <div className="grid grid-cols-6 sm:grid-cols-10 gap-1.5 max-h-44 overflow-y-auto pr-1">
+                  {verses.map((v) => {
+                    const isSelected = focusedVerseNumber === v.verse;
+                    return (
+                      <button
+                        key={v.verse}
+                        type="button"
+                        data-testid={`drawer-quick-verse-${v.verse}`}
+                        onClick={() => handleQuickSelectVerse(v.verse)}
+                        className={`h-9 rounded-lg font-mono text-xs font-bold tabular-nums transition-colors ${
+                          isSelected
+                            ? 'bg-emerald-500 text-slate-950 ring-2 ring-emerald-300/60'
+                            : 'border border-slate-700 bg-slate-900 text-slate-200 hover:border-amber-400 hover:text-amber-300'
+                        }`}
+                      >
+                        {v.verse}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {focusedQuickVerse && (
+                <div
+                  data-testid="drawer-quick-verse-preview"
+                  className="rounded-xl border border-emerald-500/40 bg-slate-900/95 p-3.5 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-bold text-emerald-300">
+                      {focusedQuickVerse.book} {focusedQuickVerse.chapter}:{focusedQuickVerse.verse} · {version}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => handleQuickStepVerse(-1)}
+                        disabled={focusedQuickVerse.verse <= 1}
+                        className="rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-semibold text-slate-200 hover:border-amber-400 disabled:opacity-35"
+                      >
+                        ‹ Ant.
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleQuickStepVerse(1)}
+                        disabled={verses.length > 0 && focusedQuickVerse.verse >= verses[verses.length - 1].verse}
+                        className="rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-semibold text-slate-200 hover:border-amber-400 disabled:opacity-35"
+                      >
+                        Próx. ›
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-sm sm:text-base leading-relaxed text-white font-serif">
+                    “{stripOuterQuotes(focusedQuickVerse.text)}”
+                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setQuickStep('closed')}
+                      className="text-xs font-semibold text-slate-300 hover:text-amber-300"
+                    >
+                      Ver no capítulo completo
+                    </button>
+                    {onProjectVerse && (
+                      <button
+                        type="button"
+                        data-testid="drawer-quick-project-btn"
+                        onClick={() => projectVerseFromDrawer(focusedQuickVerse)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-amber-400 transition-colors shadow-sm"
+                      >
+                        <Tv className="w-3.5 h-3.5" />
+                        <span>
+                          {activePerScreen === 2 ? 'Projetar no Telão (2)' : 'Projetar no Telão'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Verses Content View */}
@@ -403,11 +703,11 @@ export const BibleDrawer: React.FC<BibleDrawerProps> = ({
             filteredVerses.map((v) => {
               const key = `${currentBookInfo.name}_${selectedChapter}_${v.verse}`;
               const isHighlighted = !!highlights[key];
-              const isTargetInitial = initialVerse === v.verse;
+              const isTargetInitial = (focusedVerseNumber ?? initialVerse) === v.verse;
               const verseRef = `${currentBookInfo.name} ${selectedChapter}:${v.verse}`;
               const isProjected =
                 Boolean(activeProjectedReference) &&
-                activeProjectedReference?.toLowerCase() === verseRef.toLowerCase();
+                activeProjectedReference?.toLowerCase().startsWith(verseRef.toLowerCase());
 
               return (
                 <div

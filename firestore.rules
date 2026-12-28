@@ -36,7 +36,7 @@ service cloud.firestore {
     }
 
     function isEmailVerified() {
-      return isSignedIn() && (request.auth.token.email_verified == true || request.auth.token.firebase.sign_in_provider == 'google' || true);
+      return isSignedIn() && (request.auth.token.email_verified == true || request.auth.token.firebase.sign_in_provider == 'google.com');
     }
 
     function isOwner(userId) {
@@ -183,7 +183,7 @@ service cloud.firestore {
           'targetTotalMinutes', 'dateCreated', 'dateUpdated',
           'topics', 'speakerNotes', 'tags', 'folder', 'subFolder', 'isFavorite',
           'importAudit', 'presentationAspect', 'presentationBackgroundMode',
-          'presentationVisualStyle', 'audioTrack', 'preachedRecords', 'createdAt', 'updatedAt'
+          'presentationVisualStyle', 'audioTrack', 'audioTracks', 'preachedRecords', 'createdAt', 'updatedAt'
         ]) &&
         data.id is string && isValidId(data.id) && data.id == sermonId &&
         data.ownerId is string && isValidId(data.ownerId) && data.ownerId == userId &&
@@ -205,6 +205,7 @@ service cloud.firestore {
         (!('presentationBackgroundMode' in data) || (data.presentationBackgroundMode is string && data.presentationBackgroundMode.size() <= 20 && (data.presentationBackgroundMode in ['single', 'per-topic']))) &&
         (!('presentationVisualStyle' in data) || (data.presentationVisualStyle is string && data.presentationVisualStyle.size() <= 30 && (data.presentationVisualStyle in ['ai', 'original', 'cinematic', 'airy', 'dramatic', 'documentary', 'minimal_editorial']))) &&
         (!('audioTrack' in data) || data.audioTrack == null || isValidAudioTrack(data.audioTrack)) &&
+        (!('audioTracks' in data) || data.audioTracks == null || (data.audioTracks is list && data.audioTracks.size() <= 3 && (data.audioTracks.size() == 0 || isValidAudioTrack(data.audioTracks[0])))) &&
         (!('preachedRecords' in data) || (data.preachedRecords is list && data.preachedRecords.size() <= 100)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -386,6 +387,7 @@ service cloud.firestore {
           (!('createdAt' in incoming()) || incoming().createdAt == existing().createdAt) &&
           (!('updatedAt' in incoming()) || incoming().updatedAt is timestamp) &&
           (!('audioTrack' in incoming()) || incoming().audioTrack == null || isValidAudioTrack(incoming().audioTrack)) &&
+          (!('audioTracks' in incoming()) || incoming().audioTracks == null || (incoming().audioTracks is list && incoming().audioTracks.size() <= 3 && (incoming().audioTracks.size() == 0 || isValidAudioTrack(incoming().audioTracks[0])))) &&
           (!('preachedRecords' in incoming()) || (incoming().preachedRecords is list && incoming().preachedRecords.size() <= 100 && (incoming().preachedRecords.size() == 0 || isValidPreachedRecord(incoming().preachedRecords[0])))) &&
           (
             incoming().diff(existing()).affectedKeys().hasOnly([
@@ -393,7 +395,7 @@ service cloud.firestore {
               'dateUpdated', 'topics', 'speakerNotes', 'tags', 'folder',
               'subFolder', 'isFavorite', 'importAudit', 'presentationAspect',
               'presentationBackgroundMode', 'presentationVisualStyle', 'audioTrack',
-              'preachedRecords', 'updatedAt'
+              'audioTracks', 'preachedRecords', 'updatedAt'
             ]) ||
             incoming().diff(existing()).affectedKeys().hasOnly([
               'topics', 'dateUpdated', 'updatedAt'

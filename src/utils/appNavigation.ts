@@ -243,3 +243,143 @@ export function resolveBackNavigation(params: {
   // 7. Already at root Home with nothing open -> ask before closing app
   return { type: 'prompt-exit' };
 }
+
+export const PULPIT_SESSION_STORAGE_KEY = 'yeshua_active_pulpit_session_v1';
+export const RECEIVER_SESSION_STORAGE_KEY = 'yeshua_active_receiver_session_v1';
+
+export interface ActivePulpitSessionSnapshot {
+  isPulpitActive: boolean;
+  sermonId: string;
+  currentTopicIndex: number;
+  updatedAt: number;
+}
+
+export interface ActiveReceiverSessionSnapshot {
+  isReceiverMode: boolean;
+  code: string;
+  updatedAt: number;
+}
+
+export type ReceiverBackAction =
+  | { type: 'prompt-confirm' }
+  | { type: 'exit-now' };
+
+export function resolveReceiverBackAction(params: {
+  isActiveProjectionOrFixed: boolean;
+  isExitConfirmAlreadyOpen: boolean;
+}): ReceiverBackAction {
+  if (params.isExitConfirmAlreadyOpen) {
+    return { type: 'exit-now' };
+  }
+  if (params.isActiveProjectionOrFixed) {
+    return { type: 'prompt-confirm' };
+  }
+  return { type: 'exit-now' };
+}
+
+export function saveActivePulpitSession(
+  storage: Pick<Storage, 'setItem' | 'removeItem'> | null | undefined,
+  session: ActivePulpitSessionSnapshot | null
+): void {
+  if (!storage) return;
+  try {
+    if (!session || !session.isPulpitActive || !session.sermonId) {
+      storage.removeItem(PULPIT_SESSION_STORAGE_KEY);
+      return;
+    }
+    storage.setItem(
+      PULPIT_SESSION_STORAGE_KEY,
+      JSON.stringify({
+        isPulpitActive: true,
+        sermonId: session.sermonId,
+        currentTopicIndex: Math.max(0, Math.floor(session.currentTopicIndex || 0)),
+        updatedAt: session.updatedAt || Date.now(),
+      })
+    );
+  } catch {}
+}
+
+export function readActivePulpitSession(
+  storage: Pick<Storage, 'getItem'> | null | undefined,
+  maxAgeMs = 12 * 60 * 60 * 1000,
+  nowMs = Date.now()
+): ActivePulpitSessionSnapshot | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(PULPIT_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ActivePulpitSessionSnapshot>;
+    if (
+      !parsed ||
+      parsed.isPulpitActive !== true ||
+      typeof parsed.sermonId !== 'string' ||
+      !parsed.sermonId.trim()
+    ) {
+      return null;
+    }
+    const updatedAt = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0;
+    if (updatedAt > 0 && nowMs - updatedAt > maxAgeMs) {
+      return null;
+    }
+    return {
+      isPulpitActive: true,
+      sermonId: parsed.sermonId,
+      currentTopicIndex:
+        typeof parsed.currentTopicIndex === 'number' && parsed.currentTopicIndex >= 0
+          ? Math.floor(parsed.currentTopicIndex)
+          : 0,
+      updatedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveActiveReceiverSession(
+  storage: Pick<Storage, 'setItem' | 'removeItem'> | null | undefined,
+  session: ActiveReceiverSessionSnapshot | null
+): void {
+  if (!storage) return;
+  try {
+    if (!session || !session.isReceiverMode) {
+      storage.removeItem(RECEIVER_SESSION_STORAGE_KEY);
+      return;
+    }
+    storage.setItem(
+      RECEIVER_SESSION_STORAGE_KEY,
+      JSON.stringify({
+        isReceiverMode: true,
+        code: String(session.code || '').trim(),
+        updatedAt: session.updatedAt || Date.now(),
+      })
+    );
+  } catch {}
+}
+
+export function readActiveReceiverSession(
+  storage: Pick<Storage, 'getItem'> | null | undefined,
+  maxAgeMs = 12 * 60 * 60 * 1000,
+  nowMs = Date.now()
+): ActiveReceiverSessionSnapshot | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(RECEIVER_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ActiveReceiverSessionSnapshot>;
+    if (!parsed || parsed.isReceiverMode !== true) {
+      return null;
+    }
+    const updatedAt = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0;
+    if (updatedAt > 0 && nowMs - updatedAt > maxAgeMs) {
+      return null;
+    }
+    return {
+      isReceiverMode: true,
+      code: typeof parsed.code === 'string' ? parsed.code.trim() : '',
+      updatedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+

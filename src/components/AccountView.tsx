@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Archive,
   Check,
   CheckCircle2,
   Clock,
@@ -22,6 +23,7 @@ import {
   Moon,
   Music,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Smartphone,
   Sparkles,
@@ -32,7 +34,11 @@ import {
 } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import type { AppUiTheme } from '../types';
-import type { LocalStorageHealth } from '../utils/localPersistence';
+import type {
+  LocalStorageHealth,
+  RecoveryVaultEntry,
+  SafetySnapshotEntry,
+} from '../utils/localPersistence';
 import type { DriveFileMeta, DriveWorkspaceInspection } from '../utils/googleDriveSync';
 import { FIREBASE_STORAGE_BUCKET } from '../firebase';
 import {
@@ -93,6 +99,12 @@ interface AccountViewProps {
   onOpenImport: () => void;
   onOpenFlourish: () => void;
   onRequestCloseApp?: () => void;
+  recoveryVaultEntries?: RecoveryVaultEntry[];
+  safetySnapshots?: SafetySnapshotEntry[];
+  onRestoreVaultEntry?: (vaultId: string) => void;
+  onDeleteVaultEntry?: (vaultId: string) => void;
+  onRestoreSafetySnapshot?: (snapshotId: string) => void;
+  onCreateManualSafetySnapshot?: () => void;
 }
 
 function formatBytesReadable(bytes: number | null | undefined): string {
@@ -190,6 +202,12 @@ export const AccountView: React.FC<AccountViewProps> = ({
   onOpenImport,
   onOpenFlourish,
   onRequestCloseApp,
+  recoveryVaultEntries = [],
+  safetySnapshots = [],
+  onRestoreVaultEntry,
+  onDeleteVaultEntry,
+  onRestoreSafetySnapshot,
+  onCreateManualSafetySnapshot,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const storageFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1080,6 +1098,166 @@ export const AccountView: React.FC<AccountViewProps> = ({
             {backupFeedback.message}
           </div>
         )}
+      </section>
+
+      {/* Local Anti-Wipe Shield & Recovery Vault Card */}
+      <section
+        data-testid="local-recovery-vault-card"
+        className="rounded-2xl border border-emerald-500/40 bg-white dark:bg-[#111722] p-6 shadow-sm space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-emerald-500/35 bg-emerald-50 dark:bg-emerald-950/30 shrink-0">
+              <Archive className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="font-display text-base font-bold text-stone-900 dark:text-white leading-snug">
+                Cofre de Proteção Local & Recuperação
+              </h2>
+              <p className="text-xs text-stone-500 dark:text-slate-400">
+                Suas mensagens locais nunca são apagadas pela nuvem; cópias automáticas e itens removidos ficam protegidos aqui para restauração imediata.
+              </p>
+            </div>
+          </div>
+
+          {onCreateManualSafetySnapshot && (
+            <button
+              type="button"
+              data-testid="create-safety-snapshot-btn"
+              onClick={onCreateManualSafetySnapshot}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3.5 py-2 text-xs font-bold text-white transition-colors cursor-pointer shrink-0"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>Salvar Cópia Protegida</span>
+            </button>
+          )}
+        </div>
+
+        {/* Displaced / Deleted Recoverable Sermons */}
+        <div className="space-y-2">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-stone-500 dark:text-slate-400">
+            Mensagens Protegidas no Cofre ({recoveryVaultEntries.length})
+          </div>
+
+          {recoveryVaultEntries.length > 0 ? (
+            <ul
+              data-testid="recovery-vault-list"
+              className="divide-y divide-[#EFECE4] dark:divide-slate-800 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/40"
+            >
+              {recoveryVaultEntries.slice(0, 15).map((entry) => {
+                const reasonLabel =
+                  entry.reason === 'deleted'
+                    ? 'Excluída manualmente'
+                    : entry.reason === 'account-switch'
+                    ? 'Troca de conta'
+                    : entry.reason === 'cloud-conflict'
+                    ? 'Protegida de conflito'
+                    : 'Cópia pré-sincronização';
+                return (
+                  <li
+                    key={entry.vaultId}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-bold text-stone-900 dark:text-white">
+                        {entry.sermon.title}
+                      </div>
+                      <div className="text-[11px] text-stone-500 dark:text-slate-400">
+                        {reasonLabel} · {entry.sermon.topics?.length || 0} tópicos · Salva em{' '}
+                        {formatDateTimePt(entry.savedAt)}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {onRestoreVaultEntry && (
+                        <button
+                          type="button"
+                          data-testid={`restore-vault-${entry.sermon.id}`}
+                          onClick={() => onRestoreVaultEntry(entry.vaultId)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#F5B700] hover:bg-[#E5A900] px-2.5 py-1 text-[11px] font-bold text-stone-950 transition-colors cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Restaurar</span>
+                        </button>
+                      )}
+                      {onDeleteVaultEntry && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteVaultEntry(entry.vaultId)}
+                          aria-label={`Remover ${entry.sermon.title} do cofre`}
+                          className="rounded-lg p-1.5 text-stone-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:text-rose-600 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 px-3.5 py-2.5 text-xs text-stone-500 dark:text-slate-400">
+              Nenhuma mensagem removida ou em conflito no cofre. Se alguma mensagem for apagada ou trocada, uma cópia fica aqui automaticamente.
+            </div>
+          )}
+        </div>
+
+        {/* Rolling Automatic Safety Snapshots */}
+        <div className="border-t border-[#EFECE4] dark:border-slate-800 pt-3 space-y-2">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-stone-500 dark:text-slate-400">
+            Pontos de Restauração Automática ({safetySnapshots.length})
+          </div>
+
+          {safetySnapshots.length > 0 ? (
+            <ul
+              data-testid="safety-snapshots-list"
+              className="divide-y divide-[#EFECE4] dark:divide-slate-800 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/40"
+            >
+              {safetySnapshots.map((snap) => {
+                const triggerLabel =
+                  snap.trigger === 'manual'
+                    ? 'Manual'
+                    : snap.trigger === 'pre-sync'
+                    ? 'Antes de sincronizar'
+                    : snap.trigger === 'pre-delete'
+                    ? 'Antes de excluir'
+                    : 'Automática';
+                return (
+                  <li
+                    key={snap.id}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold text-stone-800 dark:text-slate-100">
+                        {snap.sermonsCount} mensagem(ns) · {triggerLabel}
+                      </div>
+                      <div className="truncate text-[11px] text-stone-500 dark:text-slate-400">
+                        {formatDateTimePt(new Date(snap.createdAt).toISOString())}
+                        {snap.titlesPreview.length > 0
+                          ? ` · ${snap.titlesPreview.join(', ')}`
+                          : ''}
+                      </div>
+                    </div>
+                    {onRestoreSafetySnapshot && (
+                      <button
+                        type="button"
+                        data-testid={`restore-snapshot-${snap.id}`}
+                        onClick={() => onRestoreSafetySnapshot(snap.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1 text-[11px] font-bold text-stone-800 dark:text-slate-100 hover:border-[#F5B700] transition-colors cursor-pointer shrink-0"
+                      >
+                        <RotateCcw className="w-3 h-3 text-[#D99B00]" />
+                        <span>Restaurar Cópia</span>
+                      </button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 px-3.5 py-2.5 text-xs text-stone-500 dark:text-slate-400">
+              Os pontos de restauração são criados automaticamente ao salvar ou sincronizar suas mensagens.
+            </div>
+          )}
+        </div>
       </section>
 
       {/* Install App / Shortcut Card (PC, Tablet & Mobile) */}

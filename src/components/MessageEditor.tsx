@@ -39,10 +39,12 @@ import {
   HardDrive,
   Download,
   Share2,
+  Maximize2,
 } from 'lucide-react';
 import {
   BibleVersion,
   Sermon,
+  SermonAudioTrack,
   SermonPreachedRecord,
   SermonSlide,
   SermonTopic,
@@ -65,21 +67,30 @@ import {
 import { clampSlideFontScale } from '../utils/versePagination';
 import {
   DEFAULT_AUDIO_VOLUME,
+  MAX_MP3_TRACKS_PER_SERMON,
   MAX_MP3_UPLOAD_BYTES,
+  addSermonAudioTrack,
   adjustAudioVolume,
+  buildAudioFieldsUpdate,
   clampAudioVolume,
+  evaluateAudioTrackSwitch,
   formatAudioVolumePercent,
+  getSermonAudioTracks,
   isValidMp3FileMeta,
+  removeSermonAudioTrackAt,
+  updateSermonAudioTrackAt,
 } from '../utils/audioSync';
+import type { AudioSwitchEvaluation } from '../utils/audioSync';
 import { loadAudioBlobLocally, saveAudioBlobLocally } from '../utils/localPersistence';
 import { auth } from '../firebase';
-import { uploadFileToFirebaseStorage } from '../utils/firebaseStorageSync';
+import { uploadAudioFileWithFallback } from '../utils/firebaseStorageSync';
 import { fetchBibleChapter } from '../utils/bibleClient';
 import { parseScriptureReference } from '../data/bibleData';
 import { SlideCanvas } from './SlideCanvas';
 import { SlideStyleModal } from './SlideStyleModal';
 import { PreachedRecordsModal } from './PreachedRecordsModal';
 import { RichNotesEditor } from './RichNotesEditor';
+import { SwitchMp3ConfirmModal } from './SwitchMp3ConfirmModal';
 import type { WizardStartMode } from './AiPresentationWizardModal';
 import type { FolderHeaderConfig } from './Header';
 import { useBackButtonHandler } from '../utils/backNavigationRegistry';
@@ -112,6 +123,7 @@ interface MessageEditorProps {
   onOpenFlourish: () => void;
   onOpenImport: () => void;
   onOpenProjection: () => void;
+  onOpenSlideFullscreen?: (topicIndex: number) => void;
   onOpenAiPresentationWizard?: (source?: WizardStartMode) => void;
   onOpenBibleForTopic: (topic: SermonTopic) => void;
   onUpdateFolderHeader?: (cfg: FolderHeaderConfig | null) => void;
@@ -122,10 +134,11 @@ interface MessageEditorProps {
   onRenameBackgroundAsset?: (id: string, name: string) => void;
   onDeleteBackgroundAsset?: (id: string) => void;
   hasDriveToken?: boolean;
-  onRequestUploadAudioToDrive?: (sermon: Sermon) => void;
+  onRequestUploadAudioToDrive?: (sermon: Sermon, trackIndex?: number) => void;
   onEnsurePlayableAudioUrl?: (
     track: NonNullable<Sermon['audioTrack']>,
-    sermonId: string
+    sermonId: string,
+    trackIndex?: number
   ) => Promise<string>;
   onExportSingleSermonBackup?: (sermon: Sermon) => {
     ok: boolean;
@@ -214,6 +227,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
   onOpenFlourish,
   onOpenImport,
   onOpenProjection,
+  onOpenSlideFullscreen,
   onOpenAiPresentationWizard,
   onOpenBibleForTopic,
   onUpdateFolderHeader,
@@ -242,9 +256,13 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
   const [isUploadingAudio, setIsUploadingAudio] = useState(false);
   const [audioUploadProgress, setAudioUploadProgress] = useState<number | null>(null);
   const [audioUploadError, setAudioUploadError] = useState<string | null>(null);
-  const [isPreviewPlayingAudio, setIsPreviewPlayingAudio] = useState(false);
+  const [previewPlayingIndex, setPreviewPlayingIndex] = useState<number | null>(null);
+  const [pendingPreviewSwitch, setPendingPreviewSwitch] = useState<
+    Extract<AudioSwitchEvaluation, { action: 'confirm-switch' }> | null
+  >(null);
   const audioPreviewRef = useRef<HTMLAudioElement | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const audioReplaceIndexRef = useRef<number | null>(null);
 
   // Folder & List controls
   const [folderSearchQuery, setFolderSearchQuery] = useState('');
@@ -397,8 +415,9 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
     if (audioPreviewRef.current) {
       audioPreviewRef.current.pause();
       audioPreviewRef.current = null;
-      setIsPreviewPlayingAudio(false);
+      setPreviewPlayingIndex(null);
     }
+    setPendingPreviewSwitch(null);
     if (
       activeSermon &&
       (activeSermon.importAudit ||
@@ -424,6 +443,11 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
       }
     };
   }, []);
+
+  const sermonAudioTracks = useMemo(
+    () => getSermonAudioTracks(activeSermon),
+    [activeSermon]
+  );
 
   const folderSermons = useMemo(() => {
     const q = folderSearchQuery.trim().toLowerCase();
@@ -1538,83 +1562,116 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
     setExpandedSlideTopicIds((prev) => ({ ...prev, [topicId]: !prev[topicId] }));
   };
 
-  const handleAudioFileUpload = async (file: File | null | undefined) => {
-    if (!file || !activeSermon) return;
+  const stopAudioPreview = () => {
+    if (audioPreviewRef.current) {
+      audioPreviewRef.current.pause();
+      audioPreviewRef.current = null;
+    }
+    setPreviewPlayingIndex(null);
+  };
+
+  const handleAudioFilesUpload = async (fileList: FileList | null | undefined) => {
+    if (!fileList || fileList.length === 0 || !activeSermon) return;
     setAudioUploadError(null);
-    if (!isValidMp3FileMeta(file.name, file.type)) {
-      setAudioUploadError('Envie um arquivo de áudio no formato .mp3 válido.');
+
+    const replaceIdx = audioReplaceIndexRef.current;
+    audioReplaceIndexRef.current = null;
+
+    const currentTracks = getSermonAudioTracks(activeSermon);
+    const remainingSlots =
+      replaceIdx !== null ? 1 : Math.max(0, MAX_MP3_TRACKS_PER_SERMON - currentTracks.length);
+
+    if (remainingSlots <= 0) {
+      setAudioUploadError(
+        `Limite de ${MAX_MP3_TRACKS_PER_SERMON} arquivos MP3 por mensagem atingido.`
+      );
+      if (audioInputRef.current) audioInputRef.current.value = '';
       return;
     }
-    if (file.size > MAX_MP3_UPLOAD_BYTES) {
-      setAudioUploadError('O arquivo MP3 deve ter no máximo 35 MB.');
-      return;
+
+    const incomingFiles = Array.from(fileList).slice(0, remainingSlots);
+    if (fileList.length > remainingSlots && replaceIdx === null) {
+      setAudioUploadError(
+        `Limite de ${MAX_MP3_TRACKS_PER_SERMON} MP3 por mensagem: apenas os primeiros ${remainingSlots} arquivo(s) foram considerados.`
+      );
+    }
+
+    for (const file of incomingFiles) {
+      if (!isValidMp3FileMeta(file.name, file.type)) {
+        setAudioUploadError('Envie arquivos de áudio no formato .mp3 válido.');
+        if (audioInputRef.current) audioInputRef.current.value = '';
+        return;
+      }
+      if (file.size > MAX_MP3_UPLOAD_BYTES) {
+        setAudioUploadError('Cada arquivo MP3 deve ter no máximo 35 MB.');
+        if (audioInputRef.current) audioInputRef.current.value = '';
+        return;
+      }
     }
 
     setIsUploadingAudio(true);
     setAudioUploadProgress(null);
-    try {
-      let uploadedUrl = '';
-      let uploadedFileName = file.name;
+    let workingSermon = activeSermon;
 
-      if (auth.currentUser) {
-        setAudioUploadProgress(0);
-        const stored = await uploadFileToFirebaseStorage({
-          uid: auth.currentUser.uid,
+    try {
+      for (const file of incomingFiles) {
+        let uploadedUrl = '';
+        let uploadedFileName = file.name;
+
+        setAudioUploadProgress(auth.currentUser ? 0 : null);
+        const uploaded = await uploadAudioFileWithFallback({
+          uid: auth.currentUser?.uid,
           file,
           fileName: file.name,
           contentType: file.type || 'audio/mpeg',
-          category: 'audio',
           prefixId: activeSermon.id,
           onProgress: (pct) => setAudioUploadProgress(pct),
         });
-        uploadedUrl = stored.url;
-        uploadedFileName = stored.fileName;
-      } else {
-        const formData = new FormData();
-        formData.append('file', file);
-        const res = await fetch('/api/audio/upload', {
-          method: 'POST',
-          body: formData,
-        });
-        const data = (await res.json().catch(() => null)) as {
-          ok?: boolean;
-          url?: string;
-          fileName?: string;
-          error?: string;
-        } | null;
+        uploadedUrl = uploaded.url;
+        uploadedFileName = uploaded.fileName;
 
-        if (!res.ok || !data?.ok || !data.url) {
-          throw new Error(data?.error || 'Não foi possível enviar o áudio MP3.');
-        }
-        uploadedUrl = data.url;
-        uploadedFileName = data.fileName || file.name;
-      }
-
-      if (audioPreviewRef.current) {
-        audioPreviewRef.current.pause();
-        audioPreviewRef.current = null;
-        setIsPreviewPlayingAudio(false);
-      }
-
-      // Cache MP3 locally in IndexedDB so it never disappears on app close / offline / restart
-      await saveAudioBlobLocally({
-        key: uploadedUrl,
-        blob: file,
-        fileName: uploadedFileName,
-        mimeType: file.type || 'audio/mpeg',
-        updatedAt: Date.now(),
-      });
-
-      onUpdateSermon({
-        ...activeSermon,
-        audioTrack: {
-          url: uploadedUrl,
+        // Cache MP3 locally in IndexedDB so it never disappears on app close / offline / restart
+        await saveAudioBlobLocally({
+          key: uploadedUrl,
+          blob: file,
           fileName: uploadedFileName,
-          defaultVolume: activeSermon.audioTrack?.defaultVolume ?? DEFAULT_AUDIO_VOLUME,
-          loop: activeSermon.audioTrack?.loop ?? true,
-        },
-        updatedAt: new Date().toISOString(),
-      });
+          mimeType: file.type || 'audio/mpeg',
+          updatedAt: Date.now(),
+        });
+
+        let nextTracks: SermonAudioTrack[];
+        if (replaceIdx !== null && replaceIdx >= 0 && replaceIdx < getSermonAudioTracks(workingSermon).length) {
+          const existingTrack = getSermonAudioTracks(workingSermon)[replaceIdx];
+          nextTracks = updateSermonAudioTrackAt(workingSermon, replaceIdx, {
+            url: uploadedUrl,
+            fileName: uploadedFileName,
+            defaultVolume: existingTrack?.defaultVolume ?? DEFAULT_AUDIO_VOLUME,
+            loop: existingTrack?.loop ?? true,
+            driveFileId: undefined,
+          });
+          if (previewPlayingIndex === replaceIdx) {
+            stopAudioPreview();
+          }
+        } else {
+          const added = addSermonAudioTrack(workingSermon, {
+            id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            url: uploadedUrl,
+            fileName: uploadedFileName,
+            defaultVolume: DEFAULT_AUDIO_VOLUME,
+            loop: true,
+          });
+          nextTracks = added.tracks;
+        }
+
+        const audioUpdate = buildAudioFieldsUpdate(nextTracks);
+        workingSermon = {
+          ...workingSermon,
+          ...audioUpdate,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+
+      onUpdateSermon(workingSermon);
     } catch (err: unknown) {
       setAudioUploadError(
         err instanceof Error ? err.message : 'Erro ao enviar o arquivo MP3.'
@@ -1628,15 +1685,9 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
     }
   };
 
-  const handleToggleAudioPreview = async () => {
-    const track = activeSermon?.audioTrack;
-    if (!track || !activeSermon) return;
-
-    if (isPreviewPlayingAudio && audioPreviewRef.current) {
-      audioPreviewRef.current.pause();
-      setIsPreviewPlayingAudio(false);
-      return;
-    }
+  const startAudioPreviewTrack = async (trackIndex: number, track: SermonAudioTrack) => {
+    if (!activeSermon) return;
+    stopAudioPreview();
 
     let playableSrc = track.url;
     try {
@@ -1644,74 +1695,110 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
       if (localCached?.blob) {
         playableSrc = URL.createObjectURL(localCached.blob);
       } else if (onEnsurePlayableAudioUrl) {
-        playableSrc = await onEnsurePlayableAudioUrl(track, activeSermon.id);
+        playableSrc = await onEnsurePlayableAudioUrl(track, activeSermon.id, trackIndex);
       }
     } catch {}
 
-    if (!audioPreviewRef.current || audioPreviewRef.current.dataset.trackUrl !== track.url) {
-      if (audioPreviewRef.current) {
-        audioPreviewRef.current.pause();
-      }
-      const audio = new Audio(playableSrc);
-      audio.dataset.trackUrl = track.url;
-      audio.onended = () => setIsPreviewPlayingAudio(false);
-      audioPreviewRef.current = audio;
-    }
-
-    const audio = audioPreviewRef.current;
+    const audio = new Audio(playableSrc);
+    audio.dataset.trackUrl = track.url;
+    audio.dataset.trackIndex = String(trackIndex);
     audio.volume = clampAudioVolume(track.defaultVolume);
     audio.loop = Boolean(track.loop);
+    audio.onended = () => {
+      setPreviewPlayingIndex((curr) => (curr === trackIndex ? null : curr));
+    };
+    audioPreviewRef.current = audio;
+
     audio
       .play()
-      .then(() => setIsPreviewPlayingAudio(true))
-      .catch(() =>
-        setAudioUploadError('Não foi possível reproduzir a prévia deste MP3 neste navegador.')
-      );
+      .then(() => setPreviewPlayingIndex(trackIndex))
+      .catch(() => {
+        setPreviewPlayingIndex(null);
+        setAudioUploadError('Não foi possível reproduzir a prévia deste MP3 neste navegador.');
+      });
   };
 
-  const handleUpdateAudioVolume = (nextVolume: number) => {
-    if (!activeSermon?.audioTrack) return;
+  const handleRequestPreviewTrack = async (trackIndex: number) => {
+    const targetTrack = sermonAudioTracks[trackIndex];
+    if (!targetTrack || !activeSermon) return;
+
+    const currentTrack =
+      previewPlayingIndex !== null ? sermonAudioTracks[previewPlayingIndex] : undefined;
+
+    const decision = evaluateAudioTrackSwitch({
+      isCurrentlyPlaying: previewPlayingIndex !== null,
+      currentTrackIndex: previewPlayingIndex,
+      currentUrl: currentTrack?.url,
+      currentFileName: currentTrack?.fileName,
+      targetIndex: trackIndex,
+      targetTrack,
+    });
+
+    if (decision.action === 'pause-current') {
+      stopAudioPreview();
+      return;
+    }
+
+    if (decision.action === 'confirm-switch') {
+      setPendingPreviewSwitch(decision);
+      return;
+    }
+
+    await startAudioPreviewTrack(trackIndex, targetTrack);
+  };
+
+  const handleConfirmPreviewSwitch = async () => {
+    const pending = pendingPreviewSwitch;
+    setPendingPreviewSwitch(null);
+    if (!pending) return;
+    await startAudioPreviewTrack(pending.targetIndex, pending.targetTrack);
+  };
+
+  const handleUpdateAudioVolume = (trackIndex: number, nextVolume: number) => {
+    if (!activeSermon) return;
     const clamped = clampAudioVolume(nextVolume);
-    if (audioPreviewRef.current) {
+    if (audioPreviewRef.current && previewPlayingIndex === trackIndex) {
       audioPreviewRef.current.volume = clamped;
     }
+    const nextTracks = updateSermonAudioTrackAt(activeSermon, trackIndex, {
+      defaultVolume: clamped,
+    });
     onUpdateSermon({
       ...activeSermon,
-      audioTrack: {
-        ...activeSermon.audioTrack,
-        defaultVolume: clamped,
-      },
+      ...buildAudioFieldsUpdate(nextTracks),
       updatedAt: new Date().toISOString(),
     });
   };
 
-  const handleToggleAudioTrackLoop = () => {
-    if (!activeSermon?.audioTrack) return;
-    const nextLoop = !activeSermon.audioTrack.loop;
-    if (audioPreviewRef.current) {
+  const handleToggleAudioTrackLoop = (trackIndex: number) => {
+    const target = sermonAudioTracks[trackIndex];
+    if (!activeSermon || !target) return;
+    const nextLoop = !target.loop;
+    if (audioPreviewRef.current && previewPlayingIndex === trackIndex) {
       audioPreviewRef.current.loop = nextLoop;
     }
+    const nextTracks = updateSermonAudioTrackAt(activeSermon, trackIndex, {
+      loop: nextLoop,
+    });
     onUpdateSermon({
       ...activeSermon,
-      audioTrack: {
-        ...activeSermon.audioTrack,
-        loop: nextLoop,
-      },
+      ...buildAudioFieldsUpdate(nextTracks),
       updatedAt: new Date().toISOString(),
     });
   };
 
-  const handleRemoveAudioTrack = () => {
+  const handleRemoveAudioTrack = (trackIndex: number) => {
     if (!activeSermon) return;
-    if (audioPreviewRef.current) {
-      audioPreviewRef.current.pause();
-      audioPreviewRef.current = null;
+    if (previewPlayingIndex === trackIndex) {
+      stopAudioPreview();
+    } else if (previewPlayingIndex !== null && previewPlayingIndex > trackIndex) {
+      setPreviewPlayingIndex(previewPlayingIndex - 1);
     }
-    setIsPreviewPlayingAudio(false);
     setAudioUploadError(null);
+    const nextTracks = removeSermonAudioTrackAt(activeSermon, trackIndex);
     onUpdateSermon({
       ...activeSermon,
-      audioTrack: undefined,
+      ...buildAudioFieldsUpdate(nextTracks),
       updatedAt: new Date().toISOString(),
     });
   };
@@ -2050,9 +2137,10 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
             ref={audioInputRef}
             type="file"
             accept=".mp3,audio/mpeg,audio/mp3"
+            multiple
             data-testid="sermon-audio-upload-input"
             className="hidden"
-            onChange={(e) => void handleAudioFileUpload(e.target.files?.[0])}
+            onChange={(e) => void handleAudioFilesUpload(e.target.files)}
           />
 
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2061,21 +2149,32 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                 <Music className="w-4 h-4" />
               </div>
               <div className="min-w-0">
-                <h3 className="text-xs font-bold text-stone-900 dark:text-white">
-                  Áudio MP3 da Mensagem (Final da Palavra / Plano de Fundo)
-                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-xs font-bold text-stone-900 dark:text-white">
+                    Áudio MP3 da Mensagem (até 3 opções)
+                  </h3>
+                  <span
+                    data-testid="sermon-audio-count-badge"
+                    className="rounded-md border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-bold text-stone-600 dark:text-slate-300 tabular-nums"
+                  >
+                    {sermonAudioTracks.length}/{MAX_MP3_TRACKS_PER_SERMON}
+                  </span>
+                </div>
                 <p className="text-[11px] text-stone-500 dark:text-slate-400">
-                  Ao dar play no púlpito, toca só o som MP3 no Telão mantendo o último slide visível.
+                  Toca apenas 1 MP3 por vez no Telão mantendo o slide visível.
                 </p>
               </div>
             </div>
 
-            {!activeSermon.audioTrack && (
+            {sermonAudioTracks.length < MAX_MP3_TRACKS_PER_SERMON ? (
               <button
                 type="button"
                 data-testid="sermon-audio-attach-btn"
                 disabled={isUploadingAudio}
-                onClick={() => audioInputRef.current?.click()}
+                onClick={() => {
+                  audioReplaceIndexRef.current = null;
+                  audioInputRef.current?.click();
+                }}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-[#F5B700] hover:bg-[#E5A900] px-3.5 py-2 text-xs font-bold text-stone-950 shadow-2xs disabled:opacity-50 transition-colors shrink-0"
               >
                 {isUploadingAudio ? (
@@ -2088,9 +2187,18 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                     ? audioUploadProgress !== null
                       ? `Enviando MP3 (${audioUploadProgress}%)...`
                       : 'Enviando MP3...'
-                    : 'Anexar MP3'}
+                    : sermonAudioTracks.length === 0
+                    ? 'Anexar MP3'
+                    : `Adicionar MP3 (${sermonAudioTracks.length}/${MAX_MP3_TRACKS_PER_SERMON})`}
                 </span>
               </button>
+            ) : (
+              <span
+                data-testid="sermon-audio-limit-badge"
+                className="inline-flex items-center rounded-xl border border-amber-500/40 bg-[#FDF8EC] dark:bg-amber-500/10 px-3 py-1.5 text-[11px] font-semibold text-[#9C6F00] dark:text-amber-300 shrink-0"
+              >
+                Limite de 3 MP3 atingido
+              </span>
             )}
           </div>
 
@@ -2110,155 +2218,197 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
             </div>
           )}
 
-          {activeSermon.audioTrack && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#E5E0D5] dark:border-slate-700/80 bg-white dark:bg-[#0D131D] px-3 py-2.5">
-              <div className="flex flex-wrap items-center gap-2 min-w-0">
-                <button
-                  type="button"
-                  data-testid="editor-audio-preview-toggle"
-                  onClick={handleToggleAudioPreview}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${
-                    isPreviewPlayingAudio
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-[#F5B700] hover:bg-[#E5A900] text-stone-950'
-                  }`}
-                >
-                  {isPreviewPlayingAudio ? (
-                    <Pause className="w-3.5 h-3.5 fill-current" />
-                  ) : (
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                  )}
-                  <span>{isPreviewPlayingAudio ? 'Pausar Prévia' : 'Testar MP3'}</span>
-                </button>
-
-                <span
-                  data-testid="editor-audio-filename"
-                  className="text-xs font-semibold text-stone-800 dark:text-slate-100 truncate max-w-[200px]"
-                  title={activeSermon.audioTrack.fileName}
-                >
-                  {activeSermon.audioTrack.fileName}
-                </span>
-
-                <button
-                  type="button"
-                  data-testid="editor-audio-loop-toggle"
-                  onClick={handleToggleAudioTrackLoop}
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                    activeSermon.audioTrack.loop
-                      ? 'border-amber-500/60 bg-amber-50 dark:bg-amber-500/15 text-[#9C6F00] dark:text-amber-300'
-                      : 'border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 text-stone-600 dark:text-slate-300'
-                  }`}
-                  title="Alternar entre repetir continuamente (plano de fundo) ou tocar 1 vez ao final"
-                >
-                  <Repeat className="w-3 h-3" />
-                  <span>
-                    {activeSermon.audioTrack.loop
-                      ? 'Plano de fundo (loop)'
-                      : 'Tocar 1x no final'}
-                  </span>
-                </button>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 px-2 py-1 text-xs">
-                  {activeSermon.audioTrack.defaultVolume <= 0 ? (
-                    <VolumeX className="w-3.5 h-3.5 text-stone-400 shrink-0" />
-                  ) : (
-                    <Volume2 className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
-                  )}
-                  <button
-                    type="button"
-                    data-testid="editor-audio-vol-down"
-                    onClick={() =>
-                      handleUpdateAudioVolume(
-                        adjustAudioVolume(activeSermon.audioTrack!.defaultVolume, -0.1)
-                      )
-                    }
-                    className="p-0.5 rounded hover:bg-stone-200 dark:hover:bg-slate-700 text-stone-700 dark:text-slate-200"
-                    aria-label="Diminuir volume padrão"
+          {sermonAudioTracks.length > 0 && (
+            <div className="space-y-2">
+              {sermonAudioTracks.map((track, trackIdx) => {
+                const isPlayingThis = previewPlayingIndex === trackIdx;
+                return (
+                  <div
+                    key={`${track.id || track.url}-${trackIdx}`}
+                    data-testid={`editor-audio-track-row-${trackIdx}`}
+                    className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-3 py-2.5 transition-colors ${
+                      isPlayingThis
+                        ? 'border-emerald-500/60 bg-emerald-50/70 dark:bg-emerald-950/25'
+                        : 'border-[#E5E0D5] dark:border-slate-700/80 bg-white dark:bg-[#0D131D]'
+                    }`}
                   >
-                    <Minus className="w-3 h-3" />
-                  </button>
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    step={5}
-                    aria-label="Volume do MP3"
-                    value={Math.round(clampAudioVolume(activeSermon.audioTrack.defaultVolume) * 100)}
-                    onChange={(e) =>
-                      handleUpdateAudioVolume(Number(e.target.value) / 100)
-                    }
-                    className="w-20 accent-[#F5B700] cursor-pointer"
-                  />
-                  <button
-                    type="button"
-                    data-testid="editor-audio-vol-up"
-                    onClick={() =>
-                      handleUpdateAudioVolume(
-                        adjustAudioVolume(activeSermon.audioTrack!.defaultVolume, 0.1)
-                      )
-                    }
-                    className="p-0.5 rounded hover:bg-stone-200 dark:hover:bg-slate-700 text-stone-700 dark:text-slate-200"
-                    aria-label="Aumentar volume padrão"
-                  >
-                    <Plus className="w-3 h-3" />
-                  </button>
-                  <span
-                    data-testid="editor-audio-vol-pct"
-                    className="font-mono text-[11px] font-bold text-[#9C6F00] dark:text-[#F5B700] min-w-[34px] text-right tabular-nums"
-                  >
-                    {formatAudioVolumePercent(activeSermon.audioTrack.defaultVolume)}
-                  </span>
-                </div>
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span
+                        className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider shrink-0 ${
+                          isPlayingThis
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-[#FDF8EC] dark:bg-amber-500/15 text-[#9C6F00] dark:text-amber-300 border border-[#F5B700]/40'
+                        }`}
+                      >
+                        Opção {trackIdx + 1}
+                      </span>
 
-                {activeSermon.audioTrack.driveFileId ? (
-                  <span
-                    data-testid="editor-audio-drive-saved"
-                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
-                    title="Este MP3 já está salvo na pasta YESHUA do Google Drive"
-                  >
-                    <Cloud className="w-3 h-3" />
-                    <span>No Drive</span>
-                  </span>
-                ) : (
-                  hasDriveToken &&
-                  onRequestUploadAudioToDrive && (
-                    <button
-                      type="button"
-                      data-testid="editor-audio-upload-drive-btn"
-                      onClick={() => onRequestUploadAudioToDrive(activeSermon)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[#F5B700]/50 bg-[#FDF8EC] dark:bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-[#9C6F00] dark:text-[#F5B700] hover:bg-[#F5B700]/20 transition-colors"
-                      title="Salvar este MP3 na sua pasta do Google Drive"
-                    >
-                      <Cloud className="w-3 h-3" />
-                      <span>Salvar no Drive</span>
-                    </button>
-                  )
-                )}
+                      <button
+                        type="button"
+                        data-testid={`editor-audio-preview-toggle-${trackIdx}`}
+                        onClick={() => void handleRequestPreviewTrack(trackIdx)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${
+                          isPlayingThis
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-[#F5B700] hover:bg-[#E5A900] text-stone-950'
+                        }`}
+                      >
+                        {isPlayingThis ? (
+                          <Pause className="w-3.5 h-3.5 fill-current" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                        )}
+                        <span>{isPlayingThis ? 'Pausar MP3' : 'Testar MP3'}</span>
+                      </button>
 
-                <button
-                  type="button"
-                  disabled={isUploadingAudio}
-                  onClick={() => audioInputRef.current?.click()}
-                  className="rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700]"
-                >
-                  {isUploadingAudio ? 'Enviando...' : 'Trocar'}
-                </button>
-                <button
-                  type="button"
-                  data-testid="editor-audio-remove-btn"
-                  onClick={handleRemoveAudioTrack}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-rose-600 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-500/20"
-                  title="Remover áudio MP3 desta mensagem"
-                >
-                  <Trash2 className="w-3 h-3" />
-                  <span>Remover</span>
-                </button>
-              </div>
+                      <span
+                        data-testid={`editor-audio-filename-${trackIdx}`}
+                        className="text-xs font-semibold text-stone-800 dark:text-slate-100 truncate max-w-[200px]"
+                        title={track.fileName}
+                      >
+                        {track.fileName}
+                      </span>
+
+                      <button
+                        type="button"
+                        data-testid={`editor-audio-loop-toggle-${trackIdx}`}
+                        onClick={() => handleToggleAudioTrackLoop(trackIdx)}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          track.loop
+                            ? 'border-amber-500/60 bg-amber-50 dark:bg-amber-500/15 text-[#9C6F00] dark:text-amber-300'
+                            : 'border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 text-stone-600 dark:text-slate-300'
+                        }`}
+                        title="Alternar entre repetir continuamente (plano de fundo) ou tocar 1 vez ao final"
+                      >
+                        <Repeat className="w-3 h-3" />
+                        <span>
+                          {track.loop ? 'Plano de fundo (loop)' : 'Tocar 1x no final'}
+                        </span>
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 px-2 py-1 text-xs">
+                        {track.defaultVolume <= 0 ? (
+                          <VolumeX className="w-3.5 h-3.5 text-stone-400 shrink-0" />
+                        ) : (
+                          <Volume2 className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
+                        )}
+                        <button
+                          type="button"
+                          data-testid={`editor-audio-vol-down-${trackIdx}`}
+                          onClick={() =>
+                            handleUpdateAudioVolume(
+                              trackIdx,
+                              adjustAudioVolume(track.defaultVolume, -0.1)
+                            )
+                          }
+                          className="p-0.5 rounded hover:bg-stone-200 dark:hover:bg-slate-700 text-stone-700 dark:text-slate-200"
+                          aria-label={`Diminuir volume da Opção ${trackIdx + 1}`}
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          aria-label={`Volume do MP3 Opção ${trackIdx + 1}`}
+                          value={Math.round(clampAudioVolume(track.defaultVolume) * 100)}
+                          onChange={(e) =>
+                            handleUpdateAudioVolume(trackIdx, Number(e.target.value) / 100)
+                          }
+                          className="w-20 accent-[#F5B700] cursor-pointer"
+                        />
+                        <button
+                          type="button"
+                          data-testid={`editor-audio-vol-up-${trackIdx}`}
+                          onClick={() =>
+                            handleUpdateAudioVolume(
+                              trackIdx,
+                              adjustAudioVolume(track.defaultVolume, 0.1)
+                            )
+                          }
+                          className="p-0.5 rounded hover:bg-stone-200 dark:hover:bg-slate-700 text-stone-700 dark:text-slate-200"
+                          aria-label={`Aumentar volume da Opção ${trackIdx + 1}`}
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                        <span
+                          data-testid={`editor-audio-vol-pct-${trackIdx}`}
+                          className="font-mono text-[11px] font-bold text-[#9C6F00] dark:text-[#F5B700] min-w-[34px] text-right tabular-nums"
+                        >
+                          {formatAudioVolumePercent(track.defaultVolume)}
+                        </span>
+                      </div>
+
+                      {track.driveFileId ? (
+                        <span
+                          data-testid={`editor-audio-drive-saved-${trackIdx}`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300"
+                          title="Este MP3 já está salvo na pasta YESHUA do Google Drive"
+                        >
+                          <Cloud className="w-3 h-3" />
+                          <span>No Drive</span>
+                        </span>
+                      ) : (
+                        hasDriveToken &&
+                        onRequestUploadAudioToDrive && (
+                          <button
+                            type="button"
+                            data-testid={`editor-audio-upload-drive-btn-${trackIdx}`}
+                            onClick={() => onRequestUploadAudioToDrive(activeSermon, trackIdx)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-[#F5B700]/50 bg-[#FDF8EC] dark:bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-[#9C6F00] dark:text-[#F5B700] hover:bg-[#F5B700]/20 transition-colors"
+                            title="Salvar este MP3 na sua pasta do Google Drive"
+                          >
+                            <Cloud className="w-3 h-3" />
+                            <span>Salvar no Drive</span>
+                          </button>
+                        )
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={isUploadingAudio}
+                        onClick={() => {
+                          audioReplaceIndexRef.current = trackIdx;
+                          audioInputRef.current?.click();
+                        }}
+                        className="rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-stone-700 dark:text-slate-200 hover:border-[#F5B700]"
+                      >
+                        {isUploadingAudio ? 'Enviando...' : 'Trocar'}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`editor-audio-remove-btn-${trackIdx}`}
+                        onClick={() => handleRemoveAudioTrack(trackIdx)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 dark:border-rose-500/30 bg-rose-50 dark:bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-rose-600 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-500/20"
+                        title={`Remover MP3 Opção ${trackIdx + 1}`}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Remover</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
+
+        <SwitchMp3ConfirmModal
+          isOpen={pendingPreviewSwitch !== null}
+          currentFileName={pendingPreviewSwitch?.currentFileName || ''}
+          currentSlotLabel={
+            pendingPreviewSwitch ? `Opção ${pendingPreviewSwitch.currentIndex + 1}` : undefined
+          }
+          targetFileName={pendingPreviewSwitch?.targetFileName || ''}
+          targetSlotLabel={
+            pendingPreviewSwitch ? `Opção ${pendingPreviewSwitch.targetIndex + 1}` : undefined
+          }
+          onConfirm={() => void handleConfirmPreviewSwitch()}
+          onCancel={() => setPendingPreviewSwitch(null)}
+        />
 
         {/* "Já Ministrei" - Histórico de Ministrações Card */}
         <div
@@ -3044,6 +3194,18 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                                           >
                                             <Palette className="w-3 h-3" />
                                             <span>Trocar Fundo</span>
+                                          </button>
+                                        )}
+                                        {onOpenSlideFullscreen && (
+                                          <button
+                                            type="button"
+                                            data-testid={`editor-slide-fullscreen-btn-${index}`}
+                                            onClick={() => onOpenSlideFullscreen(index)}
+                                            aria-label={`Abrir slide ${index + 1} em tela cheia`}
+                                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#9C6F00] dark:text-amber-300 underline"
+                                          >
+                                            <Maximize2 className="w-3 h-3" />
+                                            <span>Tela cheia</span>
                                           </button>
                                         )}
                                         <button

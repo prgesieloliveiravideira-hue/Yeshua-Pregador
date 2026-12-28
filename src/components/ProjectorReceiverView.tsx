@@ -17,10 +17,15 @@ import {
   Check,
   Music,
   Volume2,
+  ShieldCheck,
 } from 'lucide-react';
 import { useProjectionDisplay } from '../utils/projectionClient';
-import { buildReceiverLink } from '../utils/projectionSync';
+import { buildReceiverLink, isFixedChurchCode } from '../utils/projectionSync';
 import { clampAudioVolume } from '../utils/audioSync';
+import {
+  saveActiveReceiverSession,
+  resolveReceiverBackAction,
+} from '../utils/appNavigation';
 import {
   BleFrameAssembler,
   BluetoothSlidePayload,
@@ -31,6 +36,7 @@ import { SlideCanvas } from './SlideCanvas';
 
 interface ProjectorReceiverViewProps {
   initialCode?: string;
+  exitConfirmNonce?: number;
   onExitReceiverMode: () => void;
 }
 
@@ -42,6 +48,7 @@ interface SerialPortLike {
 
 export const ProjectorReceiverView: React.FC<ProjectorReceiverViewProps> = ({
   initialCode = '',
+  exitConfirmNonce = 0,
   onExitReceiverMode,
 }) => {
   const {
@@ -59,6 +66,7 @@ export const ProjectorReceiverView: React.FC<ProjectorReceiverViewProps> = ({
   const [entryMode, setEntryMode] = useState<'code' | 'bluetooth'>('code');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [isExitPromptOpen, setIsExitPromptOpen] = useState(false);
 
   // Real Web Serial Bluetooth SPP / COM receiver state (Chrome/Edge Desktop)
   const [serialSlide, setSerialSlide] = useState<BluetoothSlidePayload | null>(null);
@@ -94,6 +102,76 @@ export const ProjectorReceiverView: React.FC<ProjectorReceiverViewProps> = ({
       stopSerialReceiver();
     };
   }, []);
+
+  // Persist active receiver session & URL query so browser refreshes / tablet sleep never drop back to home
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    saveActiveReceiverSession(window.sessionStorage, {
+      isReceiverMode: true,
+      code: connectedCode || '',
+      updatedAt: Date.now(),
+    });
+    try {
+      const url = new URL(window.location.href);
+      if (connectedCode && isFixedChurchCode(connectedCode)) {
+        url.searchParams.set('telao', 'fixo');
+        url.searchParams.set('sala', connectedCode);
+        url.searchParams.delete('codigo');
+      } else if (connectedCode && /^\d{6}$/.test(connectedCode)) {
+        url.searchParams.set('telao', '1');
+        url.searchParams.set('codigo', connectedCode);
+        url.searchParams.delete('sala');
+      } else if (!url.searchParams.has('telao')) {
+        url.searchParams.set('telao', '1');
+      }
+      window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}`);
+    } catch {}
+  }, [connectedCode]);
+
+  // Warn before accidental browser tab close/refresh while Telão is live or in fixed standby
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const isProtectedLive =
+      serialConnected ||
+      Boolean(
+        roomState &&
+          (connectionStatus === 'connected' ||
+            connectionStatus === 'reconnecting' ||
+            isFixedMode)
+      ) ||
+      isFixedMode;
+    if (!isProtectedLive) return undefined;
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [serialConnected, roomState, connectionStatus, isFixedMode]);
+
+  // Respond cleanly when hardware/browser Back triggers while Telão is open
+  useEffect(() => {
+    if (!exitConfirmNonce) return;
+    const isActiveProjectionOrFixed =
+      serialConnected ||
+      Boolean(
+        roomState &&
+          (connectionStatus === 'connected' || connectionStatus === 'reconnecting')
+      ) ||
+      isFixedMode;
+
+    const decision = resolveReceiverBackAction({
+      isActiveProjectionOrFixed,
+      isExitConfirmAlreadyOpen: isExitPromptOpen,
+    });
+    if (decision.type === 'prompt-confirm') {
+      setIsExitPromptOpen(true);
+    } else {
+      onExitReceiverMode();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exitConfirmNonce]);
 
   useEffect(() => {
     const audioEl = audioRef.current;
@@ -393,7 +471,8 @@ export const ProjectorReceiverView: React.FC<ProjectorReceiverViewProps> = ({
           </button>
 
           <button
-            onClick={onExitReceiverMode}
+            onClick={() => setIsExitPromptOpen(true)}
+            data-testid="receiver-live-exit-btn"
             className="rounded-lg px-2 py-1 text-[11px] text-slate-400 hover:text-white transition-colors"
           >
             Sair
@@ -405,6 +484,50 @@ export const ProjectorReceiverView: React.FC<ProjectorReceiverViewProps> = ({
           <div className="fixed bottom-4 left-4 z-30 flex items-center gap-2 rounded-lg border border-amber-500/40 bg-slate-950/85 px-3 py-1.5 text-[11px] font-mono text-amber-300">
             <WifiOff className="w-3.5 h-3.5" />
             <span>Aguardando reconexão do tablet...</span>
+          </div>
+        )}
+
+        {isExitPromptOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            data-testid="receiver-exit-confirm-dialog"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          >
+            <div className="max-w-sm w-full rounded-2xl border border-amber-500/40 bg-[#0E131E] p-6 text-center shadow-2xl space-y-4">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-400">
+                <ShieldCheck className="w-6 h-6" />
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="font-display text-lg font-bold text-white">
+                  Proteção de Telão ao Vivo
+                </h2>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  O botão voltar foi pressionado. Deseja manter a projeção no ar ou sair do Telão?
+                </p>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                <button
+                  type="button"
+                  data-testid="receiver-stay-btn"
+                  onClick={() => setIsExitPromptOpen(false)}
+                  className="flex-1 rounded-xl bg-amber-500 hover:bg-amber-400 px-4 py-2.5 text-xs font-bold text-slate-950 transition-colors cursor-pointer"
+                >
+                  Manter no Telão
+                </button>
+                <button
+                  type="button"
+                  data-testid="receiver-confirm-exit-btn"
+                  onClick={() => {
+                    setIsExitPromptOpen(false);
+                    onExitReceiverMode();
+                  }}
+                  className="flex-1 rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 px-4 py-2.5 text-xs font-semibold text-slate-200 transition-colors cursor-pointer"
+                >
+                  Sair do Telão
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </div>
@@ -434,7 +557,8 @@ export const ProjectorReceiverView: React.FC<ProjectorReceiverViewProps> = ({
         <div className="relative z-10 flex items-center justify-between max-w-4xl w-full mx-auto">
           <button
             type="button"
-            onClick={onExitReceiverMode}
+            onClick={() => setIsExitPromptOpen(true)}
+            data-testid="receiver-fixed-exit-btn"
             className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
           >
             <ArrowLeft className="w-4 h-4" />
@@ -489,6 +613,50 @@ export const ProjectorReceiverView: React.FC<ProjectorReceiverViewProps> = ({
         <div className="relative z-10 text-center text-xs font-mono text-slate-400">
           Canal Fixo Ativo: {connectedCode}
         </div>
+
+        {isExitPromptOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            data-testid="receiver-exit-confirm-dialog"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          >
+            <div className="max-w-sm w-full rounded-2xl border border-amber-500/40 bg-[#0E131E] p-6 text-center shadow-2xl space-y-4">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-400">
+                <ShieldCheck className="w-6 h-6" />
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="font-display text-lg font-bold text-white">
+                  Sair do Telão Fixo?
+                </h2>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  Esta tela está pronta para receber seus slides automaticamente. Deseja realmente sair do Telão Fixo?
+                </p>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                <button
+                  type="button"
+                  data-testid="receiver-stay-btn"
+                  onClick={() => setIsExitPromptOpen(false)}
+                  className="flex-1 rounded-xl bg-amber-500 hover:bg-amber-400 px-4 py-2.5 text-xs font-bold text-slate-950 transition-colors cursor-pointer"
+                >
+                  Manter Telão Ativo
+                </button>
+                <button
+                  type="button"
+                  data-testid="receiver-confirm-exit-btn"
+                  onClick={() => {
+                    setIsExitPromptOpen(false);
+                    onExitReceiverMode();
+                  }}
+                  className="flex-1 rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 px-4 py-2.5 text-xs font-semibold text-slate-200 transition-colors cursor-pointer"
+                >
+                  Sair
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }

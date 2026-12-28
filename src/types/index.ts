@@ -111,6 +111,7 @@ export interface QuickNote {
 }
 
 export interface SermonAudioTrack {
+  id?: string;
   url: string;
   fileName: string;
   defaultVolume: number; // 0.0 to 1.0
@@ -153,6 +154,7 @@ export interface Sermon {
   presentationBackgroundMode?: SlideBackgroundMode;
   presentationVisualStyle?: SlideVisualStyle;
   audioTrack?: SermonAudioTrack;
+  audioTracks?: SermonAudioTrack[];
   preachedRecords?: SermonPreachedRecord[];
 }
 

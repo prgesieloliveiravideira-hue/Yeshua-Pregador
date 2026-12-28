@@ -22,7 +22,11 @@ import {
   normalizeSlideVisualStyle,
 } from './slideUtils';
 import { clampSlideFontScale } from './versePagination';
-import { sanitizeSermonAudioTrack } from './audioSync';
+import {
+  getSermonAudioTracks,
+  sanitizeSermonAudioTrack,
+  sanitizeSermonAudioTracksList,
+} from './audioSync';
 
 export const ID_PATTERN = /^[a-zA-Z0-9_\-]+$/;
 
@@ -338,9 +342,13 @@ export function sanitizeSermonForFirestore(
       sermon.presentationVisualStyle
     );
   }
-  const cleanAudio = sanitizeSermonAudioTrack(sermon.audioTrack);
+  const cleanAudioList = sanitizeSermonAudioTracksList(sermon.audioTracks, sermon.audioTrack);
+  const cleanAudio = cleanAudioList[0] ?? sanitizeSermonAudioTrack(sermon.audioTrack);
   if (cleanAudio) {
     payload.audioTrack = cleanAudio;
+  }
+  if (cleanAudioList.length > 0) {
+    payload.audioTracks = cleanAudioList;
   }
   if (Array.isArray(sermon.preachedRecords) && sermon.preachedRecords.length > 0) {
     const cleanRecords = sermon.preachedRecords
@@ -440,9 +448,18 @@ export function firestoreDocToSermon(data: Record<string, unknown>): Sermon | nu
       typeof data.presentationVisualStyle === 'string'
         ? normalizeSlideVisualStyle(data.presentationVisualStyle)
         : undefined,
-    audioTrack: sanitizeSermonAudioTrack(
-      data.audioTrack as Sermon['audioTrack']
-    ),
+    ...(() => {
+      const tracks = sanitizeSermonAudioTracksList(
+        Array.isArray(data.audioTracks)
+          ? (data.audioTracks as Sermon['audioTracks'])
+          : undefined,
+        data.audioTrack as Sermon['audioTrack']
+      );
+      return {
+        audioTrack: tracks[0] ?? sanitizeSermonAudioTrack(data.audioTrack as Sermon['audioTrack']),
+        ...(tracks.length > 0 ? { audioTracks: tracks } : {}),
+      };
+    })(),
     preachedRecords: Array.isArray(data.preachedRecords)
       ? (data.preachedRecords as unknown[])
           .map(sanitizePreachedRecord)
@@ -772,7 +789,9 @@ export function isSermonDifferentFromTemplate(
   if ((localSermon.folder || 'Pregação') !== (templateSermon.folder || 'Pregação')) return true;
   if ((localSermon.subFolder || '') !== (templateSermon.subFolder || '')) return true;
   if (Boolean(localSermon.isFavorite) !== Boolean(templateSermon.isFavorite)) return true;
-  if ((localSermon.audioTrack?.url || '') !== (templateSermon.audioTrack?.url || '')) return true;
+  const localTracksSig = getSermonAudioTracks(localSermon).map((t) => t.url).join('|');
+  const templateTracksSig = getSermonAudioTracks(templateSermon).map((t) => t.url).join('|');
+  if (localTracksSig !== templateTracksSig) return true;
   if ((localSermon.preachedRecords?.length || 0) !== (templateSermon.preachedRecords?.length || 0)) return true;
   if (localSermon.updatedAt !== templateSermon.updatedAt) return true;
   if (localSermon.topics.length !== templateSermon.topics.length) return true;
@@ -936,11 +955,31 @@ function preserveLocalRichMediaOnSermon(localCandidate: Sermon, targetSermon: Se
     };
   });
 
-  const keepLocalAudio = !targetSermon.audioTrack && Boolean(localCandidate.audioTrack);
-  const keepCloudDriveAudio =
-    Boolean(targetSermon.audioTrack) &&
-    !targetSermon.audioTrack?.driveFileId &&
-    Boolean(localCandidate.audioTrack?.driveFileId);
+  const targetTracks = getSermonAudioTracks(targetSermon);
+  const localTracks = getSermonAudioTracks(localCandidate);
+  const localDriveIdByUrl = new Map<string, string>();
+  for (const lt of localTracks) {
+    if (lt.url && lt.driveFileId) {
+      localDriveIdByUrl.set(lt.url, lt.driveFileId);
+    }
+  }
+
+  let audioChanged = false;
+  let nextTracks = targetTracks;
+  if (targetTracks.length === 0 && localTracks.length > 0) {
+    nextTracks = localTracks;
+    audioChanged = true;
+  } else if (targetTracks.length > 0) {
+    nextTracks = targetTracks.map((t) => {
+      const foundDriveId = !t.driveFileId ? localDriveIdByUrl.get(t.url) : undefined;
+      if (foundDriveId) {
+        audioChanged = true;
+        return { ...t, driveFileId: foundDriveId };
+      }
+      return t;
+    });
+  }
+
   const mergedRecords = mergePreachedRecords(
     targetSermon.preachedRecords,
     localCandidate.preachedRecords
@@ -948,21 +987,17 @@ function preserveLocalRichMediaOnSermon(localCandidate: Sermon, targetSermon: Se
   const recordsChanged =
     (mergedRecords?.length || 0) !== (targetSermon.preachedRecords?.length || 0);
 
-  if (!changed && !keepLocalAudio && !keepCloudDriveAudio && !recordsChanged) {
+  if (!changed && !audioChanged && !recordsChanged) {
     return targetSermon;
   }
 
   return {
     ...targetSermon,
     topics: changed ? mergedTopics : targetSermon.topics,
-    ...(keepLocalAudio
-      ? { audioTrack: localCandidate.audioTrack }
-      : keepCloudDriveAudio && targetSermon.audioTrack
+    ...(audioChanged && nextTracks.length > 0
       ? {
-          audioTrack: {
-            ...targetSermon.audioTrack,
-            driveFileId: localCandidate.audioTrack!.driveFileId,
-          },
+          audioTrack: nextTracks[0],
+          audioTracks: nextTracks,
         }
       : {}),
     ...(mergedRecords ? { preachedRecords: mergedRecords } : {}),
@@ -1105,8 +1140,8 @@ export function mergeCloudAndLocalSermons(params: {
       }
 
       // If this sermon disappeared on the real server snapshot after having been synced earlier,
-      // another device deleted it intentionally.
-      if (!fromCache && previouslySyncedIds.has(cleanId)) {
+      // another device deleted it intentionally (only propagate when server actually has active items).
+      if (!fromCache && cloudSermons.length > 0 && previouslySyncedIds.has(cleanId)) {
         continue;
       }
 
@@ -1126,10 +1161,16 @@ export function mergeCloudAndLocalSermons(params: {
   return merged;
 }
 
+export interface DisplacedSermonRecord {
+  sermon: Sermon;
+  reason: 'remote-delete' | 'account-switch';
+}
+
 export interface ReconcileAccountSermonsResult {
   sermons: Sermon[];
   sermonsToUpload: Sermon[];
   nextSyncedIds: Set<string>;
+  displacedSermons: DisplacedSermonRecord[];
   stats: {
     totalCloud: number;
     addedFromCloud: number;
@@ -1143,10 +1184,10 @@ export interface ReconcileAccountSermonsResult {
 
 /**
  * Single-source-of-truth reconciliation for unified account cloud storage across PC, tablet, and phone:
- * - Prevents cross-account leaks when switching Google accounts.
+ * - Prevents cross-account leaks when switching Google accounts while preserving displaced drafts in local vault.
  * - Deduplicates identical content sermons with different IDs instead of duplicating them.
  * - Resolves same-day edits deterministically via full ISO timestamp comparison.
- * - Propagates deletions across devices when confirmed by a non-cache server snapshot.
+ * - Never wipes local custom sermons when cloud returns empty or when nonDestructiveMode is enabled.
  * - Merges non-conflicting metadata such as preachedRecords and local rich media.
  */
 export function reconcileAccountSermons(params: {
@@ -1160,6 +1201,8 @@ export function reconcileAccountSermons(params: {
   fromCache?: boolean;
   protectedIds?: Set<string>;
   pendingDeleteIds?: Set<string>;
+  nonDestructiveMode?: boolean;
+  preserveCustomLocalOnEmptyCloud?: boolean;
 }): ReconcileAccountSermonsResult {
   const {
     cloudSermons,
@@ -1172,6 +1215,8 @@ export function reconcileAccountSermons(params: {
     fromCache = false,
     protectedIds = new Set<string>(),
     pendingDeleteIds = new Set<string>(),
+    nonDestructiveMode = false,
+    preserveCustomLocalOnEmptyCloud = false,
   } = params;
 
   const canMigrateLocalDrafts = shouldMigrateLocalSermonsForAccount(lastCloudOwnerUid, currentUid);
@@ -1191,23 +1236,56 @@ export function reconcileAccountSermons(params: {
     deduplicatedAligned: 0,
     removedByRemoteDelete: 0,
   };
+  const displacedSermons: DisplacedSermonRecord[] = [];
 
   if (!canMigrateLocalDrafts) {
     const nextSyncedIds = new Set(visibleCloud.map((cs) => sanitizeId(cs.id, 'sermon')));
+    const customLocalDrafts = localSermons.filter((ls) => {
+      const cleanId = sanitizeId(ls.id, 'sermon');
+      if (pendingDeleteIds.has(cleanId) || pendingDeleteIds.has(ls.id)) return false;
+      if (defaultSermonIds.has(ls.id)) {
+        return isSermonDifferentFromTemplate(ls, defaultById.get(ls.id));
+      }
+      return true;
+    });
+
     if (visibleCloud.length > 0) {
+      for (const ls of customLocalDrafts) {
+        const cleanId = sanitizeId(ls.id, 'sermon');
+        if (!nextSyncedIds.has(cleanId)) {
+          displacedSermons.push({ sermon: ls, reason: 'account-switch' });
+        }
+      }
       stats.addedFromCloud = visibleCloud.length;
       return {
         sermons: visibleCloud,
         sermonsToUpload: [],
         nextSyncedIds,
+        displacedSermons,
         stats,
       };
+    }
+
+    if (preserveCustomLocalOnEmptyCloud && customLocalDrafts.length > 0) {
+      stats.uploadedNewFromLocal = customLocalDrafts.length;
+      return {
+        sermons: customLocalDrafts,
+        sermonsToUpload: customLocalDrafts,
+        nextSyncedIds,
+        displacedSermons: [],
+        stats,
+      };
+    }
+
+    for (const ls of customLocalDrafts) {
+      displacedSermons.push({ sermon: ls, reason: 'account-switch' });
     }
     const seed = defaultSermons.length > 0 ? defaultSermons : [];
     return {
       sermons: seed,
       sermonsToUpload: seed,
       nextSyncedIds,
+      displacedSermons,
       stats,
     };
   }
@@ -1278,7 +1356,14 @@ export function reconcileAccountSermons(params: {
 
     const isProtected = protectedIds.has(cleanId) || protectedIds.has(ls.id);
     if (!isProtected) {
-      if (!fromCache && previouslySyncedIds.has(cleanId)) {
+      // Never auto-delete local sermons when cloud returned empty, or when nonDestructiveMode is active
+      if (
+        !nonDestructiveMode &&
+        !fromCache &&
+        visibleCloud.length > 0 &&
+        previouslySyncedIds.has(cleanId)
+      ) {
+        displacedSermons.push({ sermon: ls, reason: 'remote-delete' });
         stats.removedByRemoteDelete += 1;
         continue;
       }
@@ -1317,7 +1402,7 @@ export function reconcileAccountSermons(params: {
     }
 
     extras.push(ls);
-    if (!fromCache || !previouslySyncedIds.has(cleanId) || isProtected) {
+    if (!fromCache || !previouslySyncedIds.has(cleanId) || isProtected || nonDestructiveMode) {
       uploadMap.set(cleanId, ls);
       stats.uploadedNewFromLocal += 1;
     }
@@ -1333,6 +1418,7 @@ export function reconcileAccountSermons(params: {
     sermons: combined,
     sermonsToUpload: Array.from(uploadMap.values()),
     nextSyncedIds,
+    displacedSermons,
     stats,
   };
 }
@@ -1415,6 +1501,12 @@ export function parseStoredSermons(raw: string | null, fallback: Sermon[]): Serm
                   notes: ['Ponto principal da mensagem.'],
                 },
               ],
+        ...(() => {
+          const normalizedTracks = getSermonAudioTracks(s);
+          return normalizedTracks.length > 0
+            ? { audioTrack: normalizedTracks[0], audioTracks: normalizedTracks }
+            : { audioTrack: undefined, audioTracks: undefined };
+        })(),
         preachedRecords: Array.isArray(s.preachedRecords)
           ? s.preachedRecords
               .map(sanitizePreachedRecord)
@@ -1752,6 +1844,7 @@ const SERMON_DOC_ALLOWED_KEYS = new Set([
   'presentationBackgroundMode',
   'presentationVisualStyle',
   'audioTrack',
+  'audioTracks',
   'preachedRecords',
   'createdAt',
   'updatedAt',

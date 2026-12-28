@@ -234,5 +234,8 @@ export function buildFreshSermonCopy(
         }
       : {}),
     ...(incoming.audioTrack ? { audioTrack: { ...incoming.audioTrack } } : {}),
+    ...(Array.isArray(incoming.audioTracks) && incoming.audioTracks.length > 0
+      ? { audioTracks: incoming.audioTracks.map((t) => ({ ...t })) }
+      : {}),
   };
 }

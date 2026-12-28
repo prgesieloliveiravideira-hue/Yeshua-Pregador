@@ -18,6 +18,7 @@ export type DriveConfirmAction =
       sermonId: string;
       sermonTitle: string;
       fileName: string;
+      trackIndex?: number;
       sizeBytes?: number;
     }
   | {

@@ -12,7 +12,9 @@ import { PulpitView } from './components/PulpitView';
 import { MessageEditor, MessagesScreenView } from './components/MessageEditor';
 import { SlideProjectionModal } from './components/SlideProjectionModal';
 import { SlideCanvas } from './components/SlideCanvas';
+import { SlideFullscreenOverlay } from './components/SlideFullscreenOverlay';
 import { SlideStyleModal } from './components/SlideStyleModal';
+import { resolveSlideOverlayTopicIndex } from './utils/slideFullscreen';
 import { FlourishModal } from './components/FlourishModal';
 import {
   AiPresentationWizardModal,
@@ -30,11 +32,16 @@ import { ProjectorReceiverView } from './components/ProjectorReceiverView';
 import { PresentationLaunchModal } from './components/PresentationLaunchModal';
 import { DuplicateSermonModal } from './components/DuplicateSermonModal';
 import { ExitAppConfirmModal } from './components/ExitAppConfirmModal';
+import { SwitchMp3ConfirmModal } from './components/SwitchMp3ConfirmModal';
 import {
   type AppNavLocation,
+  readActivePulpitSession,
+  readActiveReceiverSession,
   ROOT_HOME_LOCATION,
   recordNavTransition,
   resolveBackNavigation,
+  saveActivePulpitSession,
+  saveActiveReceiverSession,
 } from './utils/appNavigation';
 import {
   hasRegisteredBackHandler,
@@ -82,16 +89,30 @@ import {
 } from './utils/backgroundLibrary';
 import {
   LOCAL_UPDATED_AT_KEY,
+  createRecoveryVaultEntry,
+  evaluateSafeSermonSyncReplacement,
   loadAudioBlobLocally,
+  loadLastNonEmptySnapshotFromIndexedDb,
+  loadRecoveryVaultFromIndexedDb,
+  loadSafetySnapshotsFromIndexedDb,
   loadSnapshotFromIndexedDb,
   pickHydratedLocalSnapshot,
+  readCompactSafetyMirror,
   readLocalStorageSnapshotFallback,
+  readPersistedUnsyncedSermonIds,
+  recordSafetySnapshotInIndexedDb,
   requestPersistentBrowserStorage,
   safeLocalStorageSetItem,
   saveAudioBlobLocally,
+  saveRecoveryVaultToIndexedDb,
   saveSnapshotToIndexedDb,
+  vaultSermonsInIndexedDb,
+  writeCompactSafetyMirror,
+  writePersistedUnsyncedSermonIds,
   type LocalAppSnapshot,
   type LocalStorageHealth,
+  type RecoveryVaultEntry,
+  type SafetySnapshotEntry,
 } from './utils/localPersistence';
 import {
   initGoogleAuth,
@@ -137,17 +158,27 @@ import {
 } from './utils/emailAuth';
 import {
   deleteFileFromFirebaseStorage,
+  isFirebaseStorageUnavailable,
   isFirebaseStorageUrl,
+  uploadAudioFileWithFallback,
   uploadFileToFirebaseStorage,
 } from './utils/firebaseStorageSync';
 import { clampSlideFontScale, clampVersesPerScreen } from './utils/versePagination';
 import {
   adjustAudioVolume,
+  addSermonAudioTrack,
+  buildAudioFieldsUpdate,
   buildAudioStateFromTrack,
   clampAudioVolume,
+  evaluateAudioTrackSwitch,
+  findAudioTrackIndex,
   formatAudioVolumePercent,
+  getSermonAudioTracks,
   isValidMp3FileMeta,
+  MAX_MP3_TRACKS_PER_SERMON,
   MAX_MP3_UPLOAD_BYTES,
+  updateSermonAudioTrackAt,
+  type AudioSwitchEvaluation,
 } from './utils/audioSync';
 import { IDE_BT_SERVICE_UUID } from './utils/bluetoothProtocol';
 import {
@@ -200,6 +231,7 @@ import {
   Power,
   ChevronDown,
   Loader2,
+  Maximize2,
 } from 'lucide-react';
 
 function readUrlReceiverParams(): { isReceiver: boolean; code: string } {
@@ -358,11 +390,25 @@ function armSingleHistoryGuard(): void {
 }
 
 export default function App() {
-  const initialParams = useMemo(() => readUrlReceiverParams(), []);
+  const initialParams = useMemo(() => {
+    const urlParams = readUrlReceiverParams();
+    if (urlParams.isReceiver) return urlParams;
+    if (typeof window !== 'undefined') {
+      const savedReceiver = readActiveReceiverSession(window.sessionStorage);
+      if (savedReceiver?.isReceiverMode) {
+        return { isReceiver: true, code: savedReceiver.code };
+      }
+    }
+    return urlParams;
+  }, []);
   const [isReceiverMode, setIsReceiverMode] = useState<boolean>(initialParams.isReceiver);
   const [initialReceiverCode, setInitialReceiverCode] = useState<string>(initialParams.code);
+  const [receiverExitConfirmNonce, setReceiverExitConfirmNonce] = useState<number>(0);
 
   const handleExitReceiverMode = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      saveActiveReceiverSession(window.sessionStorage, null);
+    }
     setIsReceiverMode(false);
     setInitialReceiverCode('');
     if (typeof window !== 'undefined' && window.location.search) {
@@ -382,7 +428,7 @@ export default function App() {
 
     const handleReceiverPopState = () => {
       armSingleHistoryGuard();
-      handleExitReceiverMode();
+      setReceiverExitConfirmNonce((n) => n + 1);
     };
 
     window.addEventListener('pointerdown', handleGesture, { capture: true, passive: true });
@@ -393,12 +439,13 @@ export default function App() {
       window.removeEventListener('keydown', handleGesture, true);
       window.removeEventListener('popstate', handleReceiverPopState);
     };
-  }, [isReceiverMode, handleExitReceiverMode]);
+  }, [isReceiverMode]);
 
   if (isReceiverMode) {
     return (
       <ProjectorReceiverView
         initialCode={initialReceiverCode}
+        exitConfirmNonce={receiverExitConfirmNonce}
         onExitReceiverMode={handleExitReceiverMode}
       />
     );
@@ -429,10 +476,12 @@ function PreacherConsoleApp({
   });
   const [sermons, setSermons] = useState<Sermon[]>(() => {
     try {
-      return parseStoredSermons(localStorage.getItem('ide_app_sermons'), []);
-    } catch {
-      return [];
-    }
+      const primary = parseStoredSermons(localStorage.getItem('ide_app_sermons'), []);
+      if (primary.length > 0) return primary;
+      const mirror = readCompactSafetyMirror(localStorage);
+      if (mirror && mirror.sermons.length > 0) return mirror.sermons;
+    } catch {}
+    return [];
   });
   const [folders, setFolders] = useState<string[]>(() => {
     try {
@@ -503,6 +552,12 @@ function PreacherConsoleApp({
   // Timer Core State
   const activeSermon: Sermon | null =
     sermons.find((s) => s.id === activeSermonId) || sermons[0] || null;
+  const lastActivePulpitSermonRef = useRef<Sermon | null>(activeSermon);
+  if (activeSermon) {
+    lastActivePulpitSermonRef.current = activeSermon;
+  }
+  const effectivePulpitSermon: Sermon | null =
+    activeSermon || (isPulpitActive ? lastActivePulpitSermonRef.current : null);
   const [totalSeconds, setTotalSeconds] = useState<number>((activeSermon?.targetTotalMinutes || 35) * 60);
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
   const [isRunning, setIsRunning] = useState<boolean>(false);
@@ -548,6 +603,11 @@ function PreacherConsoleApp({
   const [customVerseSlide, setCustomVerseSlide] = useState<CustomVerseSlide | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [showAdvancedTelaoTools, setShowAdvancedTelaoTools] = useState(false);
+  const [slideFullscreenState, setSlideFullscreenState] = useState<
+    | { mode: 'live' }
+    | { mode: 'preview'; topicIndex: number }
+    | null
+  >(null);
   const [launchModalState, setLaunchModalState] = useState<{
     mode: 'choose' | 'fixed-conflict';
     sermon: Sermon | null;
@@ -578,9 +638,13 @@ function PreacherConsoleApp({
     }
   });
   const [slideStyleModalIndex, setSlideStyleModalIndex] = useState<number | null>(null);
-  const [projectionAudioState, setProjectionAudioState] = useState<ProjectionAudioState | null>(() =>
-    buildAudioStateFromTrack(activeSermon?.audioTrack)
-  );
+  const [projectionAudioState, setProjectionAudioState] = useState<ProjectionAudioState | null>(() => {
+    const firstTrack = getSermonAudioTracks(activeSermon)[0] ?? activeSermon?.audioTrack;
+    return buildAudioStateFromTrack(firstTrack);
+  });
+  const [pendingTelaoAudioSwitch, setPendingTelaoAudioSwitch] = useState<
+    Extract<AudioSwitchEvaluation, { action: 'confirm-switch' }> | null
+  >(null);
   const trackDefaultsSigRef = useRef<string>('');
 
   // Modals & Drawers
@@ -695,12 +759,16 @@ function PreacherConsoleApp({
   }, []);
 
   const showLoginGate =
+    hasHydratedLocalDb &&
     !isCheckingAuth &&
     !isInitialStockLoading &&
     !googleUser &&
     !hasExistingAccount &&
     sermons.length === 0 &&
     !hasDismissedLoginGate;
+
+  const [recoveryVault, setRecoveryVault] = useState<RecoveryVaultEntry[]>([]);
+  const [safetySnapshots, setSafetySnapshots] = useState<SafetySnapshotEntry[]>([]);
 
   const sermonsRef = useRef<Sermon[]>(sermons);
   sermonsRef.current = sermons;
@@ -720,11 +788,14 @@ function PreacherConsoleApp({
   const syncedBgRefsRef = useRef<Map<string, SlideBackgroundAsset>>(new Map());
   const syncedPrefsSigRef = useRef<string>('');
   const pendingLocalSermonIdsRef = useRef<Map<string, number>>(new Map());
-  const unsyncedLocalSermonIdsRef = useRef<Set<string>>(new Set());
+  const unsyncedLocalSermonIdsRef = useRef<Set<string>>(
+    typeof window !== 'undefined' ? readPersistedUnsyncedSermonIds(window.localStorage) : new Set()
+  );
   const pendingDeleteSermonIdsRef = useRef<Set<string>>(new Set());
   const pendingDeleteEventIdsRef = useRef<Set<string>>(new Set());
   const syncedSermonIdsRef = useRef<Set<string>>(new Set());
   const syncedEventIdsRef = useRef<Set<string>>(new Set());
+  const inFlightSermonSyncRefsRef = useRef<Map<string, Sermon>>(new Map());
   const defaultSermonIds = useMemo(() => new Set(DEFAULT_SERMONS.map((s) => s.id)), []);
 
   const markLocalSermonPending = useCallback((sermonId: string) => {
@@ -734,6 +805,9 @@ function PreacherConsoleApp({
     pendingLocalSermonIdsRef.current.set(sermonId, now);
     unsyncedLocalSermonIdsRef.current.add(cleanId);
     unsyncedLocalSermonIdsRef.current.add(sermonId);
+    if (typeof window !== 'undefined') {
+      writePersistedUnsyncedSermonIds(window.localStorage, unsyncedLocalSermonIdsRef.current);
+    }
     const removedDelete =
       pendingDeleteSermonIdsRef.current.delete(cleanId) ||
       pendingDeleteSermonIdsRef.current.delete(sermonId);
@@ -754,6 +828,9 @@ function PreacherConsoleApp({
     pendingLocalSermonIdsRef.current.delete(sermonId);
     unsyncedLocalSermonIdsRef.current.delete(cleanId);
     unsyncedLocalSermonIdsRef.current.delete(sermonId);
+    if (typeof window !== 'undefined') {
+      writePersistedUnsyncedSermonIds(window.localStorage, unsyncedLocalSermonIdsRef.current);
+    }
   }, []);
 
   const getActiveProtectedSermonIds = useCallback(() => {
@@ -782,8 +859,12 @@ function PreacherConsoleApp({
       const uid = sanitizeId(uidRaw, 'user');
       const cleanId = sanitizeId(targetSermon.id, 'sermon');
       syncedSermonRefsRef.current.delete(cleanId);
+      inFlightSermonSyncRefsRef.current.set(cleanId, targetSermon);
       setCloudSyncStatus('syncing');
       void pushSermonToFirestore(uid, targetSermon).then((res) => {
+        if (inFlightSermonSyncRefsRef.current.get(cleanId) === targetSermon) {
+          inFlightSermonSyncRefsRef.current.delete(cleanId);
+        }
         if (res.ok) {
           syncedSermonRefsRef.current.set(cleanId, targetSermon);
           syncedSermonIdsRef.current.add(cleanId);
@@ -831,7 +912,7 @@ function PreacherConsoleApp({
     fixedChurchReceiverUrl,
     publicFixedChurchReceiverUrl,
   } = useProjectionHost({
-    sermon: activeSermon || EMPTY_PROJECTION_SERMON,
+    sermon: effectivePulpitSermon || activeSermon || EMPTY_PROJECTION_SERMON,
     currentTopicIndex,
     isBlackout,
     slideTheme,
@@ -842,7 +923,7 @@ function PreacherConsoleApp({
 
   const bluetooth = useBluetoothProjectionHost({
     code: transmissionTarget === 'fixed' ? fixedChurchCode : pairingCode,
-    sermon: activeSermon || EMPTY_PROJECTION_SERMON,
+    sermon: effectivePulpitSermon || activeSermon || EMPTY_PROJECTION_SERMON,
     currentTopicIndex,
     slideTheme,
     isBlackout,
@@ -853,11 +934,18 @@ function PreacherConsoleApp({
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const [idbSnap, persistInfo] = await Promise.all([
-        loadSnapshotFromIndexedDb(),
-        requestPersistentBrowserStorage(),
-      ]);
+      const [idbSnap, lastNonEmptySnap, loadedVault, loadedSnapshots, persistInfo] =
+        await Promise.all([
+          loadSnapshotFromIndexedDb(),
+          loadLastNonEmptySnapshotFromIndexedDb(),
+          loadRecoveryVaultFromIndexedDb(),
+          loadSafetySnapshotsFromIndexedDb(),
+          requestPersistentBrowserStorage(),
+        ]);
       if (cancelled) return;
+
+      setRecoveryVault(loadedVault);
+      setSafetySnapshots(loadedSnapshots);
 
       const lsFallback = readLocalStorageSnapshotFallback(
         typeof window !== 'undefined' ? window.localStorage : null,
@@ -865,9 +953,12 @@ function PreacherConsoleApp({
       );
       const hydrated = pickHydratedLocalSnapshot({
         indexedDbSnapshot: idbSnap,
+        lastNonEmptySnapshot: lastNonEmptySnap,
         localStorageSnapshot: lsFallback,
         defaultSermonIds,
       });
+
+      let hydratedSermonsList = sermonsRef.current;
 
       if (hydrated) {
         isApplyingRemoteSyncRef.current = true;
@@ -887,7 +978,7 @@ function PreacherConsoleApp({
             );
           });
           const protectedIds = getActiveProtectedSermonIds();
-          commitLocalSermons((current) => {
+          hydratedSermonsList = commitLocalSermons((current) => {
             if (protectedIds.size === 0) return visibleHydratedSermons;
             const hydratedIds = new Set(
               visibleHydratedSermons.map((s) => sanitizeId(s.id, 'sermon'))
@@ -949,6 +1040,26 @@ function PreacherConsoleApp({
         setTimeout(() => {
           isApplyingRemoteSyncRef.current = false;
         }, 50);
+      }
+
+      if (typeof window !== 'undefined' && hydratedSermonsList.length > 0) {
+        const savedPulpit = readActivePulpitSession(window.sessionStorage);
+        if (savedPulpit?.isPulpitActive && savedPulpit.sermonId) {
+          const matchedPulpitSermon = hydratedSermonsList.find(
+            (s) => s.id === savedPulpit.sermonId
+          );
+          if (matchedPulpitSermon) {
+            lastActivePulpitSermonRef.current = matchedPulpitSermon;
+            setActiveSermonId(matchedPulpitSermon.id);
+            setCurrentTopicIndex(
+              Math.min(
+                savedPulpit.currentTopicIndex,
+                Math.max(0, matchedPulpitSermon.topics.length - 1)
+              )
+            );
+            setIsPulpitActive(true);
+          }
+        }
       }
 
       hasHydratedLocalDbRef.current = true;
@@ -1038,6 +1149,9 @@ function PreacherConsoleApp({
           'ide_app_sermons',
           JSON.stringify(sermons)
         );
+        if (sermons.length > 0) {
+          writeCompactSafetyMirror(storage, sermons);
+        }
         if (sermonsRes.ok && hadPriorPersistedRef) {
           safeLocalStorageSetItem(storage, LOCAL_UPDATED_AT_KEY, String(Date.now()));
         }
@@ -1064,6 +1178,9 @@ function PreacherConsoleApp({
     const snapshot = buildCurrentLocalSnapshot();
     const timer = setTimeout(() => {
       void saveSnapshotToIndexedDb(snapshot);
+      if (snapshot.sermons.length > 0) {
+        void recordSafetySnapshotInIndexedDb(snapshot, 'auto').then(setSafetySnapshots);
+      }
     }, 180);
 
     const flushOnHide = () => {
@@ -1100,6 +1217,34 @@ function PreacherConsoleApp({
     verseFontScale,
     buildCurrentLocalSnapshot,
   ]);
+
+  // Persist active Pulpit session across accidental browser reloads/wakeups
+  useEffect(() => {
+    if (!hasHydratedLocalDb || typeof window === 'undefined') return;
+    const targetPulpitSermon = activeSermon || lastActivePulpitSermonRef.current;
+    if (isPulpitActive && targetPulpitSermon) {
+      saveActivePulpitSession(window.sessionStorage, {
+        isPulpitActive: true,
+        sermonId: targetPulpitSermon.id,
+        currentTopicIndex,
+        updatedAt: Date.now(),
+      });
+    } else {
+      saveActivePulpitSession(window.sessionStorage, null);
+    }
+  }, [hasHydratedLocalDb, isPulpitActive, activeSermon?.id, currentTopicIndex]);
+
+  // Warn before accidental browser tab close/refresh during live ministry or transmission
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    if (!isPulpitActive && transmissionTarget === 'none') return undefined;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isPulpitActive, transmissionTarget]);
 
   const refreshDriveInspection = useCallback(async (tokenToUse: string) => {
     setIsInspectingDrive(true);
@@ -1186,6 +1331,13 @@ function PreacherConsoleApp({
             : new Set<string>();
 
           isApplyingRemoteSyncRef.current = true;
+          if (hasHydratedLocalDbRef.current && sermonsRef.current.length > 0) {
+            void recordSafetySnapshotInIndexedDb(
+              buildCurrentLocalSnapshot(),
+              'pre-sync'
+            ).then(setSafetySnapshots);
+          }
+
           const reconciled = reconcileAccountSermons({
             cloudSermons: cloud.sermons,
             localSermons: sermonsRef.current,
@@ -1197,31 +1349,51 @@ function PreacherConsoleApp({
             fromCache: cloud.sermonsFromCache,
             protectedIds: getActiveProtectedSermonIds(),
             pendingDeleteIds: pendingDeleteSermonIdsRef.current,
+            nonDestructiveMode: true,
+            preserveCustomLocalOnEmptyCloud: true,
           });
+
+          if (reconciled.displacedSermons.length > 0) {
+            void vaultSermonsInIndexedDb(
+              reconciled.displacedSermons.map((d) =>
+                createRecoveryVaultEntry(
+                  d.sermon,
+                  d.reason === 'account-switch' ? 'account-switch' : 'cloud-conflict'
+                )
+              )
+            ).then(setRecoveryVault);
+          }
+
+          const wipeGuard = evaluateSafeSermonSyncReplacement({
+            previousSermons: sermonsRef.current,
+            incomingSermons: reconciled.sermons,
+            defaultSermonIds,
+          });
+          const finalSermons = wipeGuard.safeSermons;
 
           const uploadIdSet = new Set(
             reconciled.sermonsToUpload.map((s) => sanitizeId(s.id, 'sermon'))
           );
-          for (const item of reconciled.sermons) {
+          for (const item of finalSermons) {
             const cleanId = sanitizeId(item.id, 'sermon');
             if (!uploadIdSet.has(cleanId)) {
               syncedSermonRefsRef.current.set(cleanId, item);
             }
           }
 
-          sermonsRef.current = reconciled.sermons;
-          setSermons(reconciled.sermons);
+          sermonsRef.current = finalSermons;
+          setSermons(finalSermons);
 
           const currentActiveId = activeSermonIdRef.current;
           let resolvedActiveId = currentActiveId;
-          if (reconciled.sermons.length > 0) {
-            const activeStillValid = reconciled.sermons.some((s) => s.id === currentActiveId);
+          if (finalSermons.length > 0) {
+            const activeStillValid = finalSermons.some((s) => s.id === currentActiveId);
             if (!activeStillValid) {
               const prefActive = cloud.preferences?.activeSermonId;
               resolvedActiveId =
-                prefActive && reconciled.sermons.some((s) => s.id === prefActive)
+                prefActive && finalSermons.some((s) => s.id === prefActive)
                   ? prefActive
-                  : reconciled.sermons[0].id;
+                  : finalSermons[0].id;
               setActiveSermonId(resolvedActiveId);
             }
           } else {
@@ -1234,11 +1406,14 @@ function PreacherConsoleApp({
             const sermonsSaveRes = safeLocalStorageSetItem(
               window.localStorage,
               'ide_app_sermons',
-              JSON.stringify(reconciled.sermons)
+              JSON.stringify(finalSermons)
             );
+            if (finalSermons.length > 0) {
+              writeCompactSafetyMirror(window.localStorage, finalSermons);
+            }
             if (sermonsSaveRes.ok) {
               safeLocalStorageSetItem(window.localStorage, LOCAL_UPDATED_AT_KEY, String(nowMs));
-              lastPersistedSermonsRef.current = reconciled.sermons;
+              lastPersistedSermonsRef.current = finalSermons;
             }
             safeLocalStorageSetItem(window.localStorage, 'ide_app_has_logged_in', 'true');
             safeLocalStorageSetItem(window.localStorage, 'ide_app_active_sermon_id', resolvedActiveId);
@@ -1247,7 +1422,7 @@ function PreacherConsoleApp({
             void saveSnapshotToIndexedDb({
               ...buildCurrentLocalSnapshot(),
               updatedAt: nowMs,
-              sermons: reconciled.sermons,
+              sermons: finalSermons,
               activeSermonId: resolvedActiveId,
             });
           }
@@ -1421,12 +1596,14 @@ function PreacherConsoleApp({
     void refreshDriveInspection(driveAccessToken);
   }, [driveAccessToken, refreshDriveInspection]);
 
-  // Automatic throttled cloud refresh when returning to app, regaining internet, or opening messages
+  // Automatic throttled cloud refresh when returning to app, regaining internet, or opening messages (never interrupts active preaching/telão)
   useEffect(() => {
     if (!googleUser || !hasHydratedLocalDb) return;
+    if (isPulpitActive || transmissionTarget !== 'none') return;
     const uid = sanitizeId(googleUser.uid, 'user');
 
     const triggerRefreshIfDue = (minElapsedMs: number) => {
+      if (isPulpitActive || transmissionTarget !== 'none') return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       if (
         firestorePulledUidRef.current === uid &&
@@ -1455,7 +1632,15 @@ function PreacherConsoleApp({
       window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [activeTab, messagesView, googleUser, hasHydratedLocalDb, loadCloudStock]);
+  }, [
+    activeTab,
+    messagesView,
+    googleUser,
+    hasHydratedLocalDb,
+    isPulpitActive,
+    transmissionTarget,
+    loadCloudStock,
+  ]);
 
 
 
@@ -1477,13 +1662,20 @@ function PreacherConsoleApp({
 
       for (const s of sermons) {
         const cleanId = sanitizeId(s.id, 'sermon');
+        if (inFlightSermonSyncRefsRef.current.get(cleanId) === s) {
+          continue;
+        }
         const needsUpload =
           syncedSermonRefsRef.current.get(cleanId) !== s ||
           unsyncedLocalSermonIdsRef.current.has(cleanId) ||
           unsyncedLocalSermonIdsRef.current.has(s.id);
         if (needsUpload) {
+          inFlightSermonSyncRefsRef.current.set(cleanId, s);
           pendingTasks.push(
             pushSermonToFirestore(uid, s).then((res) => {
+              if (inFlightSermonSyncRefsRef.current.get(cleanId) === s) {
+                inFlightSermonSyncRefsRef.current.delete(cleanId);
+              }
               if (res.ok) {
                 syncedSermonRefsRef.current.set(cleanId, s);
                 syncedSermonIdsRef.current.add(cleanId);
@@ -1617,39 +1809,51 @@ function PreacherConsoleApp({
     }
   }, [activeSermonId, isRunning, elapsedSeconds, activeSermon]);
 
-  // Keep Telão MP3 state synchronized with active sermon audioTrack
+  // Keep Telão MP3 state synchronized with active sermon audioTracks (up to 3 options)
+  const activeSermonTracks = useMemo(
+    () => getSermonAudioTracks(activeSermon),
+    [activeSermon]
+  );
+  const activeSermonTracksSig = activeSermonTracks
+    .map((t) => `${t.url}|${t.fileName}|${t.defaultVolume}|${t.loop}`)
+    .join('||');
+
   useEffect(() => {
-    const track = activeSermon?.audioTrack;
-    if (!track) {
+    if (!activeSermon || activeSermonTracks.length === 0) {
       trackDefaultsSigRef.current = '';
       setProjectionAudioState(null);
+      setPendingTelaoAudioSwitch(null);
       return;
     }
 
-    const nextDefaultsSig = `${activeSermon.id}|${track.url}|${track.fileName}|${track.defaultVolume}|${track.loop}`;
+    const sermonIdPrefix = `${activeSermon.id}::`;
+    const nextTracksSig = `${sermonIdPrefix}${activeSermonTracksSig}`;
+    const prevSermonId = trackDefaultsSigRef.current.split('::')[0] || '';
+
     setProjectionAudioState((prev) => {
-      if (!prev || prev.url !== track.url || trackDefaultsSigRef.current.split('|')[0] !== activeSermon.id) {
-        trackDefaultsSigRef.current = nextDefaultsSig;
-        return buildAudioStateFromTrack(track);
+      if (!prev || prevSermonId !== activeSermon.id) {
+        trackDefaultsSigRef.current = nextTracksSig;
+        return buildAudioStateFromTrack(activeSermonTracks[0]);
       }
-      if (trackDefaultsSigRef.current !== nextDefaultsSig) {
-        trackDefaultsSigRef.current = nextDefaultsSig;
+
+      const matchedTrack = activeSermonTracks.find((t) => t.url === prev.url);
+      if (!matchedTrack) {
+        trackDefaultsSigRef.current = nextTracksSig;
+        return buildAudioStateFromTrack(activeSermonTracks[0], prev);
+      }
+
+      if (trackDefaultsSigRef.current !== nextTracksSig) {
+        trackDefaultsSigRef.current = nextTracksSig;
         return {
           ...prev,
-          fileName: track.fileName,
-          volume: clampAudioVolume(track.defaultVolume),
-          loop: Boolean(track.loop),
+          fileName: matchedTrack.fileName,
+          volume: clampAudioVolume(matchedTrack.defaultVolume),
+          loop: Boolean(matchedTrack.loop),
         };
       }
       return prev;
     });
-  }, [
-    activeSermon?.id,
-    activeSermon?.audioTrack?.url,
-    activeSermon?.audioTrack?.fileName,
-    activeSermon?.audioTrack?.defaultVolume,
-    activeSermon?.audioTrack?.loop,
-  ]);
+  }, [activeSermon?.id, activeSermonTracksSig]);
 
   // Timer ticker loop
   useEffect(() => {
@@ -1980,6 +2184,18 @@ function PreacherConsoleApp({
   };
 
   const handleDeleteSermon = (id: string) => {
+    const deletedTarget = sermons.find((s) => s.id === id);
+    if (deletedTarget && hasHydratedLocalDbRef.current) {
+      if (sermons.length > 0) {
+        void recordSafetySnapshotInIndexedDb(
+          buildCurrentLocalSnapshot(),
+          'pre-delete'
+        ).then(setSafetySnapshots);
+      }
+      void vaultSermonsInIndexedDb([
+        createRecoveryVaultEntry(deletedTarget, 'deleted'),
+      ]).then(setRecoveryVault);
+    }
     const remaining = sermons.filter((s) => s.id !== id);
     const cleanId = sanitizeId(id, 'sermon');
     pendingDeleteSermonIdsRef.current.add(cleanId);
@@ -2011,19 +2227,101 @@ function PreacherConsoleApp({
         'ide_app_sermons',
         JSON.stringify(remaining)
       );
+      if (remaining.length > 0) {
+        writeCompactSafetyMirror(window.localStorage, remaining);
+      }
       if (saveRes.ok) {
         safeLocalStorageSetItem(window.localStorage, LOCAL_UPDATED_AT_KEY, String(nowMs));
         safeLocalStorageSetItem(window.localStorage, 'ide_app_active_sermon_id', nextActiveId);
       }
     }
     if (hasHydratedLocalDbRef.current) {
-      void saveSnapshotToIndexedDb({
-        ...buildCurrentLocalSnapshot(),
-        updatedAt: nowMs,
-        sermons: remaining,
-        activeSermonId: nextActiveId,
-      });
+      void saveSnapshotToIndexedDb(
+        {
+          ...buildCurrentLocalSnapshot(),
+          updatedAt: nowMs,
+          sermons: remaining,
+          activeSermonId: nextActiveId,
+        },
+        { allowEmptyOverwrite: remaining.length === 0 }
+      );
     }
+  };
+
+  const handleRestoreVaultEntry = (vaultId: string) => {
+    const entry = recoveryVault.find((item) => item.vaultId === vaultId);
+    if (!entry) return;
+    const restoredSermon: Sermon = {
+      ...entry.sermon,
+      updatedAt: new Date().toISOString(),
+    };
+    const mergedResult = mergeImportedSermonBackup({
+      existingSermons: sermonsRef.current,
+      incomingSermons: [restoredSermon],
+      scope: 'single-sermon',
+    });
+    for (const touchedId of mergedResult.touchedSermonIds) {
+      markLocalSermonPending(touchedId);
+    }
+    commitLocalSermons(() => mergedResult.sermons);
+    setActiveSermonId(restoredSermon.id);
+    if (typeof window !== 'undefined' && mergedResult.sermons.length > 0) {
+      writeCompactSafetyMirror(window.localStorage, mergedResult.sermons);
+    }
+    const nextVault = recoveryVault.filter((item) => item.vaultId !== vaultId);
+    setRecoveryVault(nextVault);
+    void saveRecoveryVaultToIndexedDb(nextVault);
+    setBackupFeedback({
+      type: 'success',
+      message: `Mensagem "${restoredSermon.title}" restaurada do Cofre Local com segurança.`,
+    });
+  };
+
+  const handleDeleteVaultEntry = (vaultId: string) => {
+    const nextVault = recoveryVault.filter((item) => item.vaultId !== vaultId);
+    setRecoveryVault(nextVault);
+    void saveRecoveryVaultToIndexedDb(nextVault);
+  };
+
+  const handleRestoreSafetySnapshot = (snapshotId: string) => {
+    const snap = safetySnapshots.find((item) => item.id === snapshotId);
+    if (!snap || snap.snapshot.sermons.length === 0) return;
+    const mergedResult = mergeImportedSermonBackup({
+      existingSermons: sermonsRef.current,
+      incomingSermons: snap.snapshot.sermons,
+      scope: 'full',
+    });
+    for (const touchedId of mergedResult.touchedSermonIds) {
+      markLocalSermonPending(touchedId);
+    }
+    commitLocalSermons(() => mergedResult.sermons);
+    if (typeof window !== 'undefined' && mergedResult.sermons.length > 0) {
+      writeCompactSafetyMirror(window.localStorage, mergedResult.sermons);
+    }
+    setBackupFeedback({
+      type: 'success',
+      message: `Ponto de restauração aplicado (${mergedResult.addedCount} restaurada(s), ${mergedResult.updatedCount} atualizada(s)). Total: ${mergedResult.sermons.length} mensagem(ns).`,
+    });
+  };
+
+  const handleCreateManualSafetySnapshot = () => {
+    const snap = buildCurrentLocalSnapshot();
+    if (snap.sermons.length === 0) {
+      setBackupFeedback({
+        type: 'error',
+        message: 'Crie ou importe pelo menos 1 mensagem para gravar uma cópia protegida.',
+      });
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      writeCompactSafetyMirror(window.localStorage, snap.sermons);
+    }
+    void saveSnapshotToIndexedDb(snap);
+    void recordSafetySnapshotInIndexedDb(snap, 'manual').then(setSafetySnapshots);
+    setBackupFeedback({
+      type: 'success',
+      message: `Cópia protegida salva neste aparelho (${snap.sermons.length} mensagem(ns) garantidas offline).`,
+    });
   };
 
   const handleCreateFolder = (folderName: string) => {
@@ -2402,7 +2700,8 @@ function PreacherConsoleApp({
   const ensurePlayableAudioUrl = useCallback(
     async (
       track: NonNullable<Sermon['audioTrack']>,
-      sermonId: string
+      sermonId: string,
+      trackIndex?: number
     ): Promise<string> => {
       if (!track.url) return '';
       try {
@@ -2430,7 +2729,18 @@ function PreacherConsoleApp({
 
       if (!blob) return track.url;
 
-      if (googleUser && !isFirebaseStorageUrl(track.url)) {
+      const patchTrackUrlInSermon = (prevSermons: Sermon[], nextUrl: string) =>
+        prevSermons.map((s) => {
+          if (s.id !== sermonId) return s;
+          const tracks = getSermonAudioTracks(s);
+          if (tracks.length === 0) return s;
+          const idx = findAudioTrackIndex(tracks, track.url, trackIndex);
+          if (idx < 0) return s;
+          const updatedTracks = updateSermonAudioTrackAt(s, idx, { url: nextUrl });
+          return { ...s, ...buildAudioFieldsUpdate(updatedTracks) };
+        });
+
+      if (googleUser && !isFirebaseStorageUrl(track.url) && !isFirebaseStorageUnavailable()) {
         try {
           const uploaded = await uploadFileToFirebaseStorage({
             uid: googleUser.uid,
@@ -2448,13 +2758,7 @@ function PreacherConsoleApp({
             driveFileId: track.driveFileId,
             updatedAt: Date.now(),
           });
-          commitLocalSermons((prev) =>
-            prev.map((s) =>
-              s.id === sermonId && s.audioTrack
-                ? { ...s, audioTrack: { ...s.audioTrack, url: uploaded.url } }
-                : s
-            )
-          );
+          commitLocalSermons((prev) => patchTrackUrlInSermon(prev, uploaded.url));
           return uploaded.url;
         } catch {}
       }
@@ -2480,13 +2784,7 @@ function PreacherConsoleApp({
             driveFileId: track.driveFileId,
             updatedAt: Date.now(),
           });
-          commitLocalSermons((prev) =>
-            prev.map((s) =>
-              s.id === sermonId && s.audioTrack
-                ? { ...s, audioTrack: { ...s.audioTrack, url: freshUrl } }
-                : s
-            )
-          );
+          commitLocalSermons((prev) => patchTrackUrlInSermon(prev, freshUrl));
           return freshUrl;
         }
       } catch {}
@@ -2496,36 +2794,93 @@ function PreacherConsoleApp({
     [commitLocalSermons, driveAccessToken, googleUser]
   );
 
-  // Telão MP3 Audio Controls — never alter currentTopicIndex, isBlackout, or customVerseSlide
-  const handleToggleAudioPlay = () => {
-    const activeTrack = activeSermon?.audioTrack;
-    const willPlay = !(projectionAudioState?.isPlaying ?? false);
-
-    if (willPlay && activeTrack && activeSermon) {
-      void ensurePlayableAudioUrl(activeTrack, activeSermon.id).then((resolvedUrl) => {
-        if (resolvedUrl && resolvedUrl !== activeTrack.url && !resolvedUrl.startsWith('blob:')) {
-          setProjectionAudioState((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  url: resolvedUrl,
-                  commandSeq: (prev.commandSeq ?? 0) + 1,
-                }
-              : prev
-          );
+  const activateTelaoAudioTrack = (
+    trackIndex: number,
+    targetTrack: NonNullable<Sermon['audioTrack']>
+  ) => {
+    if (activeSermon) {
+      void ensurePlayableAudioUrl(targetTrack, activeSermon.id, trackIndex).then(
+        (resolvedUrl) => {
+          if (
+            resolvedUrl &&
+            resolvedUrl !== targetTrack.url &&
+            !resolvedUrl.startsWith('blob:')
+          ) {
+            setProjectionAudioState((prev) =>
+              prev && prev.url === targetTrack.url
+                ? {
+                    ...prev,
+                    url: resolvedUrl,
+                    commandSeq: (prev.commandSeq ?? 0) + 1,
+                  }
+                : prev
+            );
+          }
         }
-      });
+      );
     }
 
-    setProjectionAudioState((prev) => {
-      const base = prev || buildAudioStateFromTrack(activeSermon?.audioTrack);
-      if (!base) return null;
-      return {
-        ...base,
-        isPlaying: !base.isPlaying,
-        commandSeq: (base.commandSeq ?? 0) + 1,
-      };
+    setProjectionAudioState((prev) => ({
+      url: targetTrack.url,
+      fileName: targetTrack.fileName,
+      isPlaying: true,
+      volume: clampAudioVolume(targetTrack.defaultVolume),
+      loop: Boolean(targetTrack.loop),
+      commandSeq: (prev?.commandSeq ?? 0) + 1,
+    }));
+  };
+
+  // Telão MP3 Audio Controls — exclusive playback (1 at a time), never alter slides
+  const handleToggleAudioPlay = (targetIndex?: number) => {
+    const tracks = getSermonAudioTracks(activeSermon);
+    if (tracks.length === 0) return;
+
+    const currentIndex = findAudioTrackIndex(tracks, projectionAudioState?.url);
+    const currentTrack = currentIndex >= 0 ? tracks[currentIndex] : tracks[0];
+    const resolvedTargetIndex =
+      typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex < tracks.length
+        ? targetIndex
+        : currentIndex >= 0
+        ? currentIndex
+        : 0;
+    const targetTrack = tracks[resolvedTargetIndex];
+    if (!targetTrack) return;
+
+    const decision = evaluateAudioTrackSwitch({
+      isCurrentlyPlaying: Boolean(projectionAudioState?.isPlaying),
+      currentTrackIndex: currentIndex,
+      currentUrl: projectionAudioState?.url ?? currentTrack?.url,
+      currentFileName: projectionAudioState?.fileName ?? currentTrack?.fileName,
+      targetIndex: resolvedTargetIndex,
+      targetTrack,
     });
+
+    if (decision.action === 'pause-current') {
+      setProjectionAudioState((prev) =>
+        prev
+          ? {
+              ...prev,
+              isPlaying: false,
+              commandSeq: (prev.commandSeq ?? 0) + 1,
+            }
+          : null
+      );
+      return;
+    }
+
+    if (decision.action === 'confirm-switch') {
+      setPendingTelaoAudioSwitch(decision);
+      return;
+    }
+
+    activateTelaoAudioTrack(resolvedTargetIndex, targetTrack);
+  };
+
+  const handleConfirmTelaoAudioSwitch = () => {
+    const pending = pendingTelaoAudioSwitch;
+    setPendingTelaoAudioSwitch(null);
+    if (!pending) return;
+    activateTelaoAudioTrack(pending.targetIndex, pending.targetTrack);
   };
 
   const handleQuickUploadPresentationAudio = (file: File) => {
@@ -2533,29 +2888,43 @@ function PreacherConsoleApp({
     if (!isValidMp3FileMeta(file.name, file.type) || file.size > MAX_MP3_UPLOAD_BYTES) {
       return;
     }
+    const existingTracks = getSermonAudioTracks(activeSermon);
+    if (existingTracks.length >= MAX_MP3_TRACKS_PER_SERMON) {
+      return;
+    }
+
     const targetSermonId = activeSermon.id;
+    const tempTrackId = `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const tempObjectUrl = URL.createObjectURL(file);
     const initialTrack = {
+      id: tempTrackId,
       url: tempObjectUrl,
       fileName: file.name,
       defaultVolume: 0.7,
       loop: true,
     };
+    const addedResult = addSermonAudioTrack(activeSermon, initialTrack);
+    if (!addedResult.added) return;
+    const audioUpdate = buildAudioFieldsUpdate(addedResult.tracks);
+    const shouldAutoPlay = !projectionAudioState?.isPlaying;
+
     const nowIso = new Date().toISOString();
     markLocalSermonPending(targetSermonId);
     commitLocalSermons((prev) =>
       prev.map((s) =>
-        s.id === targetSermonId ? { ...s, audioTrack: initialTrack, updatedAt: nowIso } : s
+        s.id === targetSermonId ? { ...s, ...audioUpdate, updatedAt: nowIso } : s
       )
     );
-    setProjectionAudioState({
-      url: tempObjectUrl,
-      fileName: file.name,
-      volume: 0.7,
-      loop: true,
-      isPlaying: true,
-      commandSeq: 1,
-    });
+    if (shouldAutoPlay) {
+      setProjectionAudioState((prev) => ({
+        url: tempObjectUrl,
+        fileName: file.name,
+        volume: 0.7,
+        loop: true,
+        isPlaying: true,
+        commandSeq: (prev?.commandSeq ?? 0) + 1,
+      }));
+    }
 
     void (async () => {
       try {
@@ -2568,27 +2937,17 @@ function PreacherConsoleApp({
         });
 
         let persistedUrl = '';
-        if (googleUser) {
-          const stored = await uploadFileToFirebaseStorage({
-            uid: googleUser.uid,
+        try {
+          const uploaded = await uploadAudioFileWithFallback({
+            uid: googleUser?.uid,
             file,
             fileName: file.name,
             contentType: file.type || 'audio/mpeg',
-            category: 'audio',
             prefixId: targetSermonId,
           });
-          persistedUrl = stored.url;
-        } else {
-          const formData = new FormData();
-          formData.append('file', file);
-          const res = await fetch('/api/audio/upload', { method: 'POST', body: formData });
-          const data = (await res.json().catch(() => null)) as {
-            ok?: boolean;
-            url?: string;
-          } | null;
-          if (res.ok && data?.ok && data.url) {
-            persistedUrl = data.url;
-          }
+          persistedUrl = uploaded.url;
+        } catch (uploadErr) {
+          console.warn('Quick MP3 upload fallback failed:', uploadErr);
         }
 
         if (persistedUrl) {
@@ -2602,15 +2961,18 @@ function PreacherConsoleApp({
           const updatedAt = new Date().toISOString();
           markLocalSermonPending(targetSermonId);
           commitLocalSermons((prev) =>
-            prev.map((s) =>
-              s.id === targetSermonId && s.audioTrack
-                ? {
-                    ...s,
-                    audioTrack: { ...s.audioTrack, url: persistedUrl },
-                    updatedAt,
-                  }
-                : s
-            )
+            prev.map((s) => {
+              if (s.id !== targetSermonId) return s;
+              const currentTracks = getSermonAudioTracks(s);
+              const targetIdx = currentTracks.findIndex(
+                (t) => t.id === tempTrackId || t.url === tempObjectUrl
+              );
+              if (targetIdx < 0) return s;
+              const updatedTracks = updateSermonAudioTrackAt(s, targetIdx, {
+                url: persistedUrl,
+              });
+              return { ...s, ...buildAudioFieldsUpdate(updatedTracks), updatedAt };
+            })
           );
           setProjectionAudioState((prev) =>
             prev && prev.url === tempObjectUrl
@@ -2626,7 +2988,7 @@ function PreacherConsoleApp({
 
   const handleAdjustAudioVolume = (delta: number) => {
     setProjectionAudioState((prev) => {
-      const base = prev || buildAudioStateFromTrack(activeSermon?.audioTrack);
+      const base = prev || buildAudioStateFromTrack(activeSermonTracks[0] ?? activeSermon?.audioTrack);
       if (!base) return null;
       return {
         ...base,
@@ -2637,7 +2999,7 @@ function PreacherConsoleApp({
 
   const handleSetAudioVolume = (volume: number) => {
     setProjectionAudioState((prev) => {
-      const base = prev || buildAudioStateFromTrack(activeSermon?.audioTrack);
+      const base = prev || buildAudioStateFromTrack(activeSermonTracks[0] ?? activeSermon?.audioTrack);
       if (!base) return null;
       return {
         ...base,
@@ -2648,7 +3010,7 @@ function PreacherConsoleApp({
 
   const handleToggleAudioLoop = () => {
     setProjectionAudioState((prev) => {
-      const base = prev || buildAudioStateFromTrack(activeSermon?.audioTrack);
+      const base = prev || buildAudioStateFromTrack(activeSermonTracks[0] ?? activeSermon?.audioTrack);
       if (!base) return null;
       return {
         ...base,
@@ -3028,6 +3390,9 @@ function PreacherConsoleApp({
     syncedPrefsSigRef.current = '';
     pendingLocalSermonIdsRef.current.clear();
     unsyncedLocalSermonIdsRef.current.clear();
+    if (typeof window !== 'undefined') {
+      writePersistedUnsyncedSermonIds(window.localStorage, []);
+    }
     pendingDeleteSermonIdsRef.current.clear();
     pendingDeleteEventIdsRef.current.clear();
     syncedSermonIdsRef.current.clear();
@@ -3076,6 +3441,13 @@ function PreacherConsoleApp({
         : new Set<string>();
 
       isApplyingRemoteSyncRef.current = true;
+      if (hasHydratedLocalDbRef.current && sermonsRef.current.length > 0) {
+        void recordSafetySnapshotInIndexedDb(
+          buildCurrentLocalSnapshot(),
+          'pre-sync'
+        ).then(setSafetySnapshots);
+      }
+
       const reconciled = reconcileAccountSermons({
         cloudSermons: cloud.sermons,
         localSermons: sermonsRef.current,
@@ -3087,27 +3459,47 @@ function PreacherConsoleApp({
         fromCache: cloud.sermonsFromCache,
         protectedIds: getActiveProtectedSermonIds(),
         pendingDeleteIds: pendingDeleteSermonIdsRef.current,
+        nonDestructiveMode: true,
+        preserveCustomLocalOnEmptyCloud: true,
       });
+
+      if (reconciled.displacedSermons.length > 0) {
+        void vaultSermonsInIndexedDb(
+          reconciled.displacedSermons.map((d) =>
+            createRecoveryVaultEntry(
+              d.sermon,
+              d.reason === 'account-switch' ? 'account-switch' : 'cloud-conflict'
+            )
+          )
+        ).then(setRecoveryVault);
+      }
+
+      const wipeGuard = evaluateSafeSermonSyncReplacement({
+        previousSermons: sermonsRef.current,
+        incomingSermons: reconciled.sermons,
+        defaultSermonIds,
+      });
+      const finalSermons = wipeGuard.safeSermons;
 
       const uploadIds = new Set(
         reconciled.sermonsToUpload.map((s) => sanitizeId(s.id, 'sermon'))
       );
-      for (const item of reconciled.sermons) {
+      for (const item of finalSermons) {
         const cleanId = sanitizeId(item.id, 'sermon');
         if (!uploadIds.has(cleanId)) {
           syncedSermonRefsRef.current.set(cleanId, item);
           clearLocalSermonPending(item.id);
         }
       }
-      sermonsRef.current = reconciled.sermons;
-      setSermons(reconciled.sermons);
+      sermonsRef.current = finalSermons;
+      setSermons(finalSermons);
 
       const nowMs = Date.now();
       const resolvedActiveId =
-        reconciled.sermons.length > 0 &&
-        reconciled.sermons.some((s) => s.id === activeSermonIdRef.current)
+        finalSermons.length > 0 &&
+        finalSermons.some((s) => s.id === activeSermonIdRef.current)
           ? activeSermonIdRef.current
-          : reconciled.sermons[0]?.id || '';
+          : finalSermons[0]?.id || '';
       if (resolvedActiveId !== activeSermonIdRef.current) {
         setActiveSermonId(resolvedActiveId);
       }
@@ -3115,11 +3507,14 @@ function PreacherConsoleApp({
         const sermonsSaveRes = safeLocalStorageSetItem(
           window.localStorage,
           'ide_app_sermons',
-          JSON.stringify(reconciled.sermons)
+          JSON.stringify(finalSermons)
         );
+        if (finalSermons.length > 0) {
+          writeCompactSafetyMirror(window.localStorage, finalSermons);
+        }
         if (sermonsSaveRes.ok) {
           safeLocalStorageSetItem(window.localStorage, LOCAL_UPDATED_AT_KEY, String(nowMs));
-          lastPersistedSermonsRef.current = reconciled.sermons;
+          lastPersistedSermonsRef.current = finalSermons;
         }
         safeLocalStorageSetItem(window.localStorage, 'ide_app_active_sermon_id', resolvedActiveId);
       }
@@ -3127,7 +3522,7 @@ function PreacherConsoleApp({
         void saveSnapshotToIndexedDb({
           ...buildCurrentLocalSnapshot(),
           updatedAt: nowMs,
-          sermons: reconciled.sermons,
+          sermons: finalSermons,
           activeSermonId: resolvedActiveId,
         });
       }
@@ -3258,8 +3653,8 @@ function PreacherConsoleApp({
         message: hitQuota
           ? 'Armazenamento na nuvem atingiu temporariamente a cota. Suas alterações seguem salvas neste aparelho.'
           : parts.length > 0
-          ? `Alinhamento concluído (${reconciled.sermons.length} mensagem(ns) unificada(s)): ${parts.join(', ')}.`
-          : `Tudo alinhado! Todas as ${reconciled.sermons.length} mensagem(ns) estão idênticas entre a nuvem e este aparelho.`,
+          ? `Alinhamento concluído (${finalSermons.length} mensagem(ns) unificada(s)): ${parts.join(', ')}.`
+          : `Tudo alinhado! Todas as ${finalSermons.length} mensagem(ns) estão idênticas entre a nuvem e este aparelho.`,
       });
     } catch (err: unknown) {
       setCloudSyncStatus(isFirestoreQuotaPaused() ? 'quota-paused' : 'idle');
@@ -3320,13 +3715,15 @@ function PreacherConsoleApp({
 
   const pendingLocalMp3Uploads = useMemo(
     () =>
-      sermons
-        .filter((s) => s.audioTrack && !s.audioTrack.driveFileId)
-        .map((s) => ({
-          sermonId: s.id,
-          sermonTitle: s.title,
-          fileName: s.audioTrack!.fileName,
-        })),
+      sermons.flatMap((s) =>
+        getSermonAudioTracks(s)
+          .filter((t) => !t.driveFileId)
+          .map((t) => ({
+            sermonId: s.id,
+            sermonTitle: s.title,
+            fileName: t.fileName,
+          }))
+      ),
     [sermons]
   );
 
@@ -3344,13 +3741,16 @@ function PreacherConsoleApp({
     });
   };
 
-  const handleRequestUploadAudioToDrive = (targetSermon: Sermon) => {
-    if (!targetSermon.audioTrack) return;
+  const handleRequestUploadAudioToDrive = (targetSermon: Sermon, trackIndex = 0) => {
+    const tracks = getSermonAudioTracks(targetSermon);
+    const targetTrack = tracks[trackIndex] ?? tracks[0];
+    if (!targetTrack) return;
     setPendingDriveConfirmAction({
       type: 'upload-audio',
       sermonId: targetSermon.id,
       sermonTitle: targetSermon.title,
-      fileName: targetSermon.audioTrack.fileName,
+      fileName: targetTrack.fileName,
+      trackIndex: tracks[trackIndex] ? trackIndex : 0,
     });
   };
 
@@ -3397,10 +3797,18 @@ function PreacherConsoleApp({
     try {
       if (action.type === 'upload-audio') {
         const target = sermons.find((s) => s.id === action.sermonId);
-        if (!target?.audioTrack) {
+        const targetTracks = getSermonAudioTracks(target);
+        const idx =
+          typeof action.trackIndex === 'number' &&
+          action.trackIndex >= 0 &&
+          action.trackIndex < targetTracks.length
+            ? action.trackIndex
+            : 0;
+        const targetTrack = targetTracks[idx];
+        if (!target || !targetTrack) {
           throw new Error('Áudio MP3 não encontrado nesta mensagem.');
         }
-        const blob = await resolveBlobForSermonAudio(target.audioTrack);
+        const blob = await resolveBlobForSermonAudio(targetTrack);
         if (!blob) {
           throw new Error(
             'Não foi possível localizar os dados locais deste MP3 para envio. Reanexe o arquivo.'
@@ -3408,54 +3816,63 @@ function PreacherConsoleApp({
         }
         const uploaded = await uploadMp3ToDrive(driveAccessToken, {
           file: blob,
-          fileName: target.audioTrack.fileName,
+          fileName: targetTrack.fileName,
           folderId: driveInspection?.folderId,
           sermonId: target.id,
         });
         await saveAudioBlobLocally({
-          key: target.audioTrack.url,
+          key: targetTrack.url,
           blob,
-          fileName: target.audioTrack.fileName,
+          fileName: targetTrack.fileName,
           mimeType: 'audio/mpeg',
           driveFileId: uploaded.file.id,
           updatedAt: Date.now(),
         });
         commitLocalSermons((prev) =>
-          prev.map((s) =>
-            s.id === target.id && s.audioTrack
-              ? {
-                  ...s,
-                  audioTrack: { ...s.audioTrack, driveFileId: uploaded.file.id },
-                }
-              : s
-          )
+          prev.map((s) => {
+            if (s.id !== target.id) return s;
+            const updatedTracks = updateSermonAudioTrackAt(s, idx, {
+              driveFileId: uploaded.file.id,
+            });
+            return { ...s, ...buildAudioFieldsUpdate(updatedTracks) };
+          })
         );
         await refreshDriveInspection(driveAccessToken);
         setDriveFeedback({
           type: 'success',
-          message: `MP3 "${target.audioTrack.fileName}" salvo no Google Drive com sucesso.`,
+          message: `MP3 "${targetTrack.fileName}" salvo no Google Drive com sucesso.`,
         });
       } else if (action.type === 'upload-backup') {
         let updatedSermons = [...sermons];
         let workingFolderId = driveInspection?.folderId || null;
 
         for (let i = 0; i < updatedSermons.length; i++) {
-          const s = updatedSermons[i];
-          if (s.audioTrack && !s.audioTrack.driveFileId) {
-            const blob = await resolveBlobForSermonAudio(s.audioTrack);
-            if (blob) {
-              const up = await uploadMp3ToDrive(driveAccessToken, {
-                file: blob,
-                fileName: s.audioTrack.fileName,
-                folderId: workingFolderId,
-                sermonId: s.id,
-              });
-              workingFolderId = up.folderId;
-              updatedSermons[i] = {
-                ...s,
-                audioTrack: { ...s.audioTrack, driveFileId: up.file.id },
-              };
+          let s = updatedSermons[i];
+          const tracks = getSermonAudioTracks(s);
+          let sermonTracksChanged = false;
+          const nextTracks = [...tracks];
+
+          for (let tIdx = 0; tIdx < nextTracks.length; tIdx++) {
+            const tr = nextTracks[tIdx];
+            if (!tr.driveFileId) {
+              const blob = await resolveBlobForSermonAudio(tr);
+              if (blob) {
+                const up = await uploadMp3ToDrive(driveAccessToken, {
+                  file: blob,
+                  fileName: tr.fileName,
+                  folderId: workingFolderId,
+                  sermonId: s.id,
+                });
+                workingFolderId = up.folderId;
+                nextTracks[tIdx] = { ...tr, driveFileId: up.file.id };
+                sermonTracksChanged = true;
+              }
             }
+          }
+
+          if (sermonTracksChanged) {
+            s = { ...s, ...buildAudioFieldsUpdate(nextTracks) };
+            updatedSermons[i] = s;
           }
         }
 
@@ -3491,19 +3908,22 @@ function PreacherConsoleApp({
         await deleteDriveFile(driveAccessToken, action.fileId);
         if (!action.isBackupJson) {
           commitLocalSermons((prev) =>
-            prev.map((s) =>
-              s.audioTrack?.driveFileId === action.fileId
-                ? {
-                    ...s,
-                    audioTrack: {
-                      url: s.audioTrack.url,
-                      fileName: s.audioTrack.fileName,
-                      defaultVolume: s.audioTrack.defaultVolume,
-                      loop: s.audioTrack.loop,
-                    },
-                  }
-                : s
-            )
+            prev.map((s) => {
+              const tracks = getSermonAudioTracks(s);
+              if (!tracks.some((t) => t.driveFileId === action.fileId)) return s;
+              const cleanedTracks = tracks.map((t) =>
+                t.driveFileId === action.fileId
+                  ? {
+                      ...(t.id ? { id: t.id } : {}),
+                      url: t.url,
+                      fileName: t.fileName,
+                      defaultVolume: t.defaultVolume,
+                      loop: t.loop,
+                    }
+                  : t
+              );
+              return { ...s, ...buildAudioFieldsUpdate(cleanedTracks) };
+            })
           );
         } else {
           setLastDriveFileId(null);
@@ -3741,12 +4161,12 @@ function PreacherConsoleApp({
     }, 120);
   }, []);
 
-  // If Pulpit Mode is active, render full-screen pulpit focus interface
-  if (isPulpitActive && activeSermon) {
+  // If Pulpit Mode is active, render full-screen pulpit focus interface (pinned against transient sync changes)
+  if (isPulpitActive && effectivePulpitSermon) {
     return (
       <>
         <PulpitView
-          sermon={activeSermon}
+          sermon={effectivePulpitSermon}
           currentTopicIndex={currentTopicIndex}
           onSelectTopicIndex={handleSelectTopicAndClearVerse}
           onExitPulpit={() => {
@@ -3765,6 +4185,7 @@ function PreacherConsoleApp({
           soundEnabled={soundEnabled}
           onToggleSound={() => setSoundEnabled(!soundEnabled)}
           onOpenProjection={() => setIsProjectionOpen(true)}
+          onOpenSlideFullscreen={() => setSlideFullscreenState({ mode: 'live' })}
           onUpdateTopicScripture={handleUpdateTopicScripture}
           bibleVersion={bibleVersion}
           onChangeBibleVersion={handleChangeBibleVersion}
@@ -3795,7 +4216,7 @@ function PreacherConsoleApp({
         <SlideProjectionModal
           isOpen={isProjectionOpen}
           onClose={() => setIsProjectionOpen(false)}
-          sermon={activeSermon}
+          sermon={effectivePulpitSermon}
           currentTopicIndex={currentTopicIndex}
           onSelectTopicIndex={handleSelectTopicAndClearVerse}
           pairingCode={pairingCode}
@@ -3830,6 +4251,7 @@ function PreacherConsoleApp({
           activeFontScale={activeSlideFontScale}
           onAdjustActiveFontScale={handleAdjustActiveFontScale}
           onOpenSlideStyleModal={() => setSlideStyleModalIndex(currentTopicIndex)}
+          onOpenSlideFullscreen={() => setSlideFullscreenState({ mode: 'live' })}
           audioState={projectionAudioState}
           onToggleAudioPlay={handleToggleAudioPlay}
           onAdjustAudioVolume={handleAdjustAudioVolume}
@@ -3844,10 +4266,72 @@ function PreacherConsoleApp({
           onStartCodeTransmission={() => startCodeTransmission()}
           onStopTransmission={stopTransmission}
         />
+        <SlideFullscreenOverlay
+          isOpen={slideFullscreenState !== null}
+          onClose={() => setSlideFullscreenState(null)}
+          sermon={effectivePulpitSermon}
+          currentTopicIndex={resolveSlideOverlayTopicIndex({
+            mode: slideFullscreenState?.mode ?? 'live',
+            liveTopicIndex: currentTopicIndex,
+            previewTopicIndex:
+              slideFullscreenState?.mode === 'preview'
+                ? slideFullscreenState.topicIndex
+                : currentTopicIndex,
+            totalTopics: effectivePulpitSermon.topics.length,
+          })}
+          onSelectTopicIndex={(idx) => {
+            if (slideFullscreenState?.mode === 'preview') {
+              setSlideFullscreenState({ mode: 'preview', topicIndex: idx });
+            } else {
+              handleSelectTopicAndClearVerse(idx);
+            }
+          }}
+          isBlackout={isBlackout}
+          onToggleBlackout={() => setIsBlackout((prev) => !prev)}
+          slideTheme={slideTheme}
+          customVerseSlide={
+            slideFullscreenState?.mode === 'preview' ? null : customVerseSlide
+          }
+          onClearCustomVerseSlide={() => setCustomVerseSlide(null)}
+          versesPerScreen={versesPerScreen}
+          slideFontScale={
+            slideFullscreenState?.mode === 'preview'
+              ? effectivePulpitSermon.topics[slideFullscreenState.topicIndex]?.slide
+                  ?.fontScale ??
+                effectivePulpitSermon.topics[slideFullscreenState.topicIndex]?.fontScale ??
+                1.0
+              : activeSlideFontScale
+          }
+          onAdjustSlideFontScale={(delta) => {
+            if (slideFullscreenState?.mode === 'preview') {
+              const targetIdx = slideFullscreenState.topicIndex;
+              const targetTopic = effectivePulpitSermon.topics[targetIdx];
+              if (!targetTopic) return;
+              const baseScale =
+                targetTopic.slide?.fontScale ?? targetTopic.fontScale ?? 1.0;
+              const next = clampSlideFontScale(baseScale + delta);
+              handleUpdateSermon({
+                ...effectivePulpitSermon,
+                topics: effectivePulpitSermon.topics.map((t, idx) =>
+                  idx === targetIdx
+                    ? {
+                        ...t,
+                        fontScale: next,
+                        ...(t.slide ? { slide: { ...t.slide, fontScale: next } } : {}),
+                      }
+                    : t
+                ),
+              });
+            } else {
+              handleAdjustActiveFontScale(delta);
+            }
+          }}
+          isPreviewOnly={slideFullscreenState?.mode === 'preview'}
+        />
         <PresentationLaunchModal
           isOpen={launchModalState !== null}
           mode={launchModalState?.mode || 'choose'}
-          sermon={launchModalState?.sermon || activeSermon}
+          sermon={launchModalState?.sermon || effectivePulpitSermon}
           conflict={launchModalState?.conflict || null}
           fixedRoomOccupancy={fixedRoomOccupancy}
           allowSkipTelao={false}
@@ -3870,7 +4354,7 @@ function PreacherConsoleApp({
         <SlideStyleModal
           isOpen={slideStyleModalIndex !== null}
           onClose={() => setSlideStyleModalIndex(null)}
-          sermon={activeSermon}
+          sermon={effectivePulpitSermon}
           initialTopicIndex={slideStyleModalIndex ?? currentTopicIndex}
           slideTheme={slideTheme}
           onUpdateSermon={handleUpdateSermon}
@@ -3878,6 +4362,23 @@ function PreacherConsoleApp({
           onAddBackgroundAssets={handleAddBackgroundAssets}
           onRenameBackgroundAsset={handleRenameBackgroundAsset}
           onDeleteBackgroundAsset={handleDeleteBackgroundAsset}
+        />
+        <SwitchMp3ConfirmModal
+          isOpen={pendingTelaoAudioSwitch !== null}
+          currentFileName={pendingTelaoAudioSwitch?.currentFileName || ''}
+          currentSlotLabel={
+            pendingTelaoAudioSwitch
+              ? `Opção ${pendingTelaoAudioSwitch.currentIndex + 1}`
+              : undefined
+          }
+          targetFileName={pendingTelaoAudioSwitch?.targetFileName || ''}
+          targetSlotLabel={
+            pendingTelaoAudioSwitch
+              ? `Opção ${pendingTelaoAudioSwitch.targetIndex + 1}`
+              : undefined
+          }
+          onConfirm={handleConfirmTelaoAudioSwitch}
+          onCancel={() => setPendingTelaoAudioSwitch(null)}
         />
       </>
     );
@@ -4108,6 +4609,9 @@ function PreacherConsoleApp({
             onOpenFlourish={() => setIsFlourishOpen(true)}
             onOpenImport={() => setIsImportOpen(true)}
             onOpenProjection={() => setIsProjectionOpen(true)}
+            onOpenSlideFullscreen={(topicIndex) =>
+              setSlideFullscreenState({ mode: 'preview', topicIndex })
+            }
             onOpenAiPresentationWizard={openAiWizard}
             onOpenBibleForTopic={handleOpenBibleForTopic}
             onUpdateFolderHeader={setFolderHeader}
@@ -4651,6 +5155,19 @@ function PreacherConsoleApp({
                       <span>{isBlackout ? 'Restaurar' : 'Blackout'}</span>
                     </button>
 
+                    {activeSermon && (
+                      <button
+                        type="button"
+                        data-testid="telao-slide-fullscreen-btn"
+                        onClick={() => setSlideFullscreenState({ mode: 'live' })}
+                        aria-label="Abrir slide atual em tela cheia"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/50 bg-[#FDF8EC] dark:bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-[#9C6F00] dark:text-amber-200 hover:bg-[#F5B700]/20 transition-colors"
+                      >
+                        <Maximize2 className="w-3.5 h-3.5" />
+                        <span>Tela cheia</span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => openAiWizard('active-sermon')}
@@ -4675,83 +5192,158 @@ function PreacherConsoleApp({
                   </div>
                 </div>
 
-                {/* Compact Audio Bar (MP3) */}
+                {/* Compact Audio Bar (MP3 - up to 3 options, 1 playing at a time) */}
                 <div
                   data-testid="projection-tab-audio-bar"
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/70 px-3.5 py-2 text-xs"
+                  className="space-y-2 rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/70 px-3.5 py-2.5 text-xs"
                 >
                   {projectionAudioState ? (
                     <>
-                      <div className="flex flex-wrap items-center gap-2 min-w-0">
-                        <button
-                          type="button"
-                          onClick={handleToggleAudioPlay}
-                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-bold transition-colors ${
-                            projectionAudioState.isPlaying
-                              ? 'bg-emerald-600 text-white hover:bg-emerald-500'
-                              : 'bg-[#F5B700] text-stone-950 hover:bg-[#E5A900]'
-                          }`}
-                        >
-                          {projectionAudioState.isPlaying ? (
-                            <Pause className="w-3.5 h-3.5 fill-current" />
-                          ) : (
-                            <Play className="w-3.5 h-3.5 fill-current" />
+                      {activeSermonTracks.length > 1 && (
+                        <div className="flex flex-wrap items-center gap-1.5 pb-1.5 border-b border-[#E5E0D5] dark:border-slate-800">
+                          {activeSermonTracks.map((track, idx) => {
+                            const activeIdx = findAudioTrackIndex(
+                              activeSermonTracks,
+                              projectionAudioState.url
+                            );
+                            const isSelected = idx === activeIdx;
+                            const isThisPlaying = isSelected && projectionAudioState.isPlaying;
+                            return (
+                              <button
+                                key={`${track.id || track.url}-${idx}`}
+                                type="button"
+                                data-testid={`projection-tab-audio-slot-${idx}`}
+                                onClick={() => handleToggleAudioPlay(idx)}
+                                title={track.fileName}
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition-colors max-w-[200px] ${
+                                  isThisPlaying
+                                    ? 'border-emerald-600 bg-emerald-600 text-white'
+                                    : isSelected
+                                    ? 'border-[#D99B00] bg-white dark:bg-amber-500/20 text-[#8C5B00] dark:text-amber-200'
+                                    : 'border-[#E5E0D5] dark:border-slate-700 bg-white/80 dark:bg-slate-800 text-stone-700 dark:text-slate-300'
+                                }`}
+                              >
+                                {isThisPlaying ? (
+                                  <Pause className="w-3 h-3 fill-current shrink-0" />
+                                ) : (
+                                  <Play className="w-3 h-3 fill-current shrink-0" />
+                                )}
+                                <span className="truncate">
+                                  Opção {idx + 1}: {track.fileName}
+                                </span>
+                              </button>
+                            );
+                          })}
+                          {activeSermonTracks.length < MAX_MP3_TRACKS_PER_SERMON && (
+                            <label className="inline-flex items-center gap-1 rounded-lg border border-dashed border-stone-300 dark:border-slate-600 hover:border-[#F5B700] px-2.5 py-1 text-[11px] font-semibold text-stone-600 dark:text-slate-300 cursor-pointer">
+                              <Plus className="w-3 h-3" />
+                              <span>
+                                + MP3 ({activeSermonTracks.length}/{MAX_MP3_TRACKS_PER_SERMON})
+                              </span>
+                              <input
+                                type="file"
+                                accept="audio/mpeg,audio/mp3,audio/*"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  e.target.value = '';
+                                  if (f) handleQuickUploadPresentationAudio(f);
+                                }}
+                              />
+                            </label>
                           )}
-                          <span>
-                            {projectionAudioState.isPlaying ? 'Pausar MP3' : 'Tocar MP3'}
-                          </span>
-                        </button>
-                        <Music className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
-                        <span className="font-semibold text-stone-800 dark:text-slate-100 truncate max-w-[180px]">
-                          {projectionAudioState.fileName}
-                        </span>
-                      </div>
+                        </div>
+                      )}
 
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={handleToggleAudioLoop}
-                          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold ${
-                            projectionAudioState.loop
-                              ? 'border-amber-500/50 bg-amber-500/15 text-[#9C6F00] dark:text-amber-300'
-                              : 'border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-stone-600 dark:text-slate-300'
-                          }`}
-                        >
-                          <Repeat className="w-3 h-3" />
-                          <span>{projectionAudioState.loop ? 'Loop' : '1x'}</span>
-                        </button>
-
-                        <div className="flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-0.5">
-                          <Volume2 className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
                           <button
                             type="button"
-                            onClick={() => handleAdjustAudioVolume(-0.1)}
-                            className="p-0.5 rounded hover:bg-stone-100 dark:hover:bg-slate-700"
-                            aria-label="Diminuir volume do MP3"
+                            onClick={() => handleToggleAudioPlay()}
+                            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-bold transition-colors ${
+                              projectionAudioState.isPlaying
+                                ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                                : 'bg-[#F5B700] text-stone-950 hover:bg-[#E5A900]'
+                            }`}
                           >
-                            <Minus className="w-3 h-3" />
+                            {projectionAudioState.isPlaying ? (
+                              <Pause className="w-3.5 h-3.5 fill-current" />
+                            ) : (
+                              <Play className="w-3.5 h-3.5 fill-current" />
+                            )}
+                            <span>
+                              {projectionAudioState.isPlaying ? 'Pausar MP3' : 'Tocar MP3'}
+                            </span>
                           </button>
-                          <input
-                            type="range"
-                            min={0}
-                            max={100}
-                            step={5}
-                            aria-label="Controle de volume MP3 no Telão"
-                            value={Math.round(clampAudioVolume(projectionAudioState.volume) * 100)}
-                            onChange={(e) => handleSetAudioVolume(Number(e.target.value) / 100)}
-                            className="w-20 accent-[#F5B700] cursor-pointer"
-                          />
+                          <Music className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
+                          <span className="font-semibold text-stone-800 dark:text-slate-100 truncate max-w-[180px]">
+                            {projectionAudioState.fileName}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {activeSermonTracks.length === 1 &&
+                            activeSermonTracks.length < MAX_MP3_TRACKS_PER_SERMON && (
+                              <label className="inline-flex items-center gap-1 rounded-lg border border-dashed border-stone-300 dark:border-slate-600 hover:border-[#F5B700] px-2 py-1 text-[11px] font-semibold text-stone-600 dark:text-slate-300 cursor-pointer">
+                                <Plus className="w-3 h-3" />
+                                <span>+ MP3 (1/{MAX_MP3_TRACKS_PER_SERMON})</span>
+                                <input
+                                  type="file"
+                                  accept="audio/mpeg,audio/mp3,audio/*"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0];
+                                    e.target.value = '';
+                                    if (f) handleQuickUploadPresentationAudio(f);
+                                  }}
+                                />
+                              </label>
+                            )}
                           <button
                             type="button"
-                            onClick={() => handleAdjustAudioVolume(0.1)}
-                            className="p-0.5 rounded hover:bg-stone-100 dark:hover:bg-slate-700"
-                            aria-label="Aumentar volume do MP3"
+                            onClick={handleToggleAudioLoop}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold ${
+                              projectionAudioState.loop
+                                ? 'border-amber-500/50 bg-amber-500/15 text-[#9C6F00] dark:text-amber-300'
+                                : 'border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 text-stone-600 dark:text-slate-300'
+                            }`}
                           >
-                            <Plus className="w-3 h-3" />
+                            <Repeat className="w-3 h-3" />
+                            <span>{projectionAudioState.loop ? 'Loop' : '1x'}</span>
                           </button>
-                          <span className="font-mono text-[11px] font-bold text-[#9C6F00] dark:text-[#F5B700] min-w-[34px] text-right tabular-nums">
-                            {formatAudioVolumePercent(projectionAudioState.volume)}
-                          </span>
+
+                          <div className="flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-0.5">
+                            <Volume2 className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
+                            <button
+                              type="button"
+                              onClick={() => handleAdjustAudioVolume(-0.1)}
+                              className="p-0.5 rounded hover:bg-stone-100 dark:hover:bg-slate-700"
+                              aria-label="Diminuir volume do MP3"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <input
+                              type="range"
+                              min={0}
+                              max={100}
+                              step={5}
+                              aria-label="Controle de volume MP3 no Telão"
+                              value={Math.round(clampAudioVolume(projectionAudioState.volume) * 100)}
+                              onChange={(e) => handleSetAudioVolume(Number(e.target.value) / 100)}
+                              className="w-20 accent-[#F5B700] cursor-pointer"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleAdjustAudioVolume(0.1)}
+                              className="p-0.5 rounded hover:bg-stone-100 dark:hover:bg-slate-700"
+                              aria-label="Aumentar volume do MP3"
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                            <span className="font-mono text-[11px] font-bold text-[#9C6F00] dark:text-[#F5B700] min-w-[34px] text-right tabular-nums">
+                              {formatAudioVolumePercent(projectionAudioState.volume)}
+                            </span>
+                          </div>
                         </div>
                       </div>
                     </>
@@ -4766,12 +5358,13 @@ function PreacherConsoleApp({
                           className="hidden"
                           onChange={(e) => {
                             const f = e.target.files?.[0];
+                            e.target.value = '';
                             if (f) handleQuickUploadPresentationAudio(f);
                           }}
                         />
                       </label>
                       <span className="text-[11px] text-stone-500 dark:text-slate-400">
-                        Toca no telão mantendo o slide atual
+                        Até 3 MP3 · toca 1 por vez mantendo o slide
                       </span>
                     </div>
                   )}
@@ -4907,6 +5500,36 @@ function PreacherConsoleApp({
                             <span
                               role="button"
                               tabIndex={0}
+                              data-testid={`telao-card-fullscreen-btn-${idx}`}
+                              aria-label={`Abrir slide ${idx + 1} em tela cheia`}
+                              title="Abrir este slide em tela cheia"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSlideFullscreenState(
+                                  isActiveSlide
+                                    ? { mode: 'live' }
+                                    : { mode: 'preview', topicIndex: idx }
+                                );
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setSlideFullscreenState(
+                                    isActiveSlide
+                                      ? { mode: 'live' }
+                                      : { mode: 'preview', topicIndex: idx }
+                                  );
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-800 px-2 py-0.5 text-[11px] font-semibold text-stone-600 dark:text-slate-200 hover:border-[#F5B700]"
+                            >
+                              <Maximize2 className="w-3 h-3" />
+                              <span className="sr-only sm:not-sr-only">Tela cheia</span>
+                            </span>
+                            <span
+                              role="button"
+                              tabIndex={0}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setSlideStyleModalIndex(idx);
@@ -5033,6 +5656,12 @@ function PreacherConsoleApp({
             onOpenImport={() => setIsImportOpen(true)}
             onOpenFlourish={() => setIsFlourishOpen(true)}
             onRequestCloseApp={() => setIsExitConfirmOpen(true)}
+            recoveryVaultEntries={recoveryVault}
+            safetySnapshots={safetySnapshots}
+            onRestoreVaultEntry={handleRestoreVaultEntry}
+            onDeleteVaultEntry={handleDeleteVaultEntry}
+            onRestoreSafetySnapshot={handleRestoreSafetySnapshot}
+            onCreateManualSafetySnapshot={handleCreateManualSafetySnapshot}
           />
         )}
       </main>
@@ -5076,6 +5705,7 @@ function PreacherConsoleApp({
         activeFontScale={activeSlideFontScale}
         onAdjustActiveFontScale={handleAdjustActiveFontScale}
         onOpenSlideStyleModal={() => setSlideStyleModalIndex(currentTopicIndex)}
+        onOpenSlideFullscreen={() => setSlideFullscreenState({ mode: 'live' })}
         audioState={projectionAudioState}
         onToggleAudioPlay={handleToggleAudioPlay}
         onAdjustAudioVolume={handleAdjustAudioVolume}
@@ -5089,6 +5719,68 @@ function PreacherConsoleApp({
         }
         onStartCodeTransmission={() => startCodeTransmission()}
         onStopTransmission={stopTransmission}
+      />
+
+      <SlideFullscreenOverlay
+        isOpen={slideFullscreenState !== null && Boolean(activeSermon)}
+        onClose={() => setSlideFullscreenState(null)}
+        sermon={activeSermon || EMPTY_PROJECTION_SERMON}
+        currentTopicIndex={resolveSlideOverlayTopicIndex({
+          mode: slideFullscreenState?.mode ?? 'live',
+          liveTopicIndex: currentTopicIndex,
+          previewTopicIndex:
+            slideFullscreenState?.mode === 'preview'
+              ? slideFullscreenState.topicIndex
+              : currentTopicIndex,
+          totalTopics: (activeSermon || EMPTY_PROJECTION_SERMON).topics.length,
+        })}
+        onSelectTopicIndex={(idx) => {
+          if (slideFullscreenState?.mode === 'preview') {
+            setSlideFullscreenState({ mode: 'preview', topicIndex: idx });
+          } else {
+            handleSelectTopicAndClearVerse(idx);
+          }
+        }}
+        isBlackout={isBlackout}
+        onToggleBlackout={() => setIsBlackout((prev) => !prev)}
+        slideTheme={slideTheme}
+        customVerseSlide={
+          slideFullscreenState?.mode === 'preview' ? null : customVerseSlide
+        }
+        onClearCustomVerseSlide={() => setCustomVerseSlide(null)}
+        versesPerScreen={versesPerScreen}
+        slideFontScale={
+          slideFullscreenState?.mode === 'preview'
+            ? activeSermon?.topics[slideFullscreenState.topicIndex]?.slide?.fontScale ??
+              activeSermon?.topics[slideFullscreenState.topicIndex]?.fontScale ??
+              1.0
+            : activeSlideFontScale
+        }
+        onAdjustSlideFontScale={(delta) => {
+          if (slideFullscreenState?.mode === 'preview' && activeSermon) {
+            const targetIdx = slideFullscreenState.topicIndex;
+            const targetTopic = activeSermon.topics[targetIdx];
+            if (!targetTopic) return;
+            const baseScale =
+              targetTopic.slide?.fontScale ?? targetTopic.fontScale ?? 1.0;
+            const next = clampSlideFontScale(baseScale + delta);
+            handleUpdateSermon({
+              ...activeSermon,
+              topics: activeSermon.topics.map((t, idx) =>
+                idx === targetIdx
+                  ? {
+                      ...t,
+                      fontScale: next,
+                      ...(t.slide ? { slide: { ...t.slide, fontScale: next } } : {}),
+                    }
+                  : t
+              ),
+            });
+          } else {
+            handleAdjustActiveFontScale(delta);
+          }
+        }}
+        isPreviewOnly={slideFullscreenState?.mode === 'preview'}
       />
 
       <PresentationLaunchModal
@@ -5384,6 +6076,25 @@ function PreacherConsoleApp({
           armSingleHistoryGuard();
         }}
         onConfirmExit={handleConfirmExitApp}
+      />
+
+      <SwitchMp3ConfirmModal
+        isOpen={pendingTelaoAudioSwitch !== null}
+        currentFileName={pendingTelaoAudioSwitch?.currentFileName || ''}
+        currentSlotLabel={
+          pendingTelaoAudioSwitch
+            ? `Opção ${pendingTelaoAudioSwitch.currentIndex + 1}`
+            : undefined
+        }
+        targetFileName={pendingTelaoAudioSwitch?.targetFileName || ''}
+        targetSlotLabel={
+          pendingTelaoAudioSwitch
+            ? `Opção ${pendingTelaoAudioSwitch.targetIndex + 1}`
+            : undefined
+        }
+        onConfirm={handleConfirmTelaoAudioSwitch}
+        onCancel={() => setPendingTelaoAudioSwitch(null)}
+        isDark={uiTheme === 'dark'}
       />
 
       {exitFallbackNotice && (

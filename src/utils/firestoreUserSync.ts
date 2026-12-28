@@ -61,9 +61,30 @@ export interface FirestoreWriteResult {
 }
 
 const knownCloudDocPaths = new Set<string>();
+const pendingDocWriteQueues = new Map<string, Promise<unknown>>();
+
+function enqueueDocWrite<T>(docPath: string, task: () => Promise<T>): Promise<T> {
+  const prev = pendingDocWriteQueues.get(docPath) || Promise.resolve();
+  const next = prev.catch(() => undefined).then(task);
+  const cleanup = next.then(
+    () => {
+      if (pendingDocWriteQueues.get(docPath) === cleanup) {
+        pendingDocWriteQueues.delete(docPath);
+      }
+    },
+    () => {
+      if (pendingDocWriteQueues.get(docPath) === cleanup) {
+        pendingDocWriteQueues.delete(docPath);
+      }
+    }
+  );
+  pendingDocWriteQueues.set(docPath, cleanup);
+  return next;
+}
 
 export function clearKnownCloudSyncCache(): void {
   knownCloudDocPaths.clear();
+  pendingDocWriteQueues.clear();
 }
 
 function isNotFoundFirestoreError(err: unknown): boolean {
@@ -309,66 +330,74 @@ export async function pushSermonToFirestore(
   const uid = sanitizeId(uidRaw, 'user');
   const sermonId = sanitizeId(sermon.id, 'sermon');
   const docPath = `users/${uid}/sermons/${sermonId}`;
-  const ref = doc(db, 'users', uid, 'sermons', sermonId);
 
-  const fullSanitized = fitSermonPayloadToFirestoreLimit(
-    sanitizeSermonForFirestore(sermon, uid, {
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    })
-  );
+  return enqueueDocWrite(docPath, async () => {
+    if (isFirestoreQuotaPaused()) return { ok: false, quotaPaused: true };
+    const ref = doc(db, 'users', uid, 'sermons', sermonId);
 
-  try {
-    if (knownCloudDocPaths.has(docPath)) {
-      try {
-        await updateDoc(ref, extractMutableSermonUpdateFields(fullSanitized));
-        return { ok: true };
-      } catch (updateErr) {
-        if (!isNotFoundFirestoreError(updateErr) && !isPermissionDeniedError(updateErr)) {
-          throw updateErr;
+    const fullSanitized = fitSermonPayloadToFirestoreLimit(
+      sanitizeSermonForFirestore(sermon, uid, {
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    try {
+      if (knownCloudDocPaths.has(docPath)) {
+        try {
+          await updateDoc(ref, extractMutableSermonUpdateFields(fullSanitized));
+          return { ok: true };
+        } catch (updateErr) {
+          if (!isNotFoundFirestoreError(updateErr) && !isPermissionDeniedError(updateErr)) {
+            throw updateErr;
+          }
+          knownCloudDocPaths.delete(docPath);
         }
-        knownCloudDocPaths.delete(docPath);
       }
-    }
 
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
-      const existingData = existing.data() as Record<string, unknown> | undefined;
-      if (existingData && !isLegacyOrInvalidFirestoreSermonDoc(existingData, uid, sermonId)) {
-        const preservedDateCreated =
-          typeof existingData.dateCreated === 'string' && existingData.dateCreated.length <= 40
-            ? existingData.dateCreated
+      const existing = await getDoc(ref);
+      if (existing.exists()) {
+        const existingData = existing.data() as Record<string, unknown> | undefined;
+        if (existingData && !isLegacyOrInvalidFirestoreSermonDoc(existingData, uid, sermonId)) {
+          const hasExactExistingDateCreated =
+            typeof existingData.dateCreated === 'string' && existingData.dateCreated.length <= 40;
+          const preservedDateCreated = hasExactExistingDateCreated
+            ? (existingData.dateCreated as string)
             : sermon.createdAt;
-        const payload = fitSermonPayloadToFirestoreLimit(
-          sanitizeSermonForFirestore(
-            { ...sermon, createdAt: preservedDateCreated },
-            uid,
-            {
-              createdAt: existingData.createdAt,
-              updatedAt: serverTimestamp(),
-            }
-          )
-        );
-        await setDoc(ref, payload);
-        knownCloudDocPaths.add(docPath);
-        return { ok: true };
+          const payload = fitSermonPayloadToFirestoreLimit(
+            sanitizeSermonForFirestore(
+              { ...sermon, createdAt: preservedDateCreated },
+              uid,
+              {
+                createdAt: existingData.createdAt,
+                updatedAt: serverTimestamp(),
+              }
+            )
+          );
+          if (hasExactExistingDateCreated) {
+            payload.dateCreated = existingData.dateCreated;
+          }
+          await setDoc(ref, payload);
+          knownCloudDocPaths.add(docPath);
+          return { ok: true };
+        }
+
+        // Legacy or malformed existing doc cannot satisfy update diff/immutable rules cleanly:
+        // delete & recreate atomically when permitted.
+        try {
+          await deleteDoc(ref);
+        } catch {
+          // Ignore delete failure and attempt safe setDoc fallback below
+        }
       }
 
-      // Legacy or malformed existing doc cannot satisfy update diff/immutable rules cleanly:
-      // delete & recreate atomically when permitted, preserving valid createdAt timestamp if any.
-      try {
-        await deleteDoc(ref);
-      } catch {
-        // Ignore delete failure and attempt safe setDoc fallback below
-      }
+      await setDoc(ref, fullSanitized);
+      knownCloudDocPaths.add(docPath);
+      return { ok: true };
+    } catch (err) {
+      return handleFirestoreSyncFailure(err, OperationType.WRITE, docPath);
     }
-
-    await setDoc(ref, fullSanitized);
-    knownCloudDocPaths.add(docPath);
-    return { ok: true };
-  } catch (err) {
-    return handleFirestoreSyncFailure(err, OperationType.WRITE, docPath);
-  }
+  });
 }
 
 export async function deleteSermonFromFirestore(
@@ -379,17 +408,19 @@ export async function deleteSermonFromFirestore(
   const uid = sanitizeId(uidRaw, 'user');
   const sermonId = sanitizeId(sermonIdRaw, 'sermon');
   const docPath = `users/${uid}/sermons/${sermonId}`;
-  try {
-    await deleteDoc(doc(db, 'users', uid, 'sermons', sermonId));
-    knownCloudDocPaths.delete(docPath);
-    return { ok: true };
-  } catch (err) {
-    if (isNotFoundFirestoreError(err)) {
+  return enqueueDocWrite(docPath, async () => {
+    try {
+      await deleteDoc(doc(db, 'users', uid, 'sermons', sermonId));
       knownCloudDocPaths.delete(docPath);
       return { ok: true };
+    } catch (err) {
+      if (isNotFoundFirestoreError(err)) {
+        knownCloudDocPaths.delete(docPath);
+        return { ok: true };
+      }
+      return handleFirestoreSyncFailure(err, OperationType.DELETE, docPath);
     }
-    return handleFirestoreSyncFailure(err, OperationType.DELETE, docPath);
-  }
+  });
 }
 
 export async function pushPreferencesToFirestore(
@@ -408,49 +439,53 @@ export async function pushPreferencesToFirestore(
   if (isFirestoreQuotaPaused()) return { ok: false, quotaPaused: true };
   const uid = sanitizeId(uidRaw, 'user');
   const docPath = `users/${uid}/preferences/settings`;
-  const ref = doc(db, 'users', uid, 'preferences', 'settings');
 
-  const fullSanitized = sanitizePreferencesForFirestore(prefs, uid, {
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  return enqueueDocWrite(docPath, async () => {
+    if (isFirestoreQuotaPaused()) return { ok: false, quotaPaused: true };
+    const ref = doc(db, 'users', uid, 'preferences', 'settings');
 
-  try {
-    if (knownCloudDocPaths.has(docPath)) {
-      try {
-        await updateDoc(ref, extractMutablePreferenceUpdateFields(fullSanitized));
-        return { ok: true };
-      } catch (updateErr) {
-        if (!isNotFoundFirestoreError(updateErr) && !isPermissionDeniedError(updateErr)) {
-          throw updateErr;
+    const fullSanitized = sanitizePreferencesForFirestore(prefs, uid, {
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    try {
+      if (knownCloudDocPaths.has(docPath)) {
+        try {
+          await updateDoc(ref, extractMutablePreferenceUpdateFields(fullSanitized));
+          return { ok: true };
+        } catch (updateErr) {
+          if (!isNotFoundFirestoreError(updateErr) && !isPermissionDeniedError(updateErr)) {
+            throw updateErr;
+          }
+          knownCloudDocPaths.delete(docPath);
         }
-        knownCloudDocPaths.delete(docPath);
       }
-    }
 
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
-      const existingData = existing.data() as Record<string, unknown> | undefined;
-      if (existingData && !isLegacyOrInvalidFirestorePrefDoc(existingData, uid)) {
-        const payload = sanitizePreferencesForFirestore(prefs, uid, {
-          createdAt: existingData.createdAt,
-          updatedAt: serverTimestamp(),
-        });
-        await setDoc(ref, payload);
-        knownCloudDocPaths.add(docPath);
-        return { ok: true };
+      const existing = await getDoc(ref);
+      if (existing.exists()) {
+        const existingData = existing.data() as Record<string, unknown> | undefined;
+        if (existingData && !isLegacyOrInvalidFirestorePrefDoc(existingData, uid)) {
+          const payload = sanitizePreferencesForFirestore(prefs, uid, {
+            createdAt: existingData.createdAt,
+            updatedAt: serverTimestamp(),
+          });
+          await setDoc(ref, payload);
+          knownCloudDocPaths.add(docPath);
+          return { ok: true };
+        }
+        try {
+          await deleteDoc(ref);
+        } catch {}
       }
-      try {
-        await deleteDoc(ref);
-      } catch {}
-    }
 
-    await setDoc(ref, fullSanitized);
-    knownCloudDocPaths.add(docPath);
-    return { ok: true };
-  } catch (err) {
-    return handleFirestoreSyncFailure(err, OperationType.WRITE, docPath);
-  }
+      await setDoc(ref, fullSanitized);
+      knownCloudDocPaths.add(docPath);
+      return { ok: true };
+    } catch (err) {
+      return handleFirestoreSyncFailure(err, OperationType.WRITE, docPath);
+    }
+  });
 }
 
 export async function pushEventToFirestore(
@@ -461,51 +496,55 @@ export async function pushEventToFirestore(
   const uid = sanitizeId(uidRaw, 'user');
   const eventId = sanitizeId(ev.id, 'event');
   const docPath = `users/${uid}/scheduleEvents/${eventId}`;
-  const ref = doc(db, 'users', uid, 'scheduleEvents', eventId);
 
-  const fullSanitized = sanitizeScheduleEventForFirestore(ev, uid, {
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  return enqueueDocWrite(docPath, async () => {
+    if (isFirestoreQuotaPaused()) return { ok: false, quotaPaused: true };
+    const ref = doc(db, 'users', uid, 'scheduleEvents', eventId);
 
-  try {
-    if (knownCloudDocPaths.has(docPath)) {
-      try {
-        await updateDoc(ref, extractMutableEventUpdateFields(fullSanitized));
-        return { ok: true };
-      } catch (updateErr) {
-        if (!isNotFoundFirestoreError(updateErr) && !isPermissionDeniedError(updateErr)) {
-          throw updateErr;
+    const fullSanitized = sanitizeScheduleEventForFirestore(ev, uid, {
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    try {
+      if (knownCloudDocPaths.has(docPath)) {
+        try {
+          await updateDoc(ref, extractMutableEventUpdateFields(fullSanitized));
+          return { ok: true };
+        } catch (updateErr) {
+          if (!isNotFoundFirestoreError(updateErr) && !isPermissionDeniedError(updateErr)) {
+            throw updateErr;
+          }
+          knownCloudDocPaths.delete(docPath);
         }
-        knownCloudDocPaths.delete(docPath);
       }
-    }
 
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
-      const existingData = existing.data() as Record<string, unknown> | undefined;
-      if (existingData && !isLegacyOrInvalidFirestoreEventDoc(existingData, uid, eventId)) {
-        await setDoc(
-          ref,
-          sanitizeScheduleEventForFirestore(ev, uid, {
-            createdAt: existingData.createdAt,
-            updatedAt: serverTimestamp(),
-          })
-        );
-        knownCloudDocPaths.add(docPath);
-        return { ok: true };
+      const existing = await getDoc(ref);
+      if (existing.exists()) {
+        const existingData = existing.data() as Record<string, unknown> | undefined;
+        if (existingData && !isLegacyOrInvalidFirestoreEventDoc(existingData, uid, eventId)) {
+          await setDoc(
+            ref,
+            sanitizeScheduleEventForFirestore(ev, uid, {
+              createdAt: existingData.createdAt,
+              updatedAt: serverTimestamp(),
+            })
+          );
+          knownCloudDocPaths.add(docPath);
+          return { ok: true };
+        }
+        try {
+          await deleteDoc(ref);
+        } catch {}
       }
-      try {
-        await deleteDoc(ref);
-      } catch {}
-    }
 
-    await setDoc(ref, fullSanitized);
-    knownCloudDocPaths.add(docPath);
-    return { ok: true };
-  } catch (err) {
-    return handleFirestoreSyncFailure(err, OperationType.WRITE, docPath);
-  }
+      await setDoc(ref, fullSanitized);
+      knownCloudDocPaths.add(docPath);
+      return { ok: true };
+    } catch (err) {
+      return handleFirestoreSyncFailure(err, OperationType.WRITE, docPath);
+    }
+  });
 }
 
 export async function pushBackgroundToFirestore(
@@ -516,43 +555,47 @@ export async function pushBackgroundToFirestore(
   const uid = sanitizeId(uidRaw, 'user');
   const bgId = sanitizeId(bg.id, 'bg');
   const docPath = `users/${uid}/backgrounds/${bgId}`;
-  const ref = doc(db, 'users', uid, 'backgrounds', bgId);
 
-  const fullSanitized = sanitizeSlideBackgroundForFirestore(bg, uid, {
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
+  return enqueueDocWrite(docPath, async () => {
+    if (isFirestoreQuotaPaused()) return { ok: false, quotaPaused: true };
+    const ref = doc(db, 'users', uid, 'backgrounds', bgId);
 
-  try {
-    if (knownCloudDocPaths.has(docPath)) {
-      try {
-        await updateDoc(ref, extractMutableBackgroundUpdateFields(fullSanitized));
-        return { ok: true };
-      } catch (updateErr) {
-        if (!isNotFoundFirestoreError(updateErr) && !isPermissionDeniedError(updateErr)) {
-          throw updateErr;
+    const fullSanitized = sanitizeSlideBackgroundForFirestore(bg, uid, {
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    try {
+      if (knownCloudDocPaths.has(docPath)) {
+        try {
+          await updateDoc(ref, extractMutableBackgroundUpdateFields(fullSanitized));
+          return { ok: true };
+        } catch (updateErr) {
+          if (!isNotFoundFirestoreError(updateErr) && !isPermissionDeniedError(updateErr)) {
+            throw updateErr;
+          }
+          knownCloudDocPaths.delete(docPath);
         }
-        knownCloudDocPaths.delete(docPath);
       }
-    }
 
-    const existing = await getDoc(ref);
-    const createdAtValue =
-      existing.exists() && isFirestoreTimestampValue(existing.data()?.createdAt)
-        ? existing.data().createdAt
-        : serverTimestamp();
-    await setDoc(
-      ref,
-      sanitizeSlideBackgroundForFirestore(bg, uid, {
-        createdAt: createdAtValue,
-        updatedAt: serverTimestamp(),
-      })
-    );
-    knownCloudDocPaths.add(docPath);
-    return { ok: true };
-  } catch (err) {
-    return handleFirestoreSyncFailure(err, OperationType.WRITE, docPath);
-  }
+      const existing = await getDoc(ref);
+      const createdAtValue =
+        existing.exists() && isFirestoreTimestampValue(existing.data()?.createdAt)
+          ? existing.data().createdAt
+          : serverTimestamp();
+      await setDoc(
+        ref,
+        sanitizeSlideBackgroundForFirestore(bg, uid, {
+          createdAt: createdAtValue,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      knownCloudDocPaths.add(docPath);
+      return { ok: true };
+    } catch (err) {
+      return handleFirestoreSyncFailure(err, OperationType.WRITE, docPath);
+    }
+  });
 }
 
 export async function deleteEventFromFirestore(uidRaw: string, eventIdRaw: string): Promise<void> {
@@ -560,12 +603,14 @@ export async function deleteEventFromFirestore(uidRaw: string, eventIdRaw: strin
   const uid = sanitizeId(uidRaw, 'user');
   const eventId = sanitizeId(eventIdRaw, 'event');
   const docPath = `users/${uid}/scheduleEvents/${eventId}`;
-  try {
-    await deleteDoc(doc(db, 'users', uid, 'scheduleEvents', eventId));
-    knownCloudDocPaths.delete(docPath);
-  } catch (err) {
-    handleFirestoreSyncFailure(err, OperationType.DELETE, docPath);
-  }
+  await enqueueDocWrite(docPath, async () => {
+    try {
+      await deleteDoc(doc(db, 'users', uid, 'scheduleEvents', eventId));
+      knownCloudDocPaths.delete(docPath);
+    } catch (err) {
+      handleFirestoreSyncFailure(err, OperationType.DELETE, docPath);
+    }
+  });
 }
 
 export async function deleteBackgroundFromFirestore(uidRaw: string, bgIdRaw: string): Promise<void> {
@@ -573,12 +618,14 @@ export async function deleteBackgroundFromFirestore(uidRaw: string, bgIdRaw: str
   const uid = sanitizeId(uidRaw, 'user');
   const bgId = sanitizeId(bgIdRaw, 'bg');
   const docPath = `users/${uid}/backgrounds/${bgId}`;
-  try {
-    await deleteDoc(doc(db, 'users', uid, 'backgrounds', bgId));
-    knownCloudDocPaths.delete(docPath);
-  } catch (err) {
-    handleFirestoreSyncFailure(err, OperationType.DELETE, docPath);
-  }
+  await enqueueDocWrite(docPath, async () => {
+    try {
+      await deleteDoc(doc(db, 'users', uid, 'backgrounds', bgId));
+      knownCloudDocPaths.delete(docPath);
+    } catch (err) {
+      handleFirestoreSyncFailure(err, OperationType.DELETE, docPath);
+    }
+  });
 }
 
 export interface UserSermonsSnapshotPayload {

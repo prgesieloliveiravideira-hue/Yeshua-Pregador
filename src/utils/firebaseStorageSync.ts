@@ -167,11 +167,57 @@ export function validateStorageUploadFile(
   return { ok: true, category: resolvedCategory };
 }
 
+let sessionStorageUnavailableFlag = false;
+
+const UNAVAILABLE_STORAGE_CODES = new Set([
+  'storage/unknown',
+  'storage/bucket-not-found',
+  'storage/project-not-found',
+  'storage/unauthorized',
+]);
+
+function extractStorageErrorCode(err: unknown): string {
+  if (err && typeof err === 'object' && 'code' in err) {
+    const code = String((err as { code?: unknown }).code || '').trim();
+    if (code) return code;
+  }
+  if (err instanceof Error) {
+    const match = err.message.match(/storage\/[a-z-]+/i);
+    if (match) return match[0].toLowerCase();
+  }
+  return '';
+}
+
+export function isFirebaseStorageUnavailable(): boolean {
+  if (sessionStorageUnavailableFlag) return true;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      return sessionStorage.getItem('yeshua_fb_storage_unavailable') === '1';
+    }
+  } catch {}
+  return false;
+}
+
+export function markFirebaseStorageUnavailable(): void {
+  sessionStorageUnavailableFlag = true;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem('yeshua_fb_storage_unavailable', '1');
+    }
+  } catch {}
+}
+
+export function resetFirebaseStorageAvailability(): void {
+  sessionStorageUnavailableFlag = false;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem('yeshua_fb_storage_unavailable');
+    }
+  } catch {}
+}
+
 export function mapFirebaseStorageError(err: unknown): string {
-  const code =
-    err && typeof err === 'object' && 'code' in err
-      ? String((err as { code?: unknown }).code || '')
-      : '';
+  const code = extractStorageErrorCode(err);
 
   switch (code) {
     case 'storage/unauthenticated':
@@ -186,6 +232,12 @@ export function mapFirebaseStorageError(err: unknown): string {
       return 'Conexão instável durante o envio. Verifique sua internet e tente novamente.';
     case 'storage/object-not-found':
       return 'Arquivo não encontrado no Firebase Storage.';
+    case 'storage/bucket-not-found':
+      return 'O Firebase Storage não está configurado neste projeto.';
+    case 'storage/project-not-found':
+      return 'Projeto do Firebase Storage não encontrado.';
+    case 'storage/unknown':
+      return 'O Firebase Storage não está disponível neste projeto no momento. O áudio será salvo no servidor do aplicativo.';
     default:
       if (err instanceof Error && err.message.trim()) {
         return err.message;
@@ -273,6 +325,105 @@ export async function uploadFileToFirebaseStorage(params: {
       }
     );
   });
+}
+
+export interface AudioFallbackUploadResult {
+  url: string;
+  fileName: string;
+  source: 'firebase' | 'server';
+}
+
+export async function uploadAudioFileWithFallback(params: {
+  uid?: string | null;
+  file: File | Blob;
+  fileName?: string;
+  contentType?: string;
+  prefixId?: string;
+  onProgress?: (percent: number) => void;
+  firebaseUploadFn?: typeof uploadFileToFirebaseStorage;
+  fetchFn?: typeof fetch;
+}): Promise<AudioFallbackUploadResult> {
+  const resolvedName =
+    params.fileName || (params.file instanceof File ? params.file.name : 'audio-mensagem.mp3');
+  const resolvedType =
+    params.contentType ||
+    (params.file instanceof File ? params.file.type : params.file.type) ||
+    'audio/mpeg';
+
+  const check = validateStorageUploadFile(
+    { name: resolvedName, size: params.file.size, type: resolvedType },
+    'audio'
+  );
+  if (!check.ok) {
+    throw new Error(check.error);
+  }
+
+  const firebaseUpload = params.firebaseUploadFn || uploadFileToFirebaseStorage;
+  const doFetch = params.fetchFn || fetch;
+
+  if (params.uid && !isFirebaseStorageUnavailable()) {
+    try {
+      const stored = await firebaseUpload({
+        uid: params.uid,
+        file: params.file,
+        fileName: resolvedName,
+        contentType: resolvedType,
+        category: 'audio',
+        prefixId: params.prefixId,
+        onProgress: params.onProgress,
+      });
+      return {
+        url: stored.url,
+        fileName: stored.fileName,
+        source: 'firebase',
+      };
+    } catch (err) {
+      const code = extractStorageErrorCode(err);
+      if (
+        UNAVAILABLE_STORAGE_CODES.has(code) ||
+        /não está disponível|não está configurado|Permissão negada no Firebase Storage|unknown/i.test(
+          err instanceof Error ? err.message : ''
+        )
+      ) {
+        markFirebaseStorageUnavailable();
+      }
+      if (params.onProgress) {
+        params.onProgress(0);
+      }
+    }
+  }
+
+  const formData = new FormData();
+  const fileForForm =
+    params.file instanceof File
+      ? params.file
+      : new File([params.file], resolvedName, { type: resolvedType });
+  formData.append('file', fileForForm);
+
+  const res = await doFetch('/api/audio/upload', {
+    method: 'POST',
+    body: formData,
+  });
+  const data = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    url?: string;
+    fileName?: string;
+    error?: string;
+  } | null;
+
+  if (!res.ok || !data?.ok || !data.url) {
+    throw new Error(data?.error || 'Não foi possível enviar o áudio MP3. Tente novamente.');
+  }
+
+  if (params.onProgress) {
+    params.onProgress(100);
+  }
+
+  return {
+    url: data.url,
+    fileName: data.fileName || resolvedName,
+    source: 'server',
+  };
 }
 
 export async function listUserFirebaseStorageFiles(
