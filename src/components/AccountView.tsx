@@ -18,6 +18,7 @@ import {
   HardDrive,
   Image as ImageIcon,
   Loader2,
+  Lock,
   LogOut,
   Monitor,
   Moon,
@@ -50,6 +51,12 @@ import {
 } from '../utils/firebaseStorageSync';
 import { EmailPasswordAuthForm } from './EmailPasswordAuthForm';
 import { PWAInstallButton } from './PWAInstallButton';
+import {
+  isOutlineOnlyMode,
+  type PulpitPresentationPrefs,
+  setOutlineOnlyMode,
+  updatePulpitPref,
+} from '../utils/pulpitPreferences';
 
 interface AccountViewProps {
   preacherName: string;
@@ -105,6 +112,8 @@ interface AccountViewProps {
   onDeleteVaultEntry?: (vaultId: string) => void;
   onRestoreSafetySnapshot?: (snapshotId: string) => void;
   onCreateManualSafetySnapshot?: () => void;
+  presentationPrefs?: PulpitPresentationPrefs;
+  onChangePresentationPrefs?: (next: PulpitPresentationPrefs) => void;
 }
 
 function formatBytesReadable(bytes: number | null | undefined): string {
@@ -208,6 +217,8 @@ export const AccountView: React.FC<AccountViewProps> = ({
   onDeleteVaultEntry,
   onRestoreSafetySnapshot,
   onCreateManualSafetySnapshot,
+  presentationPrefs,
+  onChangePresentationPrefs,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const storageFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1281,6 +1292,133 @@ export const AccountView: React.FC<AccountViewProps> = ({
 
         <PWAInstallButton variant="card" />
       </section>
+
+      {/* Modo Apresentação Card (Settings for what appears on the pulpit screen) */}
+      {presentationPrefs && onChangePresentationPrefs && (() => {
+        const outlineOnly = isOutlineOnlyMode(presentationPrefs);
+        return (
+          <section
+            data-testid="account-presentation-mode-card"
+            className="rounded-2xl border border-[#F5B700]/45 bg-white dark:bg-[#111722] p-6 shadow-sm space-y-4"
+          >
+            <div className="flex flex-wrap sm:flex-nowrap items-start sm:items-center justify-between gap-3 sm:gap-4">
+              <div className="space-y-0.5 min-w-0 flex-1">
+                <h2 className="font-display text-sm font-bold text-stone-900 dark:text-white">
+                  Modo Apresentação
+                </h2>
+                <p className="text-xs text-stone-500 dark:text-slate-400 leading-relaxed">
+                  Escolha o que aparece na tela de apresentação. O esboço é permanente e o Telão continua projetando normalmente.
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="account-pref-outline-only-btn"
+                onClick={() => onChangePresentationPrefs(setOutlineOnlyMode(!outlineOnly))}
+                className={`rounded-xl px-3.5 py-2 text-xs font-bold transition-colors shrink-0 ${
+                  outlineOnly
+                    ? 'bg-[#F5B700] text-stone-950 hover:bg-[#E5A900]'
+                    : 'border border-[#E5E0D5] dark:border-slate-700 bg-[#FAF8F4] dark:bg-slate-900 text-stone-800 dark:text-slate-100 hover:border-[#F5B700]'
+                }`}
+              >
+                {outlineOnly ? 'Mostrar Tudo' : 'Somente Esboço'}
+              </button>
+            </div>
+
+            <div className="divide-y divide-[#EFECE4] dark:divide-slate-800 rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/40">
+              {(
+                [
+                  {
+                    key: 'showClockAndTimer',
+                    label: 'Relógio e Cronômetro',
+                    desc: 'Exibe o horário atual e o tempo da pregação no topo',
+                    testId: 'account-pref-clock',
+                  },
+                  {
+                    key: 'showSlidePanel',
+                    label: 'Slide',
+                    desc: 'Mostra a janela de prévia do slide e controles acima do esboço',
+                    testId: 'account-pref-slide',
+                  },
+                  {
+                    key: 'showBibleControls',
+                    label: 'Opção da Bíblia',
+                    desc: 'Exibe o rodapé da Bíblia, leitura rápida e botões de versículo',
+                    testId: 'account-pref-bible',
+                  },
+                ] as const
+              ).map((item) => {
+                const enabled = presentationPrefs[item.key];
+                return (
+                  <div
+                    key={item.key}
+                    className="flex items-center justify-between gap-3 px-4 py-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-stone-900 dark:text-white">
+                        {item.label}
+                      </div>
+                      <div className="text-[11px] text-stone-500 dark:text-slate-400">
+                        {item.desc}
+                      </div>
+                    </div>
+                    <div className="inline-flex shrink-0 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-950 p-0.5 text-[11px] font-mono font-bold">
+                      <button
+                        type="button"
+                        data-testid={`${item.testId}-on`}
+                        aria-pressed={enabled}
+                        onClick={() =>
+                          onChangePresentationPrefs(
+                            updatePulpitPref(presentationPrefs, item.key, true)
+                          )
+                        }
+                        className={`rounded-md px-3 py-1 transition-colors ${
+                          enabled
+                            ? 'bg-emerald-600 text-white'
+                            : 'text-stone-500 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white'
+                        }`}
+                      >
+                        ON
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`${item.testId}-off`}
+                        aria-pressed={!enabled}
+                        onClick={() =>
+                          onChangePresentationPrefs(
+                            updatePulpitPref(presentationPrefs, item.key, false)
+                          )
+                        }
+                        className={`rounded-md px-3 py-1 transition-colors ${
+                          !enabled
+                            ? 'bg-stone-800 text-white dark:bg-slate-200 dark:text-slate-950'
+                            : 'text-stone-500 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white'
+                        }`}
+                      >
+                        OFF
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+
+              <div className="flex items-center justify-between gap-3 px-4 py-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-stone-900 dark:text-white">
+                    Esboço
+                  </div>
+                  <div className="text-[11px] text-stone-500 dark:text-slate-400">
+                    Única área permanente na tela de apresentação
+                  </div>
+                </div>
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#F5B700]/45 bg-[#FDF8EC] dark:bg-amber-500/15 px-3 py-1 text-[11px] font-bold text-[#8C6413] dark:text-amber-300">
+                  <Lock className="w-3 h-3" />
+                  <span>Permanente</span>
+                </span>
+              </div>
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Appearance Theme Card */}
       <section className="rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-6 shadow-sm flex flex-wrap items-center justify-between gap-4">

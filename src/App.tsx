@@ -69,6 +69,12 @@ import {
 } from './utils/projectionSync';
 import { useBluetoothProjectionHost } from './utils/bluetoothClient';
 import {
+  loadPulpitPrefs,
+  PULPIT_PREFS_STORAGE_KEY,
+  type PulpitPresentationPrefs,
+  serializePulpitPrefs,
+} from './utils/pulpitPreferences';
+import {
   buildSermonBackupBundle,
   buildSingleSermonBackupBundle,
   buildSingleSermonBackupFilename,
@@ -637,6 +643,19 @@ function PreacherConsoleApp({
       return 1.0;
     }
   });
+  const [pulpitPrefs, setPulpitPrefs] = useState<PulpitPresentationPrefs>(() => {
+    try {
+      return loadPulpitPrefs(localStorage.getItem(PULPIT_PREFS_STORAGE_KEY));
+    } catch {
+      return loadPulpitPrefs(null);
+    }
+  });
+  const handleChangePulpitPrefs = useCallback((next: PulpitPresentationPrefs) => {
+    setPulpitPrefs(next);
+    try {
+      localStorage.setItem(PULPIT_PREFS_STORAGE_KEY, serializePulpitPrefs(next));
+    } catch {}
+  }, []);
   const [slideStyleModalIndex, setSlideStyleModalIndex] = useState<number | null>(null);
   const [projectionAudioState, setProjectionAudioState] = useState<ProjectionAudioState | null>(() => {
     const firstTrack = getSermonAudioTracks(activeSermon)[0] ?? activeSermon?.audioTrack;
@@ -4212,6 +4231,8 @@ function PreacherConsoleApp({
           }
           onStartCodeTransmission={() => startCodeTransmission()}
           onStopTransmission={stopTransmission}
+          presentationPrefs={pulpitPrefs}
+          onChangePresentationPrefs={handleChangePulpitPrefs}
         />
         <SlideProjectionModal
           isOpen={isProjectionOpen}
@@ -5662,6 +5683,8 @@ function PreacherConsoleApp({
             onDeleteVaultEntry={handleDeleteVaultEntry}
             onRestoreSafetySnapshot={handleRestoreSafetySnapshot}
             onCreateManualSafetySnapshot={handleCreateManualSafetySnapshot}
+            presentationPrefs={pulpitPrefs}
+            onChangePresentationPrefs={handleChangePulpitPrefs}
           />
         )}
       </main>
