@@ -63,7 +63,8 @@ import {
   readAndValidateSlidesDeckFile,
 } from '../utils/dualPdfUpload';
 import { auth } from '../firebase';
-import { uploadFileToFirebaseStorage } from '../utils/firebaseStorageSync';
+import { uploadFileToVercelBlob } from '../utils/firebaseStorageSync';
+import { formatReadableError } from '../utils/errorFormat';
 
 export type WizardStartMode = 'active-sermon' | 'new-idea' | 'photos' | 'dual-pdf';
 
@@ -403,14 +404,14 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
         setMessagePdf(loaded);
       }
       if (auth.currentUser) {
-        void uploadFileToFirebaseStorage({
+        void uploadFileToVercelBlob({
           uid: auth.currentUser.uid,
           file,
           category: 'documents',
         }).catch(() => {});
       }
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Arquivo selecionado inválido.');
+      setErrorMsg(formatReadableError(err, 'Arquivo selecionado inválido.'));
     }
   };
 
@@ -426,7 +427,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
     if (auth.currentUser) {
       const uid = auth.currentUser.uid;
       for (const photoFile of accepted) {
-        void uploadFileToFirebaseStorage({
+        void uploadFileToVercelBlob({
           uid,
           file: photoFile,
           category: 'backgrounds',
@@ -618,9 +619,10 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
         setStep(3);
       } catch (err: unknown) {
         setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : 'Erro ao cruzar a apresentação com o esboço da mensagem.'
+          formatReadableError(
+            err,
+            'Erro ao cruzar a apresentação com o esboço da mensagem.'
+          )
         );
       } finally {
         setIsBusy(false);
@@ -666,10 +668,12 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
           setDraftTopics(outlinedTopics);
           setStep(3);
         } else {
-          throw new Error(data?.error || 'Falha ao processar as fotos com IA.');
+          throw new Error(
+            formatReadableError(data?.error, 'Falha ao processar as fotos com IA.')
+          );
         }
       } catch (err: unknown) {
-        setErrorMsg(err instanceof Error ? err.message : 'Erro ao importar por fotos.');
+        setErrorMsg(formatReadableError(err, 'Erro ao importar por fotos.'));
       } finally {
         setIsBusy(false);
         setBusyLabel('');
@@ -850,7 +854,10 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
             'Chave GEMINI_API_KEY não detectada neste ambiente — slides estruturados automaticamente com os tópicos do seu esboço e estilo selecionado.';
         } else {
           throw new Error(
-            data?.error || 'Não foi possível gerar os slides com IA no momento.'
+            formatReadableError(
+              data?.error,
+              'Não foi possível gerar os slides com IA no momento.'
+            )
           );
         }
       } else {
@@ -865,9 +872,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
       setStep(4);
     } catch (err: unknown) {
       setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Falha ao conectar com a IA para gerar os slides.'
+        formatReadableError(err, 'Falha ao conectar com a IA para gerar os slides.')
       );
     } finally {
       setIsBusy(false);
@@ -1041,7 +1046,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
             className="mx-auto mb-5 max-w-xl flex items-start gap-2.5 rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs text-rose-800 dark:text-rose-200"
           >
             <AlertCircle className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
-            <span>{errorMsg}</span>
+            <span>{formatReadableError(errorMsg)}</span>
           </div>
         )}
 

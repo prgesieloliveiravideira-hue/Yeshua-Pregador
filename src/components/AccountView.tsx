@@ -41,14 +41,15 @@ import type {
   SafetySnapshotEntry,
 } from '../utils/localPersistence';
 import type { DriveFileMeta, DriveWorkspaceInspection } from '../utils/googleDriveSync';
-import { FIREBASE_STORAGE_BUCKET } from '../firebase';
 import {
-  deleteFileFromFirebaseStorage,
-  listUserFirebaseStorageFiles,
+  deleteFileFromVercelBlob,
+  listUserVercelBlobFiles,
   type StorageUploadCategory,
   type StoredCloudFileItem,
-  uploadFileToFirebaseStorage,
+  uploadFileToVercelBlob,
+  VERCEL_BLOB_STORE_NAME,
 } from '../utils/firebaseStorageSync';
+import { formatReadableError } from '../utils/errorFormat';
 import { EmailPasswordAuthForm } from './EmailPasswordAuthForm';
 import { PWAInstallButton } from './PWAInstallButton';
 import {
@@ -239,15 +240,15 @@ export const AccountView: React.FC<AccountViewProps> = ({
     }
     setIsLoadingStorage(true);
     try {
-      const files = await listUserFirebaseStorageFiles(googleUser.uid);
+      const files = await listUserVercelBlobFiles(googleUser.uid);
       setStorageFiles(files);
     } catch (err: unknown) {
       setStorageFeedback({
         type: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Não foi possível listar seus arquivos no Firebase Storage.',
+        message: formatReadableError(
+          err,
+          'Não foi possível listar seus arquivos no Vercel Blob.'
+        ),
       });
     } finally {
       setIsLoadingStorage(false);
@@ -269,21 +270,23 @@ export const AccountView: React.FC<AccountViewProps> = ({
     setIsUploadingStorage(true);
     setStorageUploadProgress(0);
     try {
-      const uploaded = await uploadFileToFirebaseStorage({
+      const uploaded = await uploadFileToVercelBlob({
         uid: googleUser.uid,
         file,
         onProgress: (pct) => setStorageUploadProgress(pct),
       });
       setStorageFeedback({
         type: 'success',
-        message: `Arquivo "${uploaded.fileName}" enviado com sucesso para o Firebase Storage.`,
+        message: `Arquivo "${uploaded.fileName}" enviado com sucesso para o Vercel Blob.`,
       });
       await loadStorageFiles();
     } catch (err: unknown) {
       setStorageFeedback({
         type: 'error',
-        message:
-          err instanceof Error ? err.message : 'Falha ao enviar arquivo para o Firebase Storage.',
+        message: formatReadableError(
+          err,
+          'Falha ao enviar arquivo para o Vercel Blob.'
+        ),
       });
     } finally {
       setIsUploadingStorage(false);
@@ -298,17 +301,19 @@ export const AccountView: React.FC<AccountViewProps> = ({
     if (!googleUser) return;
     setStorageFeedback(null);
     try {
-      await deleteFileFromFirebaseStorage(item.fullPath, googleUser.uid);
+      await deleteFileFromVercelBlob(item.url || item.fullPath, googleUser.uid);
       setStorageFiles((prev) => prev.filter((f) => f.id !== item.id));
       setStorageFeedback({
         type: 'success',
-        message: `Arquivo "${item.name}" removido do Firebase Storage.`,
+        message: `Arquivo "${item.name}" removido do Vercel Blob.`,
       });
     } catch (err: unknown) {
       setStorageFeedback({
         type: 'error',
-        message:
-          err instanceof Error ? err.message : 'Não foi possível excluir o arquivo na nuvem.',
+        message: formatReadableError(
+          err,
+          'Não foi possível excluir o arquivo do Vercel Blob.'
+        ),
       });
     }
   };
@@ -333,7 +338,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
           Conta Única, Arquivos na Nuvem & Backup
         </h1>
         <p className="text-xs sm:text-sm text-stone-500 dark:text-slate-400">
-          Entre com E-mail e Senha ou conta Google no PC, tablet ou celular para sincronizar suas mensagens e arquivos no Firebase Storage
+          Entre com E-mail e Senha ou conta Google no PC, tablet ou celular para sincronizar suas mensagens no Firestore e arquivos no Vercel Blob
         </p>
       </div>
 
@@ -424,7 +429,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
             <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="space-y-1 text-xs text-stone-600 dark:text-slate-300 leading-relaxed">
                 <p className="font-semibold text-stone-800 dark:text-slate-100">
-                  Acesse seu estoque na nuvem e arquivos no Firebase Storage:
+                  Acesse seu estoque na nuvem e arquivos no Vercel Blob:
                 </p>
                 <p>
                   Ao entrar com a mesma conta no PC, tablet ou celular, suas{' '}
@@ -546,7 +551,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
         )}
       </section>
 
-      {/* Firebase Storage Cloud Files Manager Card */}
+      {/* Vercel Blob Cloud Files Manager Card */}
       <section
         data-testid="firebase-storage-card"
         className="rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-6 shadow-sm space-y-4"
@@ -558,11 +563,11 @@ export const AccountView: React.FC<AccountViewProps> = ({
             </div>
             <div className="min-w-0">
               <h2 className="font-display text-base font-bold text-stone-900 dark:text-white leading-snug">
-                Arquivos na Nuvem (Firebase Storage)
+                Arquivos na Nuvem (Vercel Blob)
               </h2>
               <p className="text-xs text-stone-500 dark:text-slate-400">
-                Áudios MP3, fundos de slides e documentos da mensagem armazenados com segurança em{' '}
-                <span className="font-mono text-[11px]">{FIREBASE_STORAGE_BUCKET}</span>
+                Áudios MP3, fundos de slides e documentos da mensagem armazenados com acesso público em{' '}
+                <span className="font-mono text-[11px]">{VERCEL_BLOB_STORE_NAME}</span>
               </p>
             </div>
           </div>
@@ -619,7 +624,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
         {isUploadingStorage && storageUploadProgress !== null && (
           <div className="space-y-1">
             <div className="flex items-center justify-between text-[11px] font-mono text-stone-600 dark:text-slate-300">
-              <span>Enviando para o Firebase Storage...</span>
+              <span>Enviando para o Vercel Blob...</span>
               <span>{storageUploadProgress}%</span>
             </div>
             <div className="h-2 w-full overflow-hidden rounded-full bg-stone-200 dark:bg-slate-800">
@@ -633,7 +638,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
 
         {!googleUser ? (
           <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 px-4 py-3 text-xs text-stone-600 dark:text-slate-300">
-            Entre com sua conta (E-mail/Senha ou Google) acima para enviar e gerenciar seus MP3s, imagens de fundo e documentos no Firebase Storage.
+            Entre com sua conta (E-mail/Senha ou Google) acima para enviar e gerenciar seus MP3s, imagens de fundo e documentos no Vercel Blob.
           </div>
         ) : storageFiles.length > 0 ? (
           <ul
@@ -694,7 +699,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
                   <button
                     type="button"
                     onClick={() => void handleDeleteStorageFile(item)}
-                    aria-label={`Excluir ${item.name} do Firebase Storage`}
+                    aria-label={`Excluir ${item.name} do Vercel Blob`}
                     className="rounded-lg p-1.5 text-stone-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:text-rose-600 transition-colors cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -706,8 +711,8 @@ export const AccountView: React.FC<AccountViewProps> = ({
         ) : (
           <div className="rounded-xl border border-[#EFECE4] dark:border-slate-800 bg-[#FAF8F4] dark:bg-slate-900/50 px-4 py-3 text-xs text-stone-500 dark:text-slate-400">
             {isLoadingStorage
-              ? 'Carregando arquivos salvos no Firebase Storage...'
-              : 'Nenhum arquivo enviado ao Firebase Storage ainda. MP3s anexados às pregações, imagens de fundo e documentos aparecerão aqui.'}
+              ? 'Carregando arquivos salvos no Vercel Blob...'
+              : 'Nenhum arquivo enviado ao Vercel Blob ainda. MP3s anexados às pregações, imagens de fundo e documentos aparecerão aqui.'}
           </div>
         )}
 

@@ -42,6 +42,17 @@ import {
 } from './src/utils/standaloneTelaoHtml';
 import { createDualPdfJobStore } from './server/dualPdfJobs';
 import { executeGeminiWithFallback } from './server/geminiTimeout';
+import {
+  deleteUserVercelBlob,
+  isVercelBlobConfigured,
+  listUserVercelBlobs,
+  MAX_VERCEL_BLOB_UPLOAD_BYTES,
+  parseBearerToken,
+  putFileToVercelBlob,
+  VERCEL_BLOB_STORE_NAME,
+  verifyFirebaseIdToken,
+} from './server/blobStorage';
+import { formatReadableError } from './src/utils/errorFormat';
 
 dotenv.config();
 
@@ -1487,6 +1498,221 @@ DIRETRIZES DE EXCELÊNCIA:
     }
   });
 
+  // Vercel Blob Public Storage API (yeshua-pregador-g3ps-blob) — replaces Firebase Storage
+  const uploadBlobMulter = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: MAX_VERCEL_BLOB_UPLOAD_BYTES,
+      files: 1,
+    },
+  });
+
+  app.get('/api/blob/status', (_req, res) => {
+    res.json({
+      ok: true,
+      configured: isVercelBlobConfigured(),
+      store: VERCEL_BLOB_STORE_NAME,
+      access: 'public',
+    });
+  });
+
+  app.post('/api/upload', (req, res) => {
+    const contentTypeHeader = String(req.headers['content-type'] || '');
+    const isMultipart =
+      req.is('multipart/form-data') || contentTypeHeader.toLowerCase().includes('multipart/form-data');
+
+    const handleUploadWithAuth = async (params: {
+      buffer: Buffer;
+      fileName: string;
+      contentType?: string;
+      category?: string;
+      prefixId?: string;
+    }) => {
+      if (!isVercelBlobConfigured()) {
+        return res.status(503).json({
+          ok: false,
+          code: 'BLOB_NOT_CONFIGURED',
+          error:
+            'Armazenamento Vercel Blob não configurado. Defina a variável BLOB_READ_WRITE_TOKEN nas variáveis de ambiente.',
+        });
+      }
+
+      const bearer = parseBearerToken(req.headers.authorization);
+      if (!bearer) {
+        return res.status(401).json({
+          ok: false,
+          error: 'Faça login com sua conta para enviar arquivos ao Vercel Blob.',
+        });
+      }
+
+      const authRes = await verifyFirebaseIdToken(bearer);
+      if (!authRes.ok) {
+        return res.status(authRes.status).json({ ok: false, error: authRes.error });
+      }
+
+      const validCategories = new Set(['audio', 'backgrounds', 'documents', 'uploads']);
+      const normalizedCategory =
+        params.category && validCategories.has(params.category)
+          ? (params.category as 'audio' | 'backgrounds' | 'documents' | 'uploads')
+          : undefined;
+
+      try {
+        const result = await putFileToVercelBlob({
+          uid: authRes.uid,
+          buffer: params.buffer,
+          fileName: params.fileName,
+          contentType: params.contentType,
+          category: normalizedCategory,
+          prefixId: params.prefixId,
+        });
+        return res.json({
+          ok: true,
+          store: VERCEL_BLOB_STORE_NAME,
+          access: 'public',
+          ...result,
+        });
+      } catch (err: unknown) {
+        const message = formatReadableError(err, 'Falha ao gravar o arquivo no Vercel Blob.');
+        const status = /excede o limite|não são permitidos|vazio|válid|Selecione/i.test(message)
+          ? 400
+          : /BLOB_READ_WRITE_TOKEN|não configurado/i.test(message)
+          ? 503
+          : 502;
+        return res.status(status).json({ ok: false, error: message });
+      }
+    };
+
+    if (!isMultipart && req.is('application/json') && req.body && typeof req.body === 'object') {
+      const b = req.body as Record<string, unknown>;
+      const rawBase64 = typeof b.fileBase64 === 'string' ? b.fileBase64.trim() : '';
+      const fileName = typeof b.fileName === 'string' ? b.fileName.trim() : 'arquivo.bin';
+      const contentType =
+        typeof b.contentType === 'string'
+          ? b.contentType.trim()
+          : typeof b.mimeType === 'string'
+          ? b.mimeType.trim()
+          : undefined;
+      const category = typeof b.category === 'string' ? b.category.trim() : undefined;
+      const prefixId = typeof b.prefixId === 'string' ? b.prefixId.trim() : undefined;
+      if (!rawBase64) {
+        return res.status(400).json({ ok: false, error: 'Nenhum arquivo enviado.' });
+      }
+      const cleanBase64 = rawBase64.includes(',') ? rawBase64.split(',').pop() || '' : rawBase64;
+      const buffer = Buffer.from(cleanBase64, 'base64');
+      void handleUploadWithAuth({ buffer, fileName, contentType, category, prefixId });
+      return;
+    }
+
+    uploadBlobMulter.single('file')(req, res, (uploadErr: unknown) => {
+      if (uploadErr) {
+        const msg =
+          uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
+            ? 'O arquivo excede o limite máximo permitido de 35 MB.'
+            : formatReadableError(uploadErr, 'Falha ao processar o envio do arquivo.');
+        return res.status(400).json({ ok: false, error: msg });
+      }
+      if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+        return res.status(400).json({ ok: false, error: 'Selecione um arquivo válido para enviar.' });
+      }
+      const body = (req.body || {}) as Record<string, unknown>;
+      const decodedName = decodeMultipartFilename(req.file.originalname, body.fileName);
+      const category = typeof body.category === 'string' ? body.category.trim() : undefined;
+      const prefixId = typeof body.prefixId === 'string' ? body.prefixId.trim() : undefined;
+      const contentType =
+        typeof body.contentType === 'string' && body.contentType.trim()
+          ? body.contentType.trim()
+          : req.file.mimetype;
+      void handleUploadWithAuth({
+        buffer: req.file.buffer,
+        fileName: decodedName,
+        contentType,
+        category,
+        prefixId,
+      });
+    });
+  });
+
+  app.get('/api/blob/list', async (req, res) => {
+    if (!isVercelBlobConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        code: 'BLOB_NOT_CONFIGURED',
+        error:
+          'Armazenamento Vercel Blob não configurado. Defina a variável BLOB_READ_WRITE_TOKEN nas variáveis de ambiente.',
+      });
+    }
+
+    const bearer = parseBearerToken(req.headers.authorization);
+    if (!bearer) {
+      return res.status(401).json({
+        ok: false,
+        error: 'Faça login com sua conta para listar seus arquivos no Vercel Blob.',
+      });
+    }
+
+    const authRes = await verifyFirebaseIdToken(bearer);
+    if (!authRes.ok) {
+      return res.status(authRes.status).json({ ok: false, error: authRes.error });
+    }
+
+    try {
+      const files = await listUserVercelBlobs(authRes.uid);
+      return res.json({
+        ok: true,
+        store: VERCEL_BLOB_STORE_NAME,
+        access: 'public',
+        files,
+      });
+    } catch (err: unknown) {
+      return res.status(502).json({
+        ok: false,
+        error: formatReadableError(err, 'Não foi possível listar seus arquivos no Vercel Blob.'),
+      });
+    }
+  });
+
+  app.delete('/api/blob/delete', async (req, res) => {
+    if (!isVercelBlobConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        code: 'BLOB_NOT_CONFIGURED',
+        error:
+          'Armazenamento Vercel Blob não configurado. Defina a variável BLOB_READ_WRITE_TOKEN nas variáveis de ambiente.',
+      });
+    }
+
+    const bearer = parseBearerToken(req.headers.authorization);
+    if (!bearer) {
+      return res.status(401).json({
+        ok: false,
+        error: 'Faça login com sua conta para excluir arquivos do Vercel Blob.',
+      });
+    }
+
+    const authRes = await verifyFirebaseIdToken(bearer);
+    if (!authRes.ok) {
+      return res.status(authRes.status).json({ ok: false, error: authRes.error });
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const target = String(
+      body.url || body.pathname || body.path || req.query.url || req.query.pathname || ''
+    ).trim();
+
+    if (!target) {
+      return res.status(400).json({ ok: false, error: 'Informe a URL ou caminho do arquivo para excluir.' });
+    }
+
+    try {
+      await deleteUserVercelBlob(target, authRes.uid);
+      return res.json({ ok: true });
+    } catch (err: unknown) {
+      const message = formatReadableError(err, 'Não foi possível excluir o arquivo do Vercel Blob.');
+      const status = /própria conta|inválid|Apenas arquivos/i.test(message) ? 403 : 502;
+      return res.status(status).json({ ok: false, error: message });
+    }
+  });
+
   // Guarantee /api/* always returns JSON errors rather than falling through to HTML
   app.use('/api', (_req, res) => {
     res.status(404).json({ ok: false, error: 'Rota de API não encontrada.' });
@@ -1508,7 +1734,7 @@ DIRETRIZES DE EXCELÊNCIA:
       }
       return res.status(err?.status || 500).json({
         ok: false,
-        error: err?.message || 'Erro interno ao processar requisição na API.',
+        error: formatReadableError(err, 'Erro interno ao processar requisição na API.'),
       });
     }
   );

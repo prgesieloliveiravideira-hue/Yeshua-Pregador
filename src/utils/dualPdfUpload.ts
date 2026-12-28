@@ -14,7 +14,8 @@ import {
   renderPptxSlidesToExtractedSlides,
 } from './pptxCanvasRenderer';
 import { auth } from '../firebase';
-import { uploadFileToFirebaseStorage } from './firebaseStorageSync';
+import { uploadFileToVercelBlob } from './firebaseStorageSync';
+import { formatReadableError } from './errorFormat';
 
 export const MAX_DUAL_PDF_CLIENT_BYTES = 50 * 1024 * 1024;
 const MAX_INLINE_MESSAGE_PDF_BYTES = 4 * 1024 * 1024;
@@ -342,7 +343,7 @@ export async function uploadOriginalSlideImagesToCloudIfSignedIn(
         const parsed = dataUrlToBlobClient(slide.imageDataUrl);
         if (!parsed) return;
         try {
-          const uploaded = await uploadFileToFirebaseStorage({
+          const uploaded = await uploadFileToVercelBlob({
             uid,
             file: parsed.blob,
             fileName: `slide-${String(slide.slideNumber || idx + 1).padStart(2, '0')}.${parsed.ext}`,
@@ -893,14 +894,19 @@ export async function postDualPdfCrossReference(params: {
           statusRes.status === 404
         ) {
           throw new Error(
-            statusData?.error || 'Falha ao cruzar a apresentação de slides com o esboço.'
+            formatReadableError(
+              statusData?.error,
+              'Falha ao cruzar a apresentação de slides com o esboço.'
+            )
           );
         }
 
         if (!statusRes.ok) {
           throw new Error(
-            statusData?.error ||
+            formatReadableError(
+              statusData?.error,
               `Erro HTTP ${statusRes.status} ao acompanhar o cruzamento dos arquivos.`
+            )
           );
         }
 
@@ -970,10 +976,12 @@ export async function postDualPdfCrossReference(params: {
       .trim()
       .slice(0, 140);
     throw new Error(
-      jsonData?.error ||
-        (previewErr
+      formatReadableError(
+        jsonData?.error,
+        previewErr
           ? `Erro HTTP ${jsonRes.status} ao cruzar os arquivos: ${previewErr}`
-          : `Erro HTTP ${jsonRes.status} ao cruzar os arquivos enviados.`)
+          : `Erro HTTP ${jsonRes.status} ao cruzar os arquivos enviados.`
+      )
     );
   }
 
@@ -1043,10 +1051,12 @@ export async function postDualPdfCrossReference(params: {
       .trim()
       .slice(0, 140);
     throw new Error(
-      formDataParsed?.error ||
-        (previewErr
+      formatReadableError(
+        formDataParsed?.error,
+        previewErr
           ? `Erro HTTP ${formRes.status} ao cruzar os arquivos: ${previewErr}`
-          : `Erro HTTP ${formRes.status} ao cruzar os arquivos enviados.`)
+          : `Erro HTTP ${formRes.status} ao cruzar os arquivos enviados.`
+      )
     );
   }
 

@@ -1,13 +1,7 @@
-import {
-  deleteObject,
-  getDownloadURL,
-  getMetadata,
-  listAll,
-  ref,
-  uploadBytesResumable,
-} from 'firebase/storage';
-import { storage } from '../firebase';
 import { sanitizeId } from './sermonSync';
+import { formatReadableError } from './errorFormat';
+
+export const VERCEL_BLOB_STORE_NAME = 'yeshua-pregador-g3ps-blob';
 
 export type StorageUploadCategory = 'audio' | 'backgrounds' | 'documents' | 'uploads';
 
@@ -108,7 +102,7 @@ export function inferStorageCategoryFromFile(file: {
 }): StorageUploadCategory {
   const ext = getLowerExtension(file.name);
   const mime = String(file.type || '').toLowerCase();
-  if (mime.startsWith('audio/') || ext === '.mp3' || ext === '.wav' || ext === '.m4a') {
+  if (mime.startsWith('audio/') || ext === '.mp3' || ext === '.wav' || ext === '.m4a' || ext === '.ogg') {
     return 'audio';
   }
   if (mime.startsWith('image/') || IMAGE_EXTENSIONS.has(ext)) {
@@ -150,7 +144,7 @@ export function validateStorageUploadFile(
   }
 
   const mime = String(file.type || '').toLowerCase();
-  if (resolvedCategory === 'audio' && !mime.startsWith('audio/') && ext !== '.mp3') {
+  if (resolvedCategory === 'audio' && !mime.startsWith('audio/') && ext !== '.mp3' && ext !== '.wav' && ext !== '.m4a' && ext !== '.ogg') {
     return {
       ok: false,
       error: 'Selecione um arquivo de áudio válido (.mp3 ou áudio compatível).',
@@ -167,99 +161,100 @@ export function validateStorageUploadFile(
   return { ok: true, category: resolvedCategory };
 }
 
-let sessionStorageUnavailableFlag = false;
+let sessionBlobUnavailableFlag = false;
 
-const UNAVAILABLE_STORAGE_CODES = new Set([
-  'storage/unknown',
-  'storage/bucket-not-found',
-  'storage/project-not-found',
-  'storage/unauthorized',
-]);
-
-function extractStorageErrorCode(err: unknown): string {
-  if (err && typeof err === 'object' && 'code' in err) {
-    const code = String((err as { code?: unknown }).code || '').trim();
-    if (code) return code;
-  }
-  if (err instanceof Error) {
-    const match = err.message.match(/storage\/[a-z-]+/i);
-    if (match) return match[0].toLowerCase();
-  }
-  return '';
-}
-
-export function isFirebaseStorageUnavailable(): boolean {
-  if (sessionStorageUnavailableFlag) return true;
+export function isVercelBlobUnavailable(): boolean {
+  if (sessionBlobUnavailableFlag) return true;
   try {
     if (typeof sessionStorage !== 'undefined') {
-      return sessionStorage.getItem('yeshua_fb_storage_unavailable') === '1';
+      return sessionStorage.getItem('yeshua_vercel_blob_unavailable') === '1';
     }
   } catch {}
   return false;
 }
 
-export function markFirebaseStorageUnavailable(): void {
-  sessionStorageUnavailableFlag = true;
+export function markVercelBlobUnavailable(): void {
+  sessionBlobUnavailableFlag = true;
   try {
     if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem('yeshua_fb_storage_unavailable', '1');
+      sessionStorage.setItem('yeshua_vercel_blob_unavailable', '1');
     }
   } catch {}
 }
 
-export function resetFirebaseStorageAvailability(): void {
-  sessionStorageUnavailableFlag = false;
+export function resetVercelBlobAvailability(): void {
+  sessionBlobUnavailableFlag = false;
   try {
     if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.removeItem('yeshua_fb_storage_unavailable');
+      sessionStorage.removeItem('yeshua_vercel_blob_unavailable');
     }
   } catch {}
 }
 
-export function mapFirebaseStorageError(err: unknown): string {
-  const code = extractStorageErrorCode(err);
+// Compatibility aliases kept for existing callers/tests
+export const isFirebaseStorageUnavailable = isVercelBlobUnavailable;
+export const markFirebaseStorageUnavailable = markVercelBlobUnavailable;
+export const resetFirebaseStorageAvailability = resetVercelBlobAvailability;
 
-  switch (code) {
-    case 'storage/unauthenticated':
-      return 'Faça login com sua conta para enviar arquivos ao Firebase Storage.';
-    case 'storage/unauthorized':
-      return 'Permissão negada no Firebase Storage. Verifique se as regras do bucket permitem gravação em users/{uid}/... para usuários autenticados.';
-    case 'storage/canceled':
-      return 'O envio do arquivo foi cancelado.';
-    case 'storage/quota-exceeded':
-      return 'A cota do Firebase Storage foi atingida.';
-    case 'storage/retry-limit-exceeded':
-      return 'Conexão instável durante o envio. Verifique sua internet e tente novamente.';
-    case 'storage/object-not-found':
-      return 'Arquivo não encontrado no Firebase Storage.';
-    case 'storage/bucket-not-found':
-      return 'O Firebase Storage não está configurado neste projeto.';
-    case 'storage/project-not-found':
-      return 'Projeto do Firebase Storage não encontrado.';
-    case 'storage/unknown':
-      return 'O Firebase Storage não está disponível neste projeto no momento. O áudio será salvo no servidor do aplicativo.';
-    default:
-      if (err instanceof Error && err.message.trim()) {
-        return err.message;
-      }
-      return 'Falha ao enviar ou ler arquivo no Firebase Storage.';
+export function mapStorageError(err: unknown): string {
+  const raw = formatReadableError(err, 'Falha ao enviar ou ler arquivo no Vercel Blob.');
+  if (/BLOB_READ_WRITE_TOKEN|não configurado/i.test(raw)) {
+    return 'Armazenamento Vercel Blob não está configurado neste ambiente. Verifique a variável BLOB_READ_WRITE_TOKEN.';
   }
+  if (/401|Faça login|Sessão inválida/i.test(raw)) {
+    return 'Faça login com sua conta para enviar ou gerenciar arquivos no Vercel Blob.';
+  }
+  if (/403|própria conta/i.test(raw)) {
+    return 'Permissão negada: você só pode gerenciar arquivos da sua própria conta.';
+  }
+  if (/404|not found|não encontrado/i.test(raw)) {
+    return 'Arquivo ou rota de envio não encontrada no servidor.';
+  }
+  return raw;
 }
 
-export function isFirebaseStorageUrl(urlRaw: unknown): boolean {
+export const mapFirebaseStorageError = mapStorageError;
+
+export function isVercelBlobUrl(urlRaw: unknown): boolean {
   if (typeof urlRaw !== 'string') return false;
   const trimmed = urlRaw.trim();
-  return /^https:\/\/firebasestorage\.googleapis\.com\//i.test(trimmed) || /^gs:\/\//i.test(trimmed);
+  return /^https:\/\/[^/]+\.public\.blob\.vercel-storage\.com\//i.test(trimmed);
 }
 
-export async function uploadFileToFirebaseStorage(params: {
-  uid: string;
+export function isCloudStorageUrl(urlRaw: unknown): boolean {
+  if (isVercelBlobUrl(urlRaw)) return true;
+  if (typeof urlRaw !== 'string') return false;
+  const trimmed = urlRaw.trim();
+  return (
+    /^https:\/\/firebasestorage\.googleapis\.com\//i.test(trimmed) ||
+    /^gs:\/\//i.test(trimmed)
+  );
+}
+
+export const isFirebaseStorageUrl = isCloudStorageUrl;
+
+async function getCurrentFirebaseIdToken(): Promise<string> {
+  if (typeof window === 'undefined') {
+    throw new Error('Autenticação disponível apenas no navegador.');
+  }
+  const { auth } = await import('../firebase');
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    throw new Error('Faça login com sua conta para enviar arquivos ao Vercel Blob.');
+  }
+  return currentUser.getIdToken();
+}
+
+export async function uploadFileToVercelBlob(params: {
+  uid?: string;
   file: File | Blob;
   fileName?: string;
   contentType?: string;
   category?: StorageUploadCategory;
   prefixId?: string;
   onProgress?: (percent: number) => void;
+  idToken?: string;
+  fetchFn?: typeof fetch;
 }): Promise<StorageUploadResult> {
   const resolvedName =
     params.fileName || (params.file instanceof File ? params.file.name : 'arquivo.bin');
@@ -276,61 +271,133 @@ export async function uploadFileToFirebaseStorage(params: {
     throw new Error(check.error);
   }
 
-  const storagePath = buildUserStoragePath(
-    params.uid,
-    check.category,
-    resolvedName,
-    params.prefixId
-  );
-  const storageRef = ref(storage, storagePath);
+  const token = params.idToken || (await getCurrentFirebaseIdToken());
+  const fileForForm =
+    params.file instanceof File
+      ? params.file
+      : new File([params.file], resolvedName, { type: resolvedType });
 
-  return new Promise<StorageUploadResult>((resolve, reject) => {
-    const task = uploadBytesResumable(storageRef, params.file, {
-      contentType: resolvedType,
-      customMetadata: {
-        originalName: resolvedName.slice(0, 140),
-        category: check.category,
-      },
-    });
+  const formData = new FormData();
+  formData.append('file', fileForForm, resolvedName);
+  formData.append('fileName', resolvedName);
+  formData.append('contentType', resolvedType);
+  formData.append('category', check.category);
+  if (params.prefixId) {
+    formData.append('prefixId', params.prefixId);
+  }
 
-    task.on(
-      'state_changed',
-      (snapshot) => {
-        if (params.onProgress && snapshot.totalBytes > 0) {
-          const pct = Math.min(
-            100,
-            Math.max(0, Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100))
-          );
-          params.onProgress(pct);
+  if (params.onProgress && typeof XMLHttpRequest !== 'undefined' && !params.fetchFn) {
+    return new Promise<StorageUploadResult>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/upload', true);
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && evt.total > 0) {
+          const pct = Math.min(100, Math.max(0, Math.round((evt.loaded / evt.total) * 100)));
+          params.onProgress?.(pct);
         }
-      },
-      (err) => {
-        reject(new Error(mapFirebaseStorageError(err)));
-      },
-      () => {
-        void getDownloadURL(task.snapshot.ref)
-          .then((url) => {
-            resolve({
-              url,
-              storagePath,
-              fileName: resolvedName,
-              sizeBytes: params.file.size,
-              contentType: resolvedType,
-              category: check.category,
-            });
-          })
-          .catch((err) => {
-            reject(new Error(mapFirebaseStorageError(err)));
+      };
+
+      xhr.onerror = () => {
+        reject(new Error('Falha de rede ao enviar arquivo para o Vercel Blob.'));
+      };
+
+      xhr.onload = () => {
+        let data: {
+          ok?: boolean;
+          url?: string;
+          storagePath?: string;
+          pathname?: string;
+          fileName?: string;
+          sizeBytes?: number;
+          contentType?: string;
+          category?: StorageUploadCategory;
+          error?: unknown;
+          code?: string;
+        } | null = null;
+        try {
+          data = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+        } catch {
+          data = null;
+        }
+
+        if (xhr.status >= 200 && xhr.status < 300 && data?.ok && data.url) {
+          params.onProgress?.(100);
+          resolve({
+            url: data.url,
+            storagePath: data.storagePath || data.pathname || data.url,
+            fileName: data.fileName || resolvedName,
+            sizeBytes: data.sizeBytes ?? params.file.size,
+            contentType: data.contentType || resolvedType,
+            category: data.category || check.category,
           });
-      }
-    );
+          return;
+        }
+
+        if (xhr.status === 503 || data?.code === 'BLOB_NOT_CONFIGURED') {
+          markVercelBlobUnavailable();
+        }
+        const errMsg = formatReadableError(
+          data?.error,
+          `Falha ao enviar arquivo para o Vercel Blob (HTTP ${xhr.status}).`
+        );
+        reject(new Error(errMsg));
+      };
+
+      xhr.send(formData);
+    });
+  }
+
+  const doFetch = params.fetchFn || fetch;
+  const res = await doFetch('/api/upload', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body: formData,
   });
+  const data = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    url?: string;
+    storagePath?: string;
+    pathname?: string;
+    fileName?: string;
+    sizeBytes?: number;
+    contentType?: string;
+    category?: StorageUploadCategory;
+    error?: unknown;
+    code?: string;
+  } | null;
+
+  if (!res.ok || !data?.ok || !data.url) {
+    if (res.status === 503 || data?.code === 'BLOB_NOT_CONFIGURED') {
+      markVercelBlobUnavailable();
+    }
+    throw new Error(
+      formatReadableError(
+        data?.error,
+        `Falha ao enviar arquivo para o Vercel Blob (HTTP ${res.status}).`
+      )
+    );
+  }
+
+  params.onProgress?.(100);
+  return {
+    url: data.url,
+    storagePath: data.storagePath || data.pathname || data.url,
+    fileName: data.fileName || resolvedName,
+    sizeBytes: data.sizeBytes ?? params.file.size,
+    contentType: data.contentType || resolvedType,
+    category: data.category || check.category,
+  };
 }
+
+// Compatibility alias for existing callers
+export const uploadFileToFirebaseStorage = uploadFileToVercelBlob;
 
 export interface AudioFallbackUploadResult {
   url: string;
   fileName: string;
-  source: 'firebase' | 'server';
+  source: 'vercel-blob' | 'firebase' | 'server';
 }
 
 export async function uploadAudioFileWithFallback(params: {
@@ -340,7 +407,8 @@ export async function uploadAudioFileWithFallback(params: {
   contentType?: string;
   prefixId?: string;
   onProgress?: (percent: number) => void;
-  firebaseUploadFn?: typeof uploadFileToFirebaseStorage;
+  firebaseUploadFn?: typeof uploadFileToVercelBlob;
+  blobUploadFn?: typeof uploadFileToVercelBlob;
   fetchFn?: typeof fetch;
 }): Promise<AudioFallbackUploadResult> {
   const resolvedName =
@@ -358,12 +426,12 @@ export async function uploadAudioFileWithFallback(params: {
     throw new Error(check.error);
   }
 
-  const firebaseUpload = params.firebaseUploadFn || uploadFileToFirebaseStorage;
+  const blobUpload = params.blobUploadFn || params.firebaseUploadFn || uploadFileToVercelBlob;
   const doFetch = params.fetchFn || fetch;
 
-  if (params.uid && !isFirebaseStorageUnavailable()) {
+  if (params.uid && !isVercelBlobUnavailable()) {
     try {
-      const stored = await firebaseUpload({
+      const stored = await blobUpload({
         uid: params.uid,
         file: params.file,
         fileName: resolvedName,
@@ -375,17 +443,16 @@ export async function uploadAudioFileWithFallback(params: {
       return {
         url: stored.url,
         fileName: stored.fileName,
-        source: 'firebase',
+        source: 'vercel-blob',
       };
     } catch (err) {
-      const code = extractStorageErrorCode(err);
+      const msg = formatReadableError(err, '');
       if (
-        UNAVAILABLE_STORAGE_CODES.has(code) ||
-        /não está disponível|não está configurado|Permissão negada no Firebase Storage|unknown/i.test(
-          err instanceof Error ? err.message : ''
+        /BLOB_READ_WRITE_TOKEN|não configurado|não está disponível|storage\/unknown|Permissão negada/i.test(
+          msg
         )
       ) {
-        markFirebaseStorageUnavailable();
+        markVercelBlobUnavailable();
       }
       if (params.onProgress) {
         params.onProgress(0);
@@ -408,11 +475,13 @@ export async function uploadAudioFileWithFallback(params: {
     ok?: boolean;
     url?: string;
     fileName?: string;
-    error?: string;
+    error?: unknown;
   } | null;
 
   if (!res.ok || !data?.ok || !data.url) {
-    throw new Error(data?.error || 'Não foi possível enviar o áudio MP3. Tente novamente.');
+    throw new Error(
+      formatReadableError(data?.error, 'Não foi possível enviar o áudio MP3. Tente novamente.')
+    );
   }
 
   if (params.onProgress) {
@@ -426,82 +495,73 @@ export async function uploadAudioFileWithFallback(params: {
   };
 }
 
-export async function listUserFirebaseStorageFiles(
-  uidRaw: string
+export async function listUserVercelBlobFiles(
+  _uidRaw?: string,
+  options?: { idToken?: string; fetchFn?: typeof fetch }
 ): Promise<StoredCloudFileItem[]> {
-  const uid = sanitizeId(uidRaw, 'user');
-  const categories: StorageUploadCategory[] = ['audio', 'backgrounds', 'documents', 'uploads'];
-  const items: StoredCloudFileItem[] = [];
+  const token = options?.idToken || (await getCurrentFirebaseIdToken());
+  const doFetch = options?.fetchFn || fetch;
+  const res = await doFetch('/api/blob/list', {
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  const data = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    files?: StoredCloudFileItem[];
+    error?: unknown;
+  } | null;
 
-  await Promise.all(
-    categories.map(async (category) => {
-      try {
-        const folderRef = ref(storage, `users/${uid}/${category}`);
-        const res = await listAll(folderRef);
-        await Promise.all(
-          res.items.slice(0, 50).map(async (itemRef) => {
-            try {
-              const [meta, url] = await Promise.all([
-                getMetadata(itemRef),
-                getDownloadURL(itemRef),
-              ]);
-              const displayName =
-                meta.customMetadata?.originalName ||
-                itemRef.name.replace(/^[a-z0-9]+-[a-z0-9]+-/, '') ||
-                itemRef.name;
-              items.push({
-                id: itemRef.fullPath,
-                name: displayName,
-                fullPath: itemRef.fullPath,
-                category,
-                url,
-                sizeBytes: meta.size || 0,
-                contentType: meta.contentType || 'application/octet-stream',
-                updatedAt: meta.updated || meta.timeCreated,
-              });
-            } catch {
-              // Skip unreadable individual object without failing full listing
-            }
-          })
-        );
-      } catch (err) {
-        const code =
-          err && typeof err === 'object' && 'code' in err
-            ? String((err as { code?: unknown }).code || '')
-            : '';
-        if (code === 'storage/unauthorized') {
-          throw new Error(mapFirebaseStorageError(err));
-        }
-      }
-    })
-  );
+  if (!res.ok || !data?.ok || !Array.isArray(data.files)) {
+    throw new Error(
+      formatReadableError(
+        data?.error,
+        'Não foi possível listar seus arquivos no Vercel Blob.'
+      )
+    );
+  }
 
-  return items.sort((a, b) =>
-    String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
-  );
+  return data.files;
 }
 
-export async function deleteFileFromFirebaseStorage(
+export const listUserFirebaseStorageFiles = listUserVercelBlobFiles;
+
+export async function deleteFileFromVercelBlob(
   storagePathOrUrl: string,
-  uidRaw?: string
+  _uidRaw?: string,
+  options?: { idToken?: string; fetchFn?: typeof fetch }
 ): Promise<void> {
   const trimmed = String(storagePathOrUrl || '').trim();
   if (!trimmed) return;
-  try {
-    const fileRef = ref(storage, trimmed);
-    if (uidRaw) {
-      const uid = sanitizeId(uidRaw, 'user');
-      if (!fileRef.fullPath.startsWith(`users/${uid}/`)) {
-        throw new Error('Você só pode excluir arquivos da sua própria conta.');
-      }
-    }
-    await deleteObject(fileRef);
-  } catch (err: unknown) {
-    const code =
-      err && typeof err === 'object' && 'code' in err
-        ? String((err as { code?: unknown }).code || '')
-        : '';
-    if (code === 'storage/object-not-found') return;
-    throw new Error(mapFirebaseStorageError(err));
+  const token = options?.idToken || (await getCurrentFirebaseIdToken());
+  const doFetch = options?.fetchFn || fetch;
+
+  const isUrl = /^https?:\/\//i.test(trimmed);
+  const res = await doFetch('/api/blob/delete', {
+    method: 'DELETE',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(isUrl ? { url: trimmed } : { pathname: trimmed }),
+  });
+
+  const data = (await res.json().catch(() => null)) as {
+    ok?: boolean;
+    error?: unknown;
+  } | null;
+
+  if (!res.ok || !data?.ok) {
+    throw new Error(
+      formatReadableError(
+        data?.error,
+        'Não foi possível excluir o arquivo do Vercel Blob.'
+      )
+    );
   }
 }
+
+export const deleteFileFromFirebaseStorage = deleteFileFromVercelBlob;

@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
+    "@vercel/blob": "^3.0.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "mammoth": "^1.13.0",

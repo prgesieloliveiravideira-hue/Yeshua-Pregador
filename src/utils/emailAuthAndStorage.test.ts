@@ -7,14 +7,17 @@ import {
 import {
   buildUserStoragePath,
   inferStorageCategoryFromFile,
-  isFirebaseStorageUnavailable,
-  isFirebaseStorageUrl,
-  mapFirebaseStorageError,
-  resetFirebaseStorageAvailability,
+  isCloudStorageUrl,
+  isVercelBlobUnavailable,
+  isVercelBlobUrl,
+  mapStorageError,
+  resetVercelBlobAvailability,
   sanitizeStorageFileName,
   uploadAudioFileWithFallback,
   validateStorageUploadFile,
 } from './firebaseStorageSync.ts';
+import { formatReadableError } from './errorFormat.ts';
+import { isOwnedVercelBlobTarget, parseBearerToken } from '../../server/blobStorage.ts';
 
 describe('emailAuth validation and error mapping', () => {
   it('validates login form inputs and trims email', () => {
@@ -101,96 +104,130 @@ describe('emailAuth validation and error mapping', () => {
   });
 });
 
-describe('firebaseStorageSync path sanitization, validation, and URL checks', () => {
+describe('formatReadableError (prevents [object Object] alerts)', () => {
+  it('extracts message from Error, plain objects, nested errors, and falls back safely', () => {
+    assert.equal(formatReadableError(new Error('Falha real')), 'Falha real');
+    assert.equal(formatReadableError({ message: 'Erro de formato' }), 'Erro de formato');
+    assert.equal(
+      formatReadableError({ error: { code: 'PAYLOAD_TOO_LARGE', message: 'Arquivo muito grande' } }),
+      'Arquivo muito grande'
+    );
+    assert.equal(
+      formatReadableError({ code: 500, detail: 'Timeout' }),
+      '{"code":500,"detail":"Timeout"}'
+    );
+    assert.equal(formatReadableError('[object Object]', 'Fallback seguro'), 'Fallback seguro');
+    assert.equal(formatReadableError({}, 'Fallback seguro'), 'Fallback seguro');
+    assert.equal(formatReadableError(null, 'Fallback seguro'), 'Fallback seguro');
+  });
+});
+
+describe('Vercel Blob path sanitization, validation, ownership, and fallback', () => {
   it('sanitizes filenames against traversal and special characters', () => {
     assert.equal(sanitizeStorageFileName('../../Música Culto (Ao Vivo).mp3'), 'Musica-Culto-Ao-Vivo.mp3');
     assert.equal(sanitizeStorageFileName('   '), 'arquivo');
   });
 
-  it('builds user-scoped storage paths matching storage.rules', () => {
-    const path = buildUserStoragePath('uid_123', 'audio', 'Fundo Oração.mp3', 'sermon-1');
-    assert.match(path, /^users\/uid_123\/audio\/sermon-1-Fundo-Oracao\.mp3$/);
+  it('builds user-scoped storage paths', () => {
+    const p = buildUserStoragePath('uid_123', 'audio', 'Fundo Oração.mp3', 'sermon-1');
+    assert.match(p, /^users\/uid_123\/audio\/sermon-1-Fundo-Oracao\.mp3$/);
   });
 
-  it('infers storage category accurately from file metadata', () => {
+  it('infers storage category accurately for audio, images, and .pptx/.docx documents', () => {
     assert.equal(
       inferStorageCategoryFromFile({ name: 'oracao.mp3', type: 'audio/mpeg' }),
       'audio'
     );
     assert.equal(
-      inferStorageCategoryFromFile({ name: 'celta.webp', type: 'image/webp' }),
+      inferStorageCategoryFromFile({ name: 'fundo.webp', type: 'image/webp' }),
       'backgrounds'
     );
     assert.equal(
       inferStorageCategoryFromFile({ name: 'esboco.docx', type: '' }),
       'documents'
     );
-  });
-
-  it('rejects blocked executable/html files and oversized payloads', () => {
-    const blocked = validateStorageUploadFile({
-      name: 'payload.html',
-      size: 1024,
-      type: 'text/html',
-    });
-    assert.equal(blocked.ok, false);
-
-    const tooBigBg = validateStorageUploadFile(
-      {
-        name: 'foto.png',
-        size: 12 * 1024 * 1024,
-        type: 'image/png',
-      },
-      'backgrounds'
-    );
-    assert.equal(tooBigBg.ok, false);
-
-    const validMp3 = validateStorageUploadFile(
-      {
-        name: 'fundo.mp3',
-        size: 2 * 1024 * 1024,
-        type: 'audio/mpeg',
-      },
-      'audio'
-    );
-    assert.equal(validMp3.ok, true);
-  });
-
-  it('detects Firebase Storage URLs and maps storage error codes', () => {
     assert.equal(
-      isFirebaseStorageUrl(
-        'https://firebasestorage.googleapis.com/v0/b/studied-vortex-pbcxw.firebasestorage.app/o/users%2F123%2Faudio%2Ftest.mp3?alt=media'
-      ),
+      inferStorageCategoryFromFile({ name: 'slides.pptx', type: '' }),
+      'documents'
+    );
+  });
+
+  it('rejects blocked executable/html/svg files and oversized payloads', () => {
+    assert.equal(
+      validateStorageUploadFile({ name: 'payload.html', size: 1024, type: 'text/html' }).ok,
+      false
+    );
+    assert.equal(
+      validateStorageUploadFile({ name: 'icon.svg', size: 1024, type: 'image/svg+xml' }).ok,
+      false
+    );
+    assert.equal(
+      validateStorageUploadFile({ name: 'foto.png', size: 12 * 1024 * 1024, type: 'image/png' }, 'backgrounds').ok,
+      false
+    );
+    assert.equal(
+      validateStorageUploadFile({ name: 'fundo.mp3', size: 2 * 1024 * 1024, type: 'audio/mpeg' }, 'audio').ok,
       true
     );
-    assert.equal(isFirebaseStorageUrl('data:image/jpeg;base64,abc'), false);
-    assert.match(
-      mapFirebaseStorageError({ code: 'storage/unauthorized' }),
-      /Permissão negada no Firebase Storage/i
-    );
-    assert.match(
-      mapFirebaseStorageError({ code: 'storage/unknown' }),
-      /não está disponível/i
-    );
-    assert.match(
-      mapFirebaseStorageError(
-        new Error('Firebase Storage: An unknown error occurred. (storage/unknown)')
-      ),
-      /não está disponível/i
+    assert.equal(
+      validateStorageUploadFile({ name: 'pregacao.pptx', size: 2 * 1024 * 1024 }, 'documents').ok,
+      true
     );
   });
 
-  it('falls back to /api/audio/upload when Firebase Storage returns storage/unknown and skips it on subsequent uploads', async () => {
-    resetFirebaseStorageAvailability();
-    let firebaseCalls = 0;
+  it('detects Vercel Blob URLs and maps storage error messages', () => {
+    const blobUrl =
+      'https://yeshua-pregador-g3ps-blob.public.blob.vercel-storage.com/users/uid_123/audio/test.mp3';
+    assert.equal(isVercelBlobUrl(blobUrl), true);
+    assert.equal(isCloudStorageUrl(blobUrl), true);
+    assert.equal(isVercelBlobUrl('https://evil.example.com/users/uid_123/audio/test.mp3'), false);
+    assert.match(
+      mapStorageError({ message: 'BLOB_READ_WRITE_TOKEN não configurado' }),
+      /BLOB_READ_WRITE_TOKEN/i
+    );
+    assert.match(
+      mapStorageError({ message: 'HTTP 401 Faça login' }),
+      /Faça login/i
+    );
+  });
+
+  it('enforces user ownership on Vercel Blob delete targets and parses bearer tokens', () => {
+    assert.equal(
+      parseBearerToken('Bearer abcdefghijklmnopqrstuvwxyz12345'),
+      'abcdefghijklmnopqrstuvwxyz12345'
+    );
+    assert.equal(parseBearerToken('Basic short'), null);
+
+    assert.equal(
+      isOwnedVercelBlobTarget(
+        'https://yeshua-pregador-g3ps-blob.public.blob.vercel-storage.com/users/uid_123/audio/test.mp3',
+        'uid_123'
+      ).ok,
+      true
+    );
+    assert.equal(
+      isOwnedVercelBlobTarget(
+        'https://yeshua-pregador-g3ps-blob.public.blob.vercel-storage.com/users/other_user/audio/test.mp3',
+        'uid_123'
+      ).ok,
+      false
+    );
+    assert.equal(
+      isOwnedVercelBlobTarget('https://evil.example.com/users/uid_123/audio/test.mp3', 'uid_123').ok,
+      false
+    );
+    assert.equal(isOwnedVercelBlobTarget('users/uid_123/../other/file.mp3', 'uid_123').ok, false);
+  });
+
+  it('falls back to /api/audio/upload when Vercel Blob is unavailable and skips it on subsequent uploads', async () => {
+    resetVercelBlobAvailability();
+    let blobCalls = 0;
     let serverCalls = 0;
     const dummyMp3 = new Blob(['ID3'], { type: 'audio/mpeg' });
 
-    const fakeFirebaseUpload = async () => {
-      firebaseCalls += 1;
-      throw new Error(
-        'Firebase Storage: An unknown error occurred, please check the error payload for server response. (storage/unknown)'
-      );
+    const fakeBlobUpload = async () => {
+      blobCalls += 1;
+      throw new Error('Armazenamento Vercel Blob não configurado (BLOB_READ_WRITE_TOKEN).');
     };
     const fakeFetch = (async () => {
       serverCalls += 1;
@@ -209,27 +246,27 @@ describe('firebaseStorageSync path sanitization, validation, and URL checks', ()
       file: dummyMp3,
       fileName: 'louvor.mp3',
       contentType: 'audio/mpeg',
-      firebaseUploadFn: fakeFirebaseUpload,
+      blobUploadFn: fakeBlobUpload,
       fetchFn: fakeFetch,
     });
     assert.equal(first.source, 'server');
     assert.equal(first.url, '/api/audio/aud-fallback-1.mp3');
-    assert.equal(firebaseCalls, 1);
+    assert.equal(blobCalls, 1);
     assert.equal(serverCalls, 1);
-    assert.equal(isFirebaseStorageUnavailable(), true);
+    assert.equal(isVercelBlobUnavailable(), true);
 
     const second = await uploadAudioFileWithFallback({
       uid: 'uid-123',
       file: dummyMp3,
       fileName: 'louvor2.mp3',
       contentType: 'audio/mpeg',
-      firebaseUploadFn: fakeFirebaseUpload,
+      blobUploadFn: fakeBlobUpload,
       fetchFn: fakeFetch,
     });
     assert.equal(second.source, 'server');
     assert.equal(second.url, '/api/audio/aud-fallback-2.mp3');
-    assert.equal(firebaseCalls, 1);
+    assert.equal(blobCalls, 1);
     assert.equal(serverCalls, 2);
-    resetFirebaseStorageAvailability();
+    resetVercelBlobAvailability();
   });
 });

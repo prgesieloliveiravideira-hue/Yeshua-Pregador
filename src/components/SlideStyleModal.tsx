@@ -27,7 +27,8 @@ import {
   createBackgroundAssetFromUrl,
 } from '../utils/backgroundLibrary';
 import { auth } from '../firebase';
-import { uploadFileToFirebaseStorage } from '../utils/firebaseStorageSync';
+import { uploadFileToVercelBlob } from '../utils/firebaseStorageSync';
+import { formatReadableError } from '../utils/errorFormat';
 import { SLIDE_BACKGROUND_ASSETS, SLIDE_BACKGROUND_LABELS } from '../utils/slideArt';
 import { resolveTopicSlide } from '../utils/slideUtils';
 import { clampSlideFontScale } from '../utils/versePagination';
@@ -201,7 +202,7 @@ export const SlideStyleModal: React.FC<SlideStyleModalProps> = ({
         if (currentUser) {
           const blob = await fetch(asset.dataUrl).then((r) => r.blob());
           const ext = asset.mimeType === 'image/webp' ? '.webp' : '.jpg';
-          const uploaded = await uploadFileToFirebaseStorage({
+          const uploaded = await uploadFileToVercelBlob({
             uid: currentUser.uid,
             file: blob,
             fileName: `${asset.name}${ext}`,
@@ -218,15 +219,13 @@ export const SlideStyleModal: React.FC<SlideStyleModalProps> = ({
         handleSetCustomBackground(created[0].dataUrl);
         flashStatus(
           created.length === 1
-            ? `Fundo "${created[0].name}" salvo${auth.currentUser ? ' no Firebase Storage' : ' no banco'} e aplicado no Slide ${safeIndex + 1}.`
-            : `${created.length} fundos salvos${auth.currentUser ? ' no Firebase Storage' : ' no banco'}!`
+            ? `Fundo "${created[0].name}" salvo${auth.currentUser ? ' no Vercel Blob' : ' no banco'} e aplicado no Slide ${safeIndex + 1}.`
+            : `${created.length} fundos salvos${auth.currentUser ? ' no Vercel Blob' : ' no banco'}!`
         );
       }
     } catch (err: unknown) {
       setUploadError(
-        err instanceof Error
-          ? err.message
-          : 'Não foi possível processar a imagem selecionada.'
+        formatReadableError(err, 'Não foi possível processar a imagem selecionada.')
       );
     } finally {
       setIsUploading(false);
