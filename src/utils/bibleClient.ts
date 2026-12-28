@@ -7,6 +7,7 @@ import {
   normalizeText,
   parseScriptureReference,
 } from '../data/bibleData';
+import { apiUrl } from './apiConfig';
 
 export interface BibleChapterResponse {
   book: BibleBookInfo;
@@ -154,7 +155,9 @@ export async function getDownloadedOfflineVersions(): Promise<Record<BibleVersio
 export async function downloadVersionForOffline(
   version: BibleVersion
 ): Promise<{ ok: boolean; versesCount: number }> {
-  const res = await fetch(`/api/bible/version-pack?version=${encodeURIComponent(version)}`);
+  const res = await fetch(
+    apiUrl(`/api/bible/version-pack?version=${encodeURIComponent(version)}`)
+  );
   if (!res.ok) {
     throw new Error('Falha ao baixar versão bíblica para modo offline.');
   }
@@ -209,9 +212,11 @@ export async function fetchBibleChapter(
   // Fetch from server API
   try {
     const res = await fetch(
-      `/api/bible/chapter?version=${encodeURIComponent(version)}&book=${encodeURIComponent(
-        String(bookMeta.number)
-      )}&chapter=${safeChapter}`
+      apiUrl(
+        `/api/bible/chapter?version=${encodeURIComponent(version)}&book=${encodeURIComponent(
+          String(bookMeta.number)
+        )}&chapter=${safeChapter}`
+      )
     );
     if (res.ok) {
       const data: BibleChapterResponse = await res.json();
@@ -239,7 +244,9 @@ export async function fetchBibleComparison(
 
   try {
     const res = await fetch(
-      `/api/bible/compare?book=${encodeURIComponent(String(bookMeta.number))}&chapter=${safeChapter}`
+      apiUrl(
+        `/api/bible/compare?book=${encodeURIComponent(String(bookMeta.number))}&chapter=${safeChapter}`
+      )
     );
     if (res.ok) {
       return await res.json();
@@ -286,9 +293,11 @@ export async function searchFullBible(
 
   try {
     const res = await fetch(
-      `/api/bible/search?version=${encodeURIComponent(version)}&q=${encodeURIComponent(
-        trimmed
-      )}&testament=${testament}&limit=${limit}`
+      apiUrl(
+        `/api/bible/search?version=${encodeURIComponent(version)}&q=${encodeURIComponent(
+          trimmed
+        )}&testament=${testament}&limit=${limit}`
+      )
     );
     if (res.ok) {
       return await res.json();

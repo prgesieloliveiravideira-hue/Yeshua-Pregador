@@ -24,6 +24,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { apiUrl } from '../utils/apiConfig';
 import {
   BibleVersion,
   OutlineImportAudit,
@@ -647,7 +648,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
           formData.append('photos', p.file, p.file.name || 'foto.jpg');
         }
 
-        const res = await fetch('/api/outline/import-photos', {
+        const res = await fetch(apiUrl('/api/outline/import-photos'), {
           method: 'POST',
           body: formData,
         });
@@ -684,7 +685,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
     setIsBusy(true);
     setBusyLabel('Gerando esboço estruturado com IA...');
     try {
-      const response = await fetch('/api/flourish', {
+      const response = await fetch(apiUrl('/api/flourish'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -805,7 +806,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
           ? 'noir'
           : visualStyleToSlideTheme(visualStyle as ResolvedSlideVisualStyle);
 
-      const response = await fetch('/api/slides/generate', {
+      const response = await fetch(apiUrl('/api/slides/generate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

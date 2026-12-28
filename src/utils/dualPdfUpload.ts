@@ -16,6 +16,7 @@ import {
 import { auth } from '../firebase';
 import { uploadFileToVercelBlob } from './firebaseStorageSync';
 import { formatReadableError } from './errorFormat';
+import { apiUrl } from './apiConfig';
 
 export const MAX_DUAL_PDF_CLIENT_BYTES = 50 * 1024 * 1024;
 const MAX_INLINE_MESSAGE_PDF_BYTES = 4 * 1024 * 1024;
@@ -846,7 +847,7 @@ export async function postDualPdfCrossReference(params: {
       await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
       try {
         const statusRes = await fetch(
-          `/api/outline/import-dual-pdf/status/${encodeURIComponent(jobId)}`,
+          apiUrl(`/api/outline/import-dual-pdf/status/${encodeURIComponent(jobId)}`),
           {
             method: 'GET',
             credentials: 'same-origin',
@@ -931,7 +932,7 @@ export async function postDualPdfCrossReference(params: {
   if (preparedCompactPayload) {
     onProgress?.('Cruzando slides e mensagem com a IA...');
     bodyPayload.asyncJob = true;
-    const jsonRes = await fetch('/api/outline/import-dual-pdf?async=1', {
+    const jsonRes = await fetch(apiUrl('/api/outline/import-dual-pdf?async=1'), {
       method: 'POST',
       credentials: 'same-origin',
       headers: {
@@ -1014,7 +1015,7 @@ export async function postDualPdfCrossReference(params: {
     fd.append('optionalInstruction', params.optionalInstruction.trim());
   }
 
-  const formRes = await fetch('/api/outline/import-dual-pdf?async=1', {
+  const formRes = await fetch(apiUrl('/api/outline/import-dual-pdf?async=1'), {
     method: 'POST',
     credentials: 'same-origin',
     headers: { Accept: 'application/json', 'X-Async-Job': '1' },

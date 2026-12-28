@@ -50,6 +50,7 @@ import {
   isRemoteDeviceTakeover,
   type FixedRoomOccupancyInfo,
 } from './projectionSessionRules';
+import { apiUrl, wsUrl } from './apiConfig';
 
 const FIXED_CONNECTED_STORAGE_KEY = 'ide_app_fixed_connected_code';
 
@@ -72,9 +73,7 @@ function setSavedFixedConnectedCode(code: string | null): void {
 }
 
 export function getProjectionWsUrl(): string {
-  if (typeof window === 'undefined') return 'ws://localhost:3000/ws/projection';
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${proto}//${window.location.host}/ws/projection`;
+  return wsUrl('/ws/projection');
 }
 
 export function getReceiverLink(
@@ -564,7 +563,9 @@ export function useProjectionHost({
         });
       }
       void fetch(
-        `/api/projection/session/${encodeURIComponent(roomCode)}?deviceId=${encodeURIComponent(myDeviceId)}`,
+        apiUrl(
+          `/api/projection/session/${encodeURIComponent(roomCode)}?deviceId=${encodeURIComponent(myDeviceId)}`
+        ),
         { method: 'DELETE', keepalive: true }
       ).catch(() => {});
 
@@ -618,7 +619,9 @@ export function useProjectionHost({
             lastSentTopicsSignature: lastServerTopicsSigRef.current,
             syncSeq: nextSeq,
           });
-          res = await fetch(`/api/projection/session/${encodeURIComponent(preferred)}`, {
+          res = await fetch(
+            apiUrl(`/api/projection/session/${encodeURIComponent(preferred)}`),
+            {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -635,7 +638,7 @@ export function useProjectionHost({
         }
 
         if (!res) {
-          res = await fetch('/api/projection/session', {
+          res = await fetch(apiUrl('/api/projection/session'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -683,7 +686,7 @@ export function useProjectionHost({
     (freshCode: string) => {
       const oldCode = codeRef.current;
       if (oldCode && oldCode !== freshCode && /^\d{6}$/.test(oldCode)) {
-        void fetch(`/api/projection/session/${encodeURIComponent(oldCode)}`, {
+        void fetch(apiUrl(`/api/projection/session/${encodeURIComponent(oldCode)}`), {
           method: 'DELETE',
         }).catch(() => {});
       }
@@ -745,7 +748,7 @@ export function useProjectionHost({
 
     const [serverCheck, firestoreCheck] = await Promise.all([
       withFastTimeout(
-        fetch(`/api/projection/session/${encodeURIComponent(fixedCode)}`)
+        fetch(apiUrl(`/api/projection/session/${encodeURIComponent(fixedCode)}`))
           .then(async (res) => {
             if (!res.ok) return { occupiedByOtherDevice: false };
             const data = (await res.json()) as {
@@ -1640,7 +1643,7 @@ export function useProjectionHost({
     }
     setCheckingPublicUrl(true);
     try {
-      const res = await fetch('/api/projection/public-status');
+      const res = await fetch(apiUrl('/api/projection/public-status'));
       if (res.ok) {
         const data = (await res.json()) as { publicUrlReachable?: boolean };
         setPublicUrlReachable(Boolean(data.publicUrlReachable));
@@ -2095,7 +2098,7 @@ export function useProjectionDisplay(initialCode = '') {
               qs.set('knownSig', cachedSig);
             }
             const res = await fetch(
-              `/api/projection/session/${encodeURIComponent(code)}?${qs.toString()}`
+              apiUrl(`/api/projection/session/${encodeURIComponent(code)}?${qs.toString()}`)
             );
             if (manualDisconnectRef.current || activeCodeRef.current !== code) return;
 

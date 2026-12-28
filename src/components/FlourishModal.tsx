@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X, Sparkles, Wand2, BookOpen, Clock, Loader2, CheckCircle2 } from 'lucide-react';
 import { BibleVersion, Sermon, SermonSlide, SermonTopic } from '../types';
+import { apiUrl } from '../utils/apiConfig';
 
 interface FlourishModalProps {
   isOpen: boolean;
@@ -42,7 +43,7 @@ export const FlourishModal: React.FC<FlourishModalProps> = ({
     setErrorMsg(null);
 
     try {
-      const response = await fetch('/api/flourish', {
+      const response = await fetch(apiUrl('/api/flourish'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

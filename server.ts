@@ -85,6 +85,71 @@ function resolvePort(): number {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
+
+  const DEFAULT_ALLOWED_ORIGINS = [
+    'https://yeshua-pregador.vercel.app',
+  ];
+  const DEV_ALLOWED_ORIGINS =
+    process.env.NODE_ENV !== 'production'
+      ? [
+          'http://localhost:3000',
+          'http://localhost:5173',
+          'http://127.0.0.1:3000',
+          'http://127.0.0.1:5173',
+        ]
+      : [];
+  const envAllowedOrigins = String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  const allowedOriginsSet = new Set([
+    ...DEFAULT_ALLOWED_ORIGINS,
+    ...DEV_ALLOWED_ORIGINS,
+    ...envAllowedOrigins,
+  ]);
+  const allowVercelPreviews = process.env.ALLOW_VERCEL_PREVIEWS === 'true';
+
+  const isAllowedCorsOrigin = (origin: string): boolean => {
+    const clean = origin.trim().replace(/\/+$/, '');
+    if (allowedOriginsSet.has(clean)) return true;
+    if (allowVercelPreviews && /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(clean)) {
+      return true;
+    }
+    return false;
+  };
+
+  // Explicit CORS allowlist for /api (never uses wildcard '*' on authenticated endpoints)
+  app.use('/api', (req, res, next) => {
+    const originHeader = req.headers.origin;
+    const origin = typeof originHeader === 'string' ? originHeader.trim() : '';
+
+    if (origin) {
+      res.setHeader('Vary', 'Origin');
+      if (isAllowedCorsOrigin(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader(
+          'Access-Control-Allow-Methods',
+          'GET, POST, PUT, PATCH, DELETE, OPTIONS'
+        );
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, Accept, X-Async-Job'
+        );
+        res.setHeader('Access-Control-Max-Age', '86400');
+        if (req.method === 'OPTIONS') {
+          return res.sendStatus(204);
+        }
+      } else if (req.method === 'OPTIONS') {
+        return res.sendStatus(403);
+      }
+    } else if (req.method === 'OPTIONS') {
+      return res.sendStatus(204);
+    }
+
+    return next();
+  });
+
   const httpServer = http.createServer(app);
   const projectionHub = new ProjectionHub();
   const PORT = resolvePort();
@@ -131,7 +196,6 @@ async function startServer() {
     const fileId = `wait-${Date.now()}-${crypto.randomUUID().slice(0, 8)}${ext}`;
     const targetPath = path.resolve(waitingPhotoStorageDir, fileId);
     fs.writeFileSync(targetPath, req.file.buffer);
-    res.setHeader('Access-Control-Allow-Origin', '*');
     return res.json({
       ok: true,
       url: `/api/projection/waiting-photo/${fileId}`,
@@ -197,11 +261,6 @@ async function startServer() {
   });
 
   // MP3 Audio Upload & Range Streaming for Sermon End / Background Worship Playback on Telão
-  app.options('/api/audio/:fileId', (_req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-    res.sendStatus(204);
-  });
 
   app.post('/api/audio/upload', (req, res) => {
     const contentType = String(req.headers['content-type'] || '');
@@ -284,11 +343,6 @@ async function startServer() {
   });
 
   // Projection Session REST Endpoints (Lookup & HTTP fallback creation + lightweight delta updates)
-  app.options('/api/projection/session/:code', (_req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, PATCH, OPTIONS');
-    res.sendStatus(204);
-  });
 
   app.post('/api/projection/session', (req, res) => {
     const body = (req.body || {}) as Record<string, unknown>;
@@ -301,7 +355,6 @@ async function startServer() {
   });
 
   app.patch('/api/projection/session/:code', (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
     const updated = projectionHub.updateRestRoom(req.params.code, req.body || {});
     if (!updated) {
       return res.status(404).json({

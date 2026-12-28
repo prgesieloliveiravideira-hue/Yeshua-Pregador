@@ -15,6 +15,7 @@ import { SlideCanvas } from './components/SlideCanvas';
 import { SlideFullscreenOverlay } from './components/SlideFullscreenOverlay';
 import { SlideStyleModal } from './components/SlideStyleModal';
 import { resolveSlideOverlayTopicIndex } from './utils/slideFullscreen';
+import { apiUrl } from './utils/apiConfig';
 import { FlourishModal } from './components/FlourishModal';
 import {
   AiPresentationWizardModal,
@@ -2724,8 +2725,9 @@ function PreacherConsoleApp({
     ): Promise<string> => {
       if (!track.url) return '';
       try {
-        const probe = await fetch(track.url, { method: 'HEAD' });
-        if (probe.ok) return track.url;
+        const probeUrl = track.url.startsWith('/api/') ? apiUrl(track.url) : track.url;
+        const probe = await fetch(probeUrl, { method: 'HEAD' });
+        if (probe.ok) return probeUrl;
       } catch {}
 
       let blob: Blob | null = null;
@@ -2788,13 +2790,13 @@ function PreacherConsoleApp({
           'file',
           new File([blob], track.fileName || 'audio-mensagem.mp3', { type: 'audio/mpeg' })
         );
-        const upRes = await fetch('/api/audio/upload', { method: 'POST', body: formData });
+        const upRes = await fetch(apiUrl('/api/audio/upload'), { method: 'POST', body: formData });
         const upData = (await upRes.json().catch(() => null)) as {
           ok?: boolean;
           url?: string;
         } | null;
         if (upRes.ok && upData?.ok && upData.url) {
-          const freshUrl = upData.url;
+          const freshUrl = upData.url.startsWith('/api/') ? apiUrl(upData.url) : upData.url;
           await saveAudioBlobLocally({
             key: freshUrl,
             blob,
@@ -3788,7 +3790,8 @@ function PreacherConsoleApp({
     const cached = await loadAudioBlobLocally(track.url);
     if (cached?.blob) return cached.blob;
     try {
-      const res = await fetch(track.url);
+      const fetchUrl = track.url.startsWith('/api/') ? apiUrl(track.url) : track.url;
+      const res = await fetch(fetchUrl);
       if (res.ok) {
         const blob = await res.blob();
         await saveAudioBlobLocally({

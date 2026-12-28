@@ -41,6 +41,7 @@ import {
   Share2,
   Maximize2,
 } from 'lucide-react';
+import { apiUrl } from '../utils/apiConfig';
 import {
   BibleVersion,
   Sermon,
@@ -1811,7 +1812,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
     setSlideGenSuccess(null);
 
     try {
-      const response = await fetch('/api/slides/generate', {
+      const response = await fetch(apiUrl('/api/slides/generate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

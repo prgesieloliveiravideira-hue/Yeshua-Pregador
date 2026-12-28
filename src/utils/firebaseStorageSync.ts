@@ -1,5 +1,6 @@
 import { sanitizeId } from './sermonSync';
 import { formatReadableError } from './errorFormat';
+import { apiUrl } from './apiConfig';
 
 export const VERCEL_BLOB_STORE_NAME = 'yeshua-pregador-g3ps-blob';
 
@@ -289,7 +290,7 @@ export async function uploadFileToVercelBlob(params: {
   if (params.onProgress && typeof XMLHttpRequest !== 'undefined' && !params.fetchFn) {
     return new Promise<StorageUploadResult>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/upload', true);
+      xhr.open('POST', apiUrl('/api/upload'), true);
       xhr.setRequestHeader('Authorization', `Bearer ${token}`);
 
       xhr.upload.onprogress = (evt) => {
@@ -350,7 +351,7 @@ export async function uploadFileToVercelBlob(params: {
   }
 
   const doFetch = params.fetchFn || fetch;
-  const res = await doFetch('/api/upload', {
+  const res = await doFetch(apiUrl('/api/upload'), {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}` },
     body: formData,
@@ -467,7 +468,7 @@ export async function uploadAudioFileWithFallback(params: {
       : new File([params.file], resolvedName, { type: resolvedType });
   formData.append('file', fileForForm);
 
-  const res = await doFetch('/api/audio/upload', {
+  const res = await doFetch(apiUrl('/api/audio/upload'), {
     method: 'POST',
     body: formData,
   });
@@ -489,7 +490,7 @@ export async function uploadAudioFileWithFallback(params: {
   }
 
   return {
-    url: data.url,
+    url: data.url.startsWith('/api/') ? apiUrl(data.url) : data.url,
     fileName: data.fileName || resolvedName,
     source: 'server',
   };
@@ -501,7 +502,7 @@ export async function listUserVercelBlobFiles(
 ): Promise<StoredCloudFileItem[]> {
   const token = options?.idToken || (await getCurrentFirebaseIdToken());
   const doFetch = options?.fetchFn || fetch;
-  const res = await doFetch('/api/blob/list', {
+  const res = await doFetch(apiUrl('/api/blob/list'), {
     method: 'GET',
     headers: {
       Accept: 'application/json',
@@ -539,7 +540,7 @@ export async function deleteFileFromVercelBlob(
   const doFetch = options?.fetchFn || fetch;
 
   const isUrl = /^https?:\/\//i.test(trimmed);
-  const res = await doFetch('/api/blob/delete', {
+  const res = await doFetch(apiUrl('/api/blob/delete'), {
     method: 'DELETE',
     headers: {
       'Content-Type': 'application/json',

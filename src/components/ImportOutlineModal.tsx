@@ -28,6 +28,7 @@ import {
 } from '../utils/dualPdfUpload';
 import { buildSermonFromOriginalDeck } from '../utils/originalDeckBuilder';
 import { auth } from '../firebase';
+import { apiUrl } from '../utils/apiConfig';
 import { uploadFileToFirebaseStorage } from '../utils/firebaseStorageSync';
 import { useBackButtonHandler } from '../utils/backNavigationRegistry';
 
@@ -209,7 +210,7 @@ async function postOutlineDesktopAware<T>(
         extraFields,
       });
 
-      const res = await fetch(url, {
+      const res = await fetch(apiUrl(url), {
         method: 'POST',
         credentials: 'same-origin',
         headers: {
@@ -244,7 +245,7 @@ async function postOutlineDesktopAware<T>(
 
   // 2) Resilient JSON base64 fallback if desktop iframe/proxy rejected multipart/form-data
   console.warn(`[IDE APP][ImportOutlineModal] Ativando fallback JSON base64 para ${url}`);
-  const res = await fetch(url, {
+  const res = await fetch(apiUrl(url), {
     method: 'POST',
     credentials: 'same-origin',
     headers: {
