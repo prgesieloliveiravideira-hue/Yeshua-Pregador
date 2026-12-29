@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import type { AppUiTheme } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
+import { GoogleDriveSyncButton } from './GoogleDriveSyncButton';
+
 
 export type ActiveTab =
   | 'home'
@@ -116,6 +118,7 @@ export const Header: React.FC<HeaderProps> = ({
             {/* Right: Install Shortcut + Light/Dark Pill Toggle + Google Drive & Account Shortcut */}
             <div className="flex items-center gap-2 sm:gap-3 shrink-0">
               <PWAInstallButton variant="header" />
+              <GoogleDriveSyncButton />
               <div
                 role="group"
                 aria-label="Alternar tema claro ou escuro"
