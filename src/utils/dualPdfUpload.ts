@@ -356,7 +356,13 @@ export async function uploadOriginalSlideImagesToCloudIfSignedIn(
             slide.imageDataUrl = uploaded.url;
           }
         } catch {
-          // Graceful fallback: keep compressed <=190KB data URL locally
+          // Graceful fallback: only compress this slide if cloud upload failed
+          if (slide.imageDataUrl.length > MAX_SLIDE_DATA_URL_CHARS) {
+            slide.imageDataUrl = await compressDataUrlToMaxChars(
+              slide.imageDataUrl,
+              MAX_SLIDE_DATA_URL_CHARS
+            );
+          }
         } finally {
           completed++;
         }
@@ -369,7 +375,7 @@ export async function uploadOriginalSlideImagesToCloudIfSignedIn(
 
 export async function extractOriginalPptxSlides(
   bytes: Uint8Array,
-  options?: { includeImages?: boolean }
+  options?: { includeImages?: boolean; preserveHighQuality?: boolean }
 ): Promise<{
   slideCount: number;
   combinedText: string;
@@ -377,6 +383,7 @@ export async function extractOriginalPptxSlides(
   originalSlides: ExtractedOriginalSlide[];
 }> {
   const includeImages = options?.includeImages ?? true;
+  const preserveHighQuality = options?.preserveHighQuality ?? Boolean(auth?.currentUser?.uid);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const minEocd = Math.max(0, bytes.length - 65557);
   let eocdOffset = -1;
@@ -439,7 +446,7 @@ export async function extractOriginalPptxSlides(
       if (rawData) {
         if (isXmlEntry) {
           xmlEntries.set(normName, utf8Decoder.decode(rawData));
-        } else if (isMediaEntry && rawData.length <= 10 * 1024 * 1024) {
+        } else if (isMediaEntry && rawData.length <= 25 * 1024 * 1024) {
           mediaEntries.set(normName.toLowerCase(), rawData);
         }
       }
@@ -453,7 +460,8 @@ export async function extractOriginalPptxSlides(
     mediaEntries,
     includeImages,
     maxDataUrlChars: MAX_SLIDE_DATA_URL_CHARS,
-    targetWidthPx: 1440,
+    targetWidthPx: preserveHighQuality ? 1920 : 1440,
+    preserveHighQuality,
   });
 }
 
@@ -465,6 +473,7 @@ async function renderPdfInBrowser(
     width: number;
     quality: number;
     extractPerPageTitles?: boolean;
+    preserveHighQuality?: boolean;
     onProgress?: (label: string) => void;
     progressPrefix?: string;
   }
@@ -517,14 +526,16 @@ async function renderPdfInBrowser(
             quality,
             toDataURL: true,
           })) as string;
-          if (dataUrl.length > MAX_SLIDE_DATA_URL_CHARS) {
+          if (!options.preserveHighQuality && dataUrl.length > MAX_SLIDE_DATA_URL_CHARS) {
             dataUrl = await compressDataUrlToMaxChars(dataUrl, MAX_SLIDE_DATA_URL_CHARS);
           }
+          const mimeMatch = /^data:(image\/[a-zA-Z0-9+.-]+);base64,/.exec(dataUrl);
+          const resolvedMime = mimeMatch?.[1]?.toLowerCase() || 'image/jpeg';
           const cleanB64 = dataUrl.includes(',') ? dataUrl.split(',').pop() || '' : dataUrl;
           if (cleanB64) {
             out.push({
               pageNumber: pageNum,
-              mimeType: 'image/jpeg',
+              mimeType: resolvedMime,
               dataBase64: cleanB64,
             });
           }
@@ -532,8 +543,14 @@ async function renderPdfInBrowser(
         return out;
       };
 
-      const initialWidth = pageCount > 18 ? Math.min(options.width, 1180) : options.width;
-      const initialQuality = pageCount > 18 ? Math.min(options.quality, 0.78) : options.quality;
+      const initialWidth =
+        options.preserveHighQuality || pageCount <= 18
+          ? options.width
+          : Math.min(options.width, 1180);
+      const initialQuality =
+        options.preserveHighQuality || pageCount <= 18
+          ? options.quality
+          : Math.min(options.quality, 0.78);
       const rendered = await renderBatch(initialWidth, initialQuality);
 
       pageImages.push(...rendered);
@@ -552,22 +569,27 @@ export async function extractOriginalDeckSlides(
   const isPptx =
     deckFile.fileKind === 'pptx' || deckFile.fileName.toLowerCase().endsWith('.pptx');
 
+  const preserveHighQuality = Boolean(auth?.currentUser?.uid);
   if (isPptx) {
-    onProgress?.('Renderizando slides originais do PowerPoint...');
-    const parsed = await extractOriginalPptxSlides(deckFile.bytes, { includeImages: true });
+    onProgress?.('Renderizando slides originais do PowerPoint em alta definição...');
+    const parsed = await extractOriginalPptxSlides(deckFile.bytes, {
+      includeImages: true,
+      preserveHighQuality,
+    });
     if (parsed.originalSlides.length === 0) {
       throw new Error('Nenhum slide encontrado no arquivo PowerPoint enviado.');
     }
     return await uploadOriginalSlideImagesToCloudIfSignedIn(parsed.originalSlides, onProgress);
   }
 
-  onProgress?.('Capturando imagem fiel de cada slide do PDF...');
+  onProgress?.('Capturando imagem fiel de cada slide do PDF em alta definição...');
   const rendered = await renderPdfInBrowser(deckFile.bytes, {
     renderImages: true,
     maxPages: 40,
-    width: 1440,
-    quality: 0.86,
+    width: preserveHighQuality ? 1920 : 1440,
+    quality: preserveHighQuality ? 0.94 : 0.86,
     extractPerPageTitles: true,
+    preserveHighQuality,
     onProgress,
     progressPrefix: 'Convertendo slide',
   });
@@ -747,13 +769,15 @@ export async function postDualPdfCrossReference(params: {
     preparedCompactPayload = true;
   } else {
     try {
+      const preserveHighQuality = Boolean(auth?.currentUser?.uid);
       onProgress?.('Capturando cada página do PDF de slides 100% fiel...');
       const rendered = await renderPdfInBrowser(slidesPdf.bytes, {
         renderImages: true,
         maxPages: 32,
-        width: 1440,
-        quality: 0.86,
+        width: preserveHighQuality ? 1920 : 1440,
+        quality: preserveHighQuality ? 0.94 : 0.86,
         extractPerPageTitles: true,
+        preserveHighQuality,
         onProgress,
         progressPrefix: 'Capturando slide',
       });

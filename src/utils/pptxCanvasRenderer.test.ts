@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import {
   buildPptxSlideRenderPlans,
   decodeXmlEntities,
+  encodeCanvasHighQuality,
   normalizeZipEntryPath,
   parsePresentationOrderAndSize,
   parseRelationshipsXml,
   parseThemePalette,
+  renderPptxSlidesToExtractedSlides,
   resolveOoxmlRelationshipTarget,
 } from './pptxCanvasRenderer';
 
@@ -274,4 +276,77 @@ test('buildPptxSlideRenderPlans resolves theme palette, master/layout inheritanc
   assert.equal(p2.singleFullBleedMediaKey, 'ppt/media/fullslide.jpg');
   assert.equal(p2.elements.length, 1);
   assert.equal(p2.elements[0].kind, 'image');
+});
+
+test('renderPptxSlidesToExtractedSlides preserves original >190KB full-bleed slide bytes in high-quality mode', async () => {
+  const presXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>
+      <p:sldSz cx="12192000" cy="6858000"/>
+    </p:presentation>`;
+  const presRels = `<?xml version="1.0" encoding="UTF-8"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+    </Relationships>`;
+  const slideXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" showMasterSp="0">
+      <p:cSld>
+        <p:spTree>
+          <p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>
+          <p:grpSpPr/>
+          <p:pic>
+            <p:nvPicPr><p:cNvPr id="2" name="FullHD"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+            <p:blipFill><a:blip r:embed="rImg"/></p:blipFill>
+            <p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="12192000" cy="6858000"/></a:xfrm></p:spPr>
+          </p:pic>
+        </p:spTree>
+      </p:cSld>
+    </p:sld>`;
+  const slideRels = `<?xml version="1.0" encoding="UTF-8"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/fullhd.png"/>
+    </Relationships>`;
+
+  const rawLargePng = new Uint8Array(250_000).fill(0xab);
+  const xmlEntries = new Map<string, string>([
+    ['ppt/presentation.xml', presXml],
+    ['ppt/_rels/presentation.xml.rels', presRels],
+    ['ppt/slides/slide1.xml', slideXml],
+    ['ppt/slides/_rels/slide1.xml.rels', slideRels],
+  ]);
+  const mediaEntries = new Map<string, Uint8Array>([['ppt/media/fullhd.png', rawLargePng]]);
+
+  const result = await renderPptxSlidesToExtractedSlides({
+    xmlEntries,
+    mediaEntries,
+    includeImages: true,
+    maxDataUrlChars: 190_000,
+    preserveHighQuality: true,
+  });
+
+  assert.equal(result.originalSlides.length, 1);
+  assert.ok(result.originalSlides[0].imageDataUrl?.startsWith('data:image/png;base64,'));
+  assert.ok(
+    (result.originalSlides[0].imageDataUrl?.length || 0) > 300_000,
+    'expected lossless full-size data URL without 190KB crushing'
+  );
+});
+
+test('encodeCanvasHighQuality keeps lossless PNG when reasonable and falls back to high-quality WebP', () => {
+  const smallPng = 'data:image/png;base64,' + 'A'.repeat(1000);
+  const fakeSmallCanvas = {
+    toDataURL: (mime: string) => (mime === 'image/png' ? smallPng : 'data:image/webp;base64,BBB'),
+  } as unknown as HTMLCanvasElement;
+  assert.equal(encodeCanvasHighQuality(fakeSmallCanvas), smallPng);
+
+  const hugePng = 'data:image/png;base64,' + 'A'.repeat(5_000_000);
+  const highWebp = 'data:image/webp;base64,' + 'B'.repeat(400_000);
+  const fakeHugeCanvas = {
+    toDataURL: (mime: string, q?: number) => {
+      if (mime === 'image/png') return hugePng;
+      if (mime === 'image/webp' && q === 0.95) return highWebp;
+      return 'data:image/jpeg;base64,CCC';
+    },
+  } as unknown as HTMLCanvasElement;
+  assert.equal(encodeCanvasHighQuality(fakeHugeCanvas), highWebp);
 });

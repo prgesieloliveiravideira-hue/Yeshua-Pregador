@@ -2071,18 +2071,34 @@ export function compressCanvasToTargetChars(
   return best;
 }
 
+const HIGH_QUALITY_PNG_MAX_CHARS = 4_700_000; // ~3.5 MB raw PNG
+
+export function encodeCanvasHighQuality(canvas: HTMLCanvasElement): string {
+  const pngUrl = canvas.toDataURL('image/png');
+  if (pngUrl.length <= HIGH_QUALITY_PNG_MAX_CHARS) {
+    return pngUrl;
+  }
+  const webpUrl = canvas.toDataURL('image/webp', 0.95);
+  if (webpUrl.startsWith('data:image/webp') && webpUrl.length < pngUrl.length) {
+    return webpUrl;
+  }
+  return canvas.toDataURL('image/jpeg', 0.94);
+}
+
 export async function renderPptxSlidesToExtractedSlides(params: {
   xmlEntries: Map<string, string>;
   mediaEntries: Map<string, Uint8Array>;
   includeImages: boolean;
   maxDataUrlChars?: number;
   targetWidthPx?: number;
+  preserveHighQuality?: boolean;
 }): Promise<{
   slideCount: number;
   combinedText: string;
   summaryForPrompt: string;
   originalSlides: ExtractedOriginalSlide[];
 }> {
+  const preserveHighQuality = Boolean(params.preserveHighQuality);
   const maxDataUrlChars = params.maxDataUrlChars ?? 190_000;
   const availableMediaKeys = new Set(Array.from(params.mediaEntries.keys()).map((k) => k.toLowerCase()));
   const plans = buildPptxSlideRenderPlans({
@@ -2120,14 +2136,14 @@ export async function renderPptxSlidesToExtractedSlides(params: {
       const mime = mimeFromMediaPath(plan.singleFullBleedMediaKey);
       if (rawBytes && (mime === 'image/jpeg' || mime === 'image/png' || mime === 'image/webp')) {
         const directUrl = `data:${mime};base64,${uint8ArrayToBase64(rawBytes)}`;
-        if (directUrl.length <= maxDataUrlChars) {
+        if (preserveHighQuality || directUrl.length <= maxDataUrlChars) {
           imageDataUrl = directUrl;
         }
       }
     }
 
     if (!imageDataUrl && canRenderCanvas) {
-      const targetW = params.targetWidthPx ?? 1440;
+      const targetW = params.targetWidthPx ?? (preserveHighQuality ? 1920 : 1440);
       const ratio = plan.slideHeightEmu / Math.max(1, plan.slideWidthEmu);
       const canvasW = targetW;
       const canvasH = Math.max(360, Math.round(targetW * ratio));
@@ -2140,6 +2156,8 @@ export async function renderPptxSlidesToExtractedSlides(params: {
       const ctx = canvas.getContext('2d');
 
       if (ctx) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(0, 0, canvasW, canvasH);
 
@@ -2244,7 +2262,9 @@ export async function renderPptxSlidesToExtractedSlides(params: {
           ctx.restore();
         }
 
-        imageDataUrl = compressCanvasToTargetChars(canvas, maxDataUrlChars);
+        imageDataUrl = preserveHighQuality
+          ? encodeCanvasHighQuality(canvas)
+          : compressCanvasToTargetChars(canvas, maxDataUrlChars);
       }
     } else if (params.includeImages && plan.singleFullBleedMediaKey) {
       const rawBytes = params.mediaEntries.get(plan.singleFullBleedMediaKey);
