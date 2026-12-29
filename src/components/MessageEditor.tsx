@@ -40,7 +40,17 @@ import {
   Download,
   Share2,
   Maximize2,
+  GripVertical,
 } from 'lucide-react';
+import {
+  type DropPosition,
+  type RowMenuPlacement,
+  computeRowMenuPlacement,
+  loadSavedSermonOrder,
+  reorderSermonIds,
+  saveSermonOrder,
+  sortSermonsByOrder,
+} from '../utils/sermonOrdering';
 import { apiUrl } from '../utils/apiConfig';
 import {
   BibleVersion,
@@ -120,6 +130,7 @@ interface MessageEditorProps {
   onToggleFavoriteSermon: (id: string) => void;
   onMoveSermonToFolder: (id: string, folderName: string) => void;
   onMoveSermonToSubFolder: (id: string, subFolderName: string) => void;
+  onReorderSermons?: (orderedIds: string[]) => void;
   onEnterPulpitWithSermon: (sermon: Sermon) => void;
   onOpenFlourish: () => void;
   onOpenImport: () => void;
@@ -224,6 +235,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
   onToggleFavoriteSermon,
   onMoveSermonToFolder,
   onMoveSermonToSubFolder,
+  onReorderSermons,
   onEnterPulpitWithSermon,
   onOpenFlourish,
   onOpenImport,
@@ -269,6 +281,20 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
   const [folderSearchQuery, setFolderSearchQuery] = useState('');
   const [showAddMenu, setShowAddMenu] = useState(false);
   const [openRowMenuId, setOpenRowMenuId] = useState<string | null>(null);
+  const [rowMenuPlacement, setRowMenuPlacement] = useState<RowMenuPlacement>({
+    placement: 'down',
+    maxHeightPx: 360,
+  });
+  const [customSermonOrder, setCustomSermonOrder] = useState<string[]>(() =>
+    loadSavedSermonOrder()
+  );
+  const [draggingSermonId, setDraggingSermonId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{
+    id: string;
+    position: DropPosition;
+  } | null>(null);
+  const suppressClickAfterDragRef = useRef(false);
+  const openRowMenuContainerRef = useRef<HTMLDivElement | null>(null);
   const [confirmDeleteSermonId, setConfirmDeleteSermonId] = useState<string | null>(null);
   const [confirmDeleteFolder, setConfirmDeleteFolder] = useState(false);
   const [confirmDeleteThemeFolder, setConfirmDeleteThemeFolder] = useState(false);
@@ -280,6 +306,29 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
   // Preached records ("Já Ministrei") states
   const [isPreachedModalOpen, setIsPreachedModalOpen] = useState(false);
   const [modalSermon, setModalSermon] = useState<Sermon | null>(null);
+
+  useEffect(() => {
+    if (!openRowMenuId) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        openRowMenuContainerRef.current &&
+        !openRowMenuContainerRef.current.contains(e.target as Node)
+      ) {
+        setOpenRowMenuId(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenRowMenuId(null);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [openRowMenuId]);
 
   useBackButtonHandler(showAddMenu, () => setShowAddMenu(false));
   useBackButtonHandler(openRowMenuId !== null, () => setOpenRowMenuId(null));
@@ -452,7 +501,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
 
   const folderSermons = useMemo(() => {
     const q = folderSearchQuery.trim().toLowerCase();
-    return sermons.filter((s) => {
+    const filtered = sermons.filter((s) => {
       const sFolder = s.folder?.trim() || 'Pregação';
       if (screenView === 'favorites') {
         if (!s.isFavorite) return false;
@@ -467,7 +516,8 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
         (s.subFolder || '').toLowerCase().includes(q)
       );
     });
-  }, [sermons, screenView, selectedFolder, folderSearchQuery]);
+    return sortSermonsByOrder(filtered, customSermonOrder);
+  }, [sermons, screenView, selectedFolder, folderSearchQuery, customSermonOrder]);
 
   // =========================================================================
   // VIEW 1: FOLDERS OVERVIEW ("Pastas Organizadas")
@@ -728,25 +778,154 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
       }))
       .filter((g) => g.items.length > 0);
 
+    const commitSermonReorder = (
+      draggedId: string,
+      targetId: string,
+      position: DropPosition
+    ) => {
+      const nextOrder = reorderSermonIds(
+        sermons,
+        customSermonOrder,
+        draggedId,
+        targetId,
+        position
+      );
+      setCustomSermonOrder(nextOrder);
+      saveSermonOrder(nextOrder);
+      onReorderSermons?.(nextOrder);
+    };
+
     const renderSermonRow = (s: Sermon) => {
       const showSubtitle =
         Boolean(s.theme?.trim()) &&
         s.theme.trim().toLowerCase() !== s.title.trim().toLowerCase();
       const isRowMenuOpen = openRowMenuId === s.id;
       const isConfirmDelete = confirmDeleteSermonId === s.id;
+      const isDragging = draggingSermonId === s.id;
+      const isDropBefore = dropTarget?.id === s.id && dropTarget.position === 'before';
+      const isDropAfter = dropTarget?.id === s.id && dropTarget.position === 'after';
       const sermonFolder = s.folder?.trim() || 'Pregação';
       const currentTheme = getSermonThemeFolder(s);
+      const isDraggable = !isConfirmDelete && !isRowMenuOpen;
+      const draggedSermon = draggingSermonId
+        ? sermons.find((item) => item.id === draggingSermonId)
+        : undefined;
+      const canAcceptDrop =
+        Boolean(draggedSermon) &&
+        draggedSermon!.id !== s.id &&
+        (!isPreachingFolder ||
+          Boolean(selectedPreachingTheme) ||
+          getSermonThemeFolder(draggedSermon!) === currentTheme);
 
       return (
         <div
           key={s.id}
+          data-testid={`sermon-row-${s.id}`}
+          draggable={isDraggable}
+          onDragStart={(e) => {
+            if (!isDraggable) {
+              e.preventDefault();
+              return;
+            }
+            setOpenRowMenuId(null);
+            setDraggingSermonId(s.id);
+            setDropTarget(null);
+            e.dataTransfer.effectAllowed = 'move';
+            try {
+              e.dataTransfer.setData('text/plain', s.id);
+            } catch {
+              // Ignore restricted dataTransfer environments
+            }
+          }}
+          onDragOver={(e) => {
+            if (!canAcceptDrop) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            const rect = e.currentTarget.getBoundingClientRect();
+            const position: DropPosition =
+              e.clientY - rect.top < rect.height / 2 ? 'before' : 'after';
+            if (
+              !dropTarget ||
+              dropTarget.id !== s.id ||
+              dropTarget.position !== position
+            ) {
+              setDropTarget({ id: s.id, position });
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDropTarget((prev) => (prev?.id === s.id ? null : prev));
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            const draggedId =
+              draggingSermonId ||
+              (() => {
+                try {
+                  return e.dataTransfer.getData('text/plain');
+                } catch {
+                  return '';
+                }
+              })();
+            if (draggedId && draggedId !== s.id && canAcceptDrop) {
+              const rect = e.currentTarget.getBoundingClientRect();
+              const position: DropPosition =
+                e.clientY - rect.top < rect.height / 2 ? 'before' : 'after';
+              commitSermonReorder(draggedId, s.id, position);
+              suppressClickAfterDragRef.current = true;
+              window.setTimeout(() => {
+                suppressClickAfterDragRef.current = false;
+              }, 120);
+            }
+            setDraggingSermonId(null);
+            setDropTarget(null);
+          }}
+          onDragEnd={() => {
+            setDraggingSermonId(null);
+            setDropTarget(null);
+            suppressClickAfterDragRef.current = true;
+            window.setTimeout(() => {
+              suppressClickAfterDragRef.current = false;
+            }, 120);
+          }}
           onClick={() => {
+            if (suppressClickAfterDragRef.current || draggingSermonId) return;
             onSelectSermon(s.id);
             onChangeScreenView('editor');
           }}
-          className="relative rounded-xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] px-5 py-4 shadow-2xs hover:border-[#F5B700]/80 transition-all cursor-pointer"
+          title="Arraste para cima ou para baixo para reordenar"
+          className={`group relative rounded-xl border bg-white dark:bg-[#111722] px-4 sm:px-5 py-4 shadow-2xs transition-all select-none ${
+            isRowMenuOpen ? 'z-40' : 'z-0'
+          } ${
+            isDraggable ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+          } ${
+            isDragging
+              ? 'opacity-45 scale-[0.99] border-[#F5B700] shadow-md'
+              : 'border-[#E5E0D5] dark:border-slate-800 hover:border-[#F5B700]/80'
+          }`}
         >
-          <div className="flex items-center justify-between gap-4">
+          {isDropBefore && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -top-2 left-3 right-3 h-1 rounded-full bg-[#F5B700] shadow-xs"
+            />
+          )}
+          {isDropAfter && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -bottom-2 left-3 right-3 h-1 rounded-full bg-[#F5B700] shadow-xs"
+            />
+          )}
+
+          <div className="flex items-center justify-between gap-3 sm:gap-4">
+            <div
+              aria-hidden="true"
+              className="hidden sm:flex items-center justify-center shrink-0 text-stone-300 dark:text-slate-600 group-hover:text-[#D99B00] transition-colors"
+            >
+              <GripVertical className="w-4 h-4" />
+            </div>
+
             <div className="min-w-0 flex-1 space-y-1">
               <h3 className="font-display text-sm sm:text-[15px] font-bold text-stone-900 dark:text-white truncate">
                 {s.title}
@@ -784,13 +963,13 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
 
             {/* Right actions: Download, Favorite Star, 3-dot Menu */}
             <div
-              className="flex items-center gap-1.5 sm:gap-2 shrink-0"
+              className="flex items-center gap-1.5 sm:gap-2 shrink-0 cursor-auto"
               onClick={(e) => e.stopPropagation()}
             >
               <button
                 type="button"
                 onClick={() => downloadSermonOutlineTxt(s)}
-                className="p-1.5 rounded-lg text-stone-400 hover:text-stone-700 dark:text-slate-400 dark:hover:text-white hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors"
+                className="p-1.5 rounded-lg text-stone-400 hover:text-stone-700 dark:text-slate-400 dark:hover:text-white hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                 title="Baixar esboço (.txt)"
                 aria-label={`Baixar ${s.title}`}
               >
@@ -800,7 +979,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
               <button
                 type="button"
                 onClick={() => onToggleFavoriteSermon(s.id)}
-                className="p-1.5 rounded-lg hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors"
+                className="p-1.5 rounded-lg hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                 title={s.isFavorite ? 'Remover dos favoritos' : 'Marcar como favorita'}
                 aria-label={s.isFavorite ? 'Desfavoritar mensagem' : 'Favoritar mensagem'}
               >
@@ -813,143 +992,176 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                 />
               </button>
 
-              <div className="relative">
+              <div
+                className="relative"
+                ref={isRowMenuOpen ? openRowMenuContainerRef : undefined}
+              >
                 <button
                   type="button"
-                  onClick={() =>
-                    setOpenRowMenuId(isRowMenuOpen ? null : s.id)
-                  }
-                  className="p-1.5 rounded-lg text-stone-400 hover:text-stone-700 dark:text-slate-400 dark:hover:text-white hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors"
+                  data-testid={`row-menu-btn-${s.id}`}
+                  onClick={(e) => {
+                    if (isRowMenuOpen) {
+                      setOpenRowMenuId(null);
+                      return;
+                    }
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setRowMenuPlacement(
+                      computeRowMenuPlacement({
+                        buttonTop: rect.top,
+                        buttonBottom: rect.bottom,
+                        viewportHeight: window.innerHeight,
+                        topReservedPx: 72,
+                        bottomReservedPx: 88,
+                        preferredHeightPx: 380,
+                      })
+                    );
+                    setOpenRowMenuId(s.id);
+                  }}
+                  className="p-1.5 rounded-lg text-stone-400 hover:text-stone-700 dark:text-slate-400 dark:hover:text-white hover:bg-stone-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                   title="Mais ações"
                   aria-label={`Ações para ${s.title}`}
+                  aria-expanded={isRowMenuOpen}
                 >
                   <MoreVertical className="w-4 h-4" />
                 </button>
 
                 {isRowMenuOpen && (
-                  <div className="absolute right-0 top-9 z-30 w-52 rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] p-1.5 shadow-xl space-y-0.5 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenRowMenuId(null);
-                        onSelectSermon(s.id);
-                        onChangeScreenView('editor');
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
-                    >
-                      <Edit2 className="w-3.5 h-3.5 text-[#D99B00]" />
-                      <span>Editar Esboço</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenRowMenuId(null);
-                        onEnterPulpitWithSermon(s);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
-                    >
-                      <Play className="w-3.5 h-3.5 text-[#D99B00]" />
-                      <span>Iniciar Pregação</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenRowMenuId(null);
-                        onSelectSermon(s.id);
-                        onOpenProjection();
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
-                    >
-                      <Tv className="w-3.5 h-3.5 text-[#D99B00]" />
-                      <span>Projetar no Telão</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenRowMenuId(null);
-                        setModalSermon(s);
-                        setIsPreachedModalOpen(true);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
-                    >
-                      <CalendarCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                      <span>Já Ministrei (Datas)</span>
-                    </button>
-
-                    {onExportSingleSermonBackup && (
+                  <div
+                    data-testid={`row-menu-popover-${s.id}`}
+                    style={{ maxHeight: `${rowMenuPlacement.maxHeightPx}px` }}
+                    className={`absolute right-0 z-50 w-56 flex flex-col rounded-xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] shadow-2xl text-xs overflow-hidden ${
+                      rowMenuPlacement.placement === 'up'
+                        ? 'bottom-full mb-2'
+                        : 'top-full mt-2'
+                    }`}
+                  >
+                    <div className="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-0.5">
                       <button
                         type="button"
-                        data-testid={`row-menu-backup-${s.id}`}
                         onClick={() => {
                           setOpenRowMenuId(null);
-                          handleExportIndividualBackup(s);
+                          onSelectSermon(s.id);
+                          onChangeScreenView('editor');
                         }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800 cursor-pointer"
                       >
-                        <HardDrive className="w-3.5 h-3.5 text-[#D99B00]" />
-                        <span>Backup da Mensagem (.json)</span>
+                        <Edit2 className="w-3.5 h-3.5 text-[#D99B00]" />
+                        <span>Editar Esboço</span>
                       </button>
-                    )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenRowMenuId(null);
+                          onEnterPulpitWithSermon(s);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5 text-[#D99B00]" />
+                        <span>Iniciar Pregação</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenRowMenuId(null);
+                          onSelectSermon(s.id);
+                          onOpenProjection();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <Tv className="w-3.5 h-3.5 text-[#D99B00]" />
+                        <span>Projetar no Telão</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenRowMenuId(null);
+                          setModalSermon(s);
+                          setIsPreachedModalOpen(true);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800 cursor-pointer"
+                      >
+                        <CalendarCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                        <span>Já Ministrei (Datas)</span>
+                      </button>
 
-                    {sermonFolder === 'Pregação' && orderedThemeNames.length > 1 && (
-                      <div className="border-t border-[#EFECE4] dark:border-slate-800 pt-1 mt-1">
-                        <span className="block px-2.5 py-1 text-[10px] font-mono uppercase text-stone-400">
-                          Tema em Pregação:
-                        </span>
-                        {orderedThemeNames
-                          .filter((themeOpt) => themeOpt !== currentTheme)
-                          .map((themeOpt) => (
-                            <button
-                              key={themeOpt}
-                              type="button"
-                              onClick={() => {
-                                onMoveSermonToSubFolder(s.id, themeOpt);
-                                setOpenRowMenuId(null);
-                              }}
-                              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-stone-700 dark:text-slate-200 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
-                            >
-                              <Folder className="w-3 h-3 text-[#D99B00]" />
-                              <span className="truncate">{themeOpt}</span>
-                            </button>
-                          ))}
-                      </div>
-                    )}
+                      {onExportSingleSermonBackup && (
+                        <button
+                          type="button"
+                          data-testid={`row-menu-backup-${s.id}`}
+                          onClick={() => {
+                            setOpenRowMenuId(null);
+                            handleExportIndividualBackup(s);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-stone-800 dark:text-slate-100 hover:bg-[#FAF8F4] dark:hover:bg-slate-800 cursor-pointer"
+                        >
+                          <HardDrive className="w-3.5 h-3.5 text-[#D99B00]" />
+                          <span>Backup da Mensagem (.json)</span>
+                        </button>
+                      )}
 
-                    {folders.length > 1 && (
-                      <div className="border-t border-[#EFECE4] dark:border-slate-800 pt-1 mt-1">
-                        <span className="block px-2.5 py-1 text-[10px] font-mono uppercase text-stone-400">
-                          Mover para pasta:
-                        </span>
-                        {folders
-                          .filter((f) => f !== sermonFolder)
-                          .map((targetF) => (
-                            <button
-                              key={targetF}
-                              type="button"
-                              onClick={() => {
-                                onMoveSermonToFolder(s.id, targetF);
-                                setOpenRowMenuId(null);
-                              }}
-                              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-stone-700 dark:text-slate-200 hover:bg-[#FAF8F4] dark:hover:bg-slate-800"
-                            >
-                              <Folder className="w-3 h-3 text-[#D99B00]" />
-                              <span className="truncate">{targetF}</span>
-                            </button>
-                          ))}
-                      </div>
-                    )}
+                      {sermonFolder === 'Pregação' && orderedThemeNames.length > 1 && (
+                        <div className="border-t border-[#EFECE4] dark:border-slate-800 pt-1 mt-1">
+                          <span className="block px-2.5 py-1 text-[10px] font-mono uppercase text-stone-400">
+                            Tema em Pregação:
+                          </span>
+                          {orderedThemeNames
+                            .filter((themeOpt) => themeOpt !== currentTheme)
+                            .map((themeOpt) => (
+                              <button
+                                key={themeOpt}
+                                type="button"
+                                onClick={() => {
+                                  onMoveSermonToSubFolder(s.id, themeOpt);
+                                  setOpenRowMenuId(null);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-stone-700 dark:text-slate-200 hover:bg-[#FAF8F4] dark:hover:bg-slate-800 cursor-pointer"
+                              >
+                                <Folder className="w-3 h-3 text-[#D99B00] shrink-0" />
+                                <span className="truncate">{themeOpt}</span>
+                              </button>
+                            ))}
+                        </div>
+                      )}
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOpenRowMenuId(null);
-                        setConfirmDeleteSermonId(s.id);
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 border-t border-[#EFECE4] dark:border-slate-800 mt-1"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Excluir Mensagem</span>
-                    </button>
+                      {folders.length > 1 && (
+                        <div className="border-t border-[#EFECE4] dark:border-slate-800 pt-1 mt-1">
+                          <span className="block px-2.5 py-1 text-[10px] font-mono uppercase text-stone-400">
+                            Mover para pasta:
+                          </span>
+                          {folders
+                            .filter((f) => f !== sermonFolder)
+                            .map((targetF) => (
+                              <button
+                                key={targetF}
+                                type="button"
+                                onClick={() => {
+                                  onMoveSermonToFolder(s.id, targetF);
+                                  setOpenRowMenuId(null);
+                                }}
+                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-stone-700 dark:text-slate-200 hover:bg-[#FAF8F4] dark:hover:bg-slate-800 cursor-pointer"
+                              >
+                                <Folder className="w-3 h-3 text-[#D99B00] shrink-0" />
+                                <span className="truncate">{targetF}</span>
+                              </button>
+                            ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="shrink-0 border-t border-[#EFECE4] dark:border-slate-800 bg-white dark:bg-[#111722] p-1.5">
+                      <button
+                        type="button"
+                        data-testid={`row-menu-delete-${s.id}`}
+                        onClick={() => {
+                          setOpenRowMenuId(null);
+                          setConfirmDeleteSermonId(s.id);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Excluir Mensagem</span>
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -959,7 +1171,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
           {isConfirmDelete && (
             <div
               onClick={(e) => e.stopPropagation()}
-              className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-900 dark:text-rose-200"
+              className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-900 dark:text-rose-200 cursor-auto"
             >
               <span>Excluir esta mensagem permanentemente?</span>
               <div className="flex items-center gap-2">
@@ -969,14 +1181,14 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
                     onDeleteSermon(s.id);
                     setConfirmDeleteSermonId(null);
                   }}
-                  className="rounded-lg bg-rose-600 px-3 py-1 font-bold text-white"
+                  className="rounded-lg bg-rose-600 px-3 py-1 font-bold text-white cursor-pointer"
                 >
                   Excluir
                 </button>
                 <button
                   type="button"
                   onClick={() => setConfirmDeleteSermonId(null)}
-                  className="px-2 py-1 font-semibold text-stone-600 dark:text-slate-300"
+                  className="px-2 py-1 font-semibold text-stone-600 dark:text-slate-300 cursor-pointer"
                 >
                   Cancelar
                 </button>
@@ -988,7 +1200,10 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
     };
 
     return (
-      <div className="mx-auto max-w-5xl px-4 sm:px-6 py-5 space-y-4">
+      <div
+        data-testid="sermon-list-container"
+        className="mx-auto max-w-5xl px-4 sm:px-6 pt-5 pb-40 sm:pb-48 space-y-4"
+      >
         {/* Inline confirmation banner if user clicked delete main folder */}
         {confirmDeleteFolder && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs text-rose-900 dark:text-rose-200">
