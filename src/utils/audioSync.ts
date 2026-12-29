@@ -2,7 +2,7 @@ import type { ProjectionAudioState, Sermon, SermonAudioTrack } from '../types';
 import { resolvePublicReceiverOrigin } from './projectionSync';
 
 export const DEFAULT_AUDIO_VOLUME = 0.7;
-export const MAX_MP3_UPLOAD_BYTES = 35 * 1024 * 1024; // 35 MB
+export const MAX_MP3_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB
 export const MAX_MP3_TRACKS_PER_SERMON = 3;
 export const AUDIO_ID_FILENAME_PATTERN = /^aud-[a-zA-Z0-9_-]+\.mp3$/;
 

@@ -43,6 +43,7 @@ import {
 import { createDualPdfJobStore } from './server/dualPdfJobs';
 import { executeGeminiWithFallback } from './server/geminiTimeout';
 import {
+  createDirectVercelBlobUploadToken,
   deleteUserVercelBlob,
   isVercelBlobConfigured,
   listUserVercelBlobs,
@@ -155,7 +156,7 @@ async function startServer() {
   const PORT = resolvePort();
   const HOST = '0.0.0.0';
 
-  const MAX_OUTLINE_BYTES = 12 * 1024 * 1024;
+  const MAX_OUTLINE_BYTES = 50 * 1024 * 1024;
   const upload = multer({
     storage: multer.memoryStorage(),
     limits: {
@@ -274,7 +275,7 @@ async function startServer() {
       if (buffer.length > MAX_MP3_UPLOAD_BYTES) {
         return res
           .status(400)
-          .json({ ok: false, error: 'O áudio MP3 excede o limite máximo de 35 MB.' });
+          .json({ ok: false, error: 'O áudio MP3 excede o limite máximo de 100 MB.' });
       }
       const cleanName = path.basename(rawFileName || 'audio-mensagem.mp3').slice(0, 160);
       if (!isValidMp3FileMeta(cleanName, mimeType)) {
@@ -313,7 +314,7 @@ async function startServer() {
       if (uploadErr) {
         const msg =
           uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
-            ? 'O áudio MP3 excede o limite máximo de 35 MB.'
+            ? 'O áudio MP3 excede o limite máximo de 100 MB.'
             : 'Falha ao enviar o arquivo MP3.';
         return res.status(400).json({ ok: false, error: msg });
       }
@@ -610,7 +611,7 @@ async function startServer() {
           return;
         }
         if (buffer.length > MAX_OUTLINE_BYTES) {
-          res.status(400).json({ ok: false, error: 'O arquivo excede o limite máximo de 12 MB.' });
+          res.status(400).json({ ok: false, error: 'O arquivo excede o limite máximo de 50 MB.' });
           resolve(null);
           return;
         }
@@ -641,7 +642,7 @@ async function startServer() {
           });
           const msg =
             uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
-              ? 'O arquivo excede o limite máximo de 12 MB.'
+              ? 'O arquivo excede o limite máximo de 50 MB.'
               : 'Falha ao ler o arquivo enviado via FormData.';
           res.status(400).json({ ok: false, error: msg });
           resolve(null);
@@ -932,7 +933,7 @@ async function startServer() {
     }
   });
 
-  const MAX_DUAL_PDF_BYTES = 50 * 1024 * 1024;
+  const MAX_DUAL_PDF_BYTES = 100 * 1024 * 1024;
   const uploadDualPdf = multer({
     storage: multer.memoryStorage(),
     limits: {
@@ -1228,7 +1229,7 @@ async function startServer() {
       ) {
         return res.status(400).json({
           ok: false,
-          error: 'Cada arquivo enviado deve ter no máximo 50 MB.',
+          error: 'Cada arquivo enviado deve ter no máximo 100 MB.',
         });
       }
 
@@ -1272,7 +1273,7 @@ async function startServer() {
       if (uploadErr) {
         const msg =
           uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
-            ? 'Um dos arquivos excede o limite máximo de 50 MB.'
+            ? 'Um dos arquivos excede o limite máximo de 100 MB.'
             : 'Falha ao ler os dois arquivos enviados.';
         return res.status(400).json({ ok: false, error: msg });
       }
@@ -1566,7 +1567,73 @@ DIRETRIZES DE EXCELÊNCIA:
       configured: isVercelBlobConfigured(),
       store: VERCEL_BLOB_STORE_NAME,
       access: 'public',
+      directUpload: true,
+      maxDocumentBytes: 250 * 1024 * 1024,
     });
+  });
+
+  app.post('/api/blob/upload-token', async (req, res) => {
+    if (!isVercelBlobConfigured()) {
+      return res.status(503).json({
+        ok: false,
+        code: 'BLOB_NOT_CONFIGURED',
+        error:
+          'Armazenamento Vercel Blob não configurado. Defina a variável BLOB_READ_WRITE_TOKEN nas variáveis de ambiente.',
+      });
+    }
+
+    const bearer = parseBearerToken(req.headers.authorization);
+    if (!bearer) {
+      return res.status(401).json({
+        ok: false,
+        error: 'Faça login com sua conta para enviar arquivos ao Vercel Blob.',
+      });
+    }
+
+    const authRes = await verifyFirebaseIdToken(bearer);
+    if (!authRes.ok) {
+      return res.status(authRes.status).json({ ok: false, error: authRes.error });
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const fileName = typeof body.fileName === 'string' ? body.fileName.trim() : '';
+    const fileSize = Number(body.fileSize);
+    const contentType = typeof body.contentType === 'string' ? body.contentType.trim() : undefined;
+    const rawCategory = typeof body.category === 'string' ? body.category.trim() : undefined;
+    const prefixId = typeof body.prefixId === 'string' ? body.prefixId.trim() : undefined;
+    const validCategories = new Set(['audio', 'backgrounds', 'documents', 'uploads']);
+    const category =
+      rawCategory && validCategories.has(rawCategory)
+        ? (rawCategory as 'audio' | 'backgrounds' | 'documents' | 'uploads')
+        : undefined;
+
+    try {
+      const issued = await createDirectVercelBlobUploadToken({
+        uid: authRes.uid,
+        fileName,
+        fileSize,
+        contentType,
+        category,
+        prefixId,
+      });
+      return res.json({
+        ok: true,
+        store: VERCEL_BLOB_STORE_NAME,
+        access: 'public',
+        ...issued,
+      });
+    } catch (err: unknown) {
+      const message = formatReadableError(
+        err,
+        'Falha ao gerar token de envio direto para o Vercel Blob.'
+      );
+      const status = /excede o limite|não são permitidos|vazio|válid|Selecione/i.test(message)
+        ? 400
+        : /BLOB_READ_WRITE_TOKEN|não configurado/i.test(message)
+        ? 503
+        : 502;
+      return res.status(status).json({ ok: false, error: message });
+    }
   });
 
   app.post('/api/upload', (req, res) => {
@@ -1660,7 +1727,7 @@ DIRETRIZES DE EXCELÊNCIA:
       if (uploadErr) {
         const msg =
           uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
-            ? 'O arquivo excede o limite máximo permitido de 35 MB.'
+            ? 'O arquivo excede o limite máximo permitido de 100 MB no envio direto pelo servidor.'
             : formatReadableError(uploadErr, 'Falha ao processar o envio do arquivo.');
         return res.status(400).json({ ok: false, error: msg });
       }
@@ -1782,7 +1849,7 @@ DIRETRIZES DE EXCELÊNCIA:
       if (err?.type === 'entity.too.large') {
         return res.status(413).json({
           ok: false,
-          error: 'O arquivo enviado excede o tamanho máximo permitido (12 MB).',
+          error: 'O arquivo enviado excede o tamanho máximo aceito diretamente pelo servidor (use envio direto para arquivos maiores).',
         });
       }
       return res.status(err?.status || 500).json({

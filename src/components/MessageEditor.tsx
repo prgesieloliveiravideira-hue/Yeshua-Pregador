@@ -1604,7 +1604,9 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
         return;
       }
       if (file.size > MAX_MP3_UPLOAD_BYTES) {
-        setAudioUploadError('Cada arquivo MP3 deve ter no máximo 35 MB.');
+        setAudioUploadError(
+          `Cada arquivo MP3 deve ter no máximo ${Math.round(MAX_MP3_UPLOAD_BYTES / (1024 * 1024))} MB.`
+        );
         if (audioInputRef.current) audioInputRef.current.value = '';
         return;
       }

@@ -1224,7 +1224,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
                           Selecionar PowerPoint ou PDF
                         </span>
                         <span className="text-[10px] text-stone-400 mt-0.5">
-                          Apresentação pronta (.pptx ou .pdf até 50 MB)
+                          Apresentação pronta (.pptx ou .pdf até 250 MB)
                         </span>
                       </>
                     )}
@@ -1272,7 +1272,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
                           Selecionar Word ou PDF
                         </span>
                         <span className="text-[10px] text-stone-400 mt-0.5">
-                          Esboço completo (.docx, .doc, .pdf até 50 MB)
+                          Esboço completo (.docx, .doc, .pdf até 250 MB)
                         </span>
                       </>
                     )}

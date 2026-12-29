@@ -59,7 +59,7 @@ interface LoadedDocumentPayload {
 }
 
 const ACCEPTED_EXTENSIONS = ['.pdf', '.docx', '.doc', '.txt', '.md'];
-const MAX_FILE_BYTES = 12 * 1024 * 1024;
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -446,9 +446,9 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
     }
 
     if (file.size > MAX_FILE_BYTES) {
-      console.warn('[IDE APP][ImportOutlineModal] Arquivo acima de 12 MB:', file.size);
+      console.warn('[IDE APP][ImportOutlineModal] Arquivo acima de 50 MB:', file.size);
       console.groupEnd();
-      setErrorMessage('O arquivo selecionado ultrapassa o limite de 12 MB.');
+      setErrorMessage('O arquivo selecionado ultrapassa o limite de 50 MB.');
       setLoadedDocument(null);
       setPreview(null);
       setPreviewWarning(null);
@@ -934,7 +934,7 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
                           Selecionar PowerPoint (.pptx) ou PDF de Slides
                         </span>
                         <span className="text-xs text-slate-400 mt-1">
-                          Mantém 100% dos slides originais sem modificar textos ou imagens
+                          Mantém 100% dos slides originais sem modificar textos ou imagens (até 250 MB)
                         </span>
                       </>
                     )}
@@ -1006,7 +1006,7 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
                             Selecionar PowerPoint ou PDF
                           </span>
                           <span className="text-[11px] text-slate-400 mt-0.5">
-                            Apresentação pronta (.pptx ou .pdf até 50 MB)
+                            Apresentação pronta (.pptx ou .pdf até 250 MB)
                           </span>
                         </>
                       )}
@@ -1053,7 +1053,7 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
                             Selecionar Word ou PDF
                           </span>
                           <span className="text-[11px] text-slate-400 mt-0.5">
-                            Esboço completo (.docx, .doc, .pdf até 50 MB)
+                            Esboço completo (.docx, .doc, .pdf até 250 MB)
                           </span>
                         </>
                       )}
@@ -1138,7 +1138,7 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
                             Arraste seu arquivo Word ou PDF aqui
                           </p>
                           <p className="text-xs text-slate-400">
-                            Suporta .docx, .doc, .pdf e .txt (até 12 MB)
+                            Suporta .docx, .doc, .pdf e .txt (até 50 MB)
                           </p>
                         </div>
                       )}

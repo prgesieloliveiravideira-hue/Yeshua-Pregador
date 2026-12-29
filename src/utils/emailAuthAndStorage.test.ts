@@ -17,7 +17,11 @@ import {
   validateStorageUploadFile,
 } from './firebaseStorageSync.ts';
 import { formatReadableError } from './errorFormat.ts';
-import { isOwnedVercelBlobTarget, parseBearerToken } from '../../server/blobStorage.ts';
+import {
+  isOwnedVercelBlobTarget,
+  parseBearerToken,
+  prepareDirectVercelBlobUpload,
+} from '../../server/blobStorage.ts';
 
 describe('emailAuth validation and error mapping', () => {
   it('validates login form inputs and trims email', () => {
@@ -163,16 +167,50 @@ describe('Vercel Blob path sanitization, validation, ownership, and fallback', (
     );
     assert.equal(
       validateStorageUploadFile({ name: 'foto.png', size: 12 * 1024 * 1024, type: 'image/png' }, 'backgrounds').ok,
+      true
+    );
+    assert.equal(
+      validateStorageUploadFile({ name: 'foto.png', size: 26 * 1024 * 1024, type: 'image/png' }, 'backgrounds').ok,
       false
     );
     assert.equal(
-      validateStorageUploadFile({ name: 'fundo.mp3', size: 2 * 1024 * 1024, type: 'audio/mpeg' }, 'audio').ok,
+      validateStorageUploadFile({ name: 'fundo.mp3', size: 80 * 1024 * 1024, type: 'audio/mpeg' }, 'audio').ok,
       true
     );
     assert.equal(
-      validateStorageUploadFile({ name: 'pregacao.pptx', size: 2 * 1024 * 1024 }, 'documents').ok,
+      validateStorageUploadFile({ name: 'fundo.mp3', size: 110 * 1024 * 1024, type: 'audio/mpeg' }, 'audio').ok,
+      false
+    );
+    assert.equal(
+      validateStorageUploadFile({ name: 'pregacao-grande.pptx', size: 120 * 1024 * 1024 }, 'documents').ok,
       true
     );
+    assert.equal(
+      validateStorageUploadFile({ name: 'pregacao-enorme.pptx', size: 260 * 1024 * 1024 }, 'documents').ok,
+      false
+    );
+    const prepared = prepareDirectVercelBlobUpload({
+      uid: 'uid_123',
+      fileName: '../77-Tirem-os-Meus-Ossos.pptx',
+      fileSize: 120 * 1024 * 1024,
+      category: 'documents',
+    });
+    assert.equal(prepared.ok, true);
+    if (prepared.ok) {
+      assert.match(prepared.pathname, /^users\/uid_123\/documents\/.*77-Tirem-os-Meus-Ossos\.pptx$/);
+      assert.equal(
+        prepared.contentType,
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+      );
+      assert.equal(prepared.maxBytes, 250 * 1024 * 1024);
+    }
+    const blocked = prepareDirectVercelBlobUpload({
+      uid: 'uid_123',
+      fileName: 'mal.svg',
+      fileSize: 1024,
+      category: 'backgrounds',
+    });
+    assert.equal(blocked.ok, false);
   });
 
   it('detects Vercel Blob URLs and maps storage error messages', () => {

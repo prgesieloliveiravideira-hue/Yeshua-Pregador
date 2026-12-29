@@ -18,7 +18,8 @@ import { uploadFileToVercelBlob } from './firebaseStorageSync';
 import { formatReadableError } from './errorFormat';
 import { apiUrl } from './apiConfig';
 
-export const MAX_DUAL_PDF_CLIENT_BYTES = 50 * 1024 * 1024;
+export const MAX_DUAL_PDF_CLIENT_BYTES = 250 * 1024 * 1024;
+const MAX_DUAL_PDF_CLIENT_MB = Math.round(MAX_DUAL_PDF_CLIENT_BYTES / (1024 * 1024));
 const MAX_INLINE_MESSAGE_PDF_BYTES = 4 * 1024 * 1024;
 const MAX_INLINE_PPTX_BYTES = 6 * 1024 * 1024;
 
@@ -94,7 +95,7 @@ export async function readAndValidateSlidesDeckFile(
     throw new Error(`O arquivo selecionado em "${slotLabel}" está vazio (0 bytes).`);
   }
   if (file.size > MAX_DUAL_PDF_CLIENT_BYTES) {
-    throw new Error(`O arquivo "${file.name}" excede o limite de 50 MB.`);
+    throw new Error(`O arquivo "${file.name}" excede o limite de ${MAX_DUAL_PDF_CLIENT_MB} MB.`);
   }
 
   const bytes = await readFileBytes(file);
@@ -170,7 +171,7 @@ export async function readAndValidateOutlineMessageFile(
     throw new Error(`O arquivo selecionado em "${slotLabel}" está vazio (0 bytes).`);
   }
   if (file.size > MAX_DUAL_PDF_CLIENT_BYTES) {
-    throw new Error(`O arquivo "${file.name}" excede o limite de 50 MB.`);
+    throw new Error(`O arquivo "${file.name}" excede o limite de ${MAX_DUAL_PDF_CLIENT_MB} MB.`);
   }
 
   const bytes = await readFileBytes(file);

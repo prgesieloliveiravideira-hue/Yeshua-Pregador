@@ -26,12 +26,16 @@ export interface StorageUploadResult {
   category: StorageUploadCategory;
 }
 
-const CATEGORY_MAX_BYTES: Record<StorageUploadCategory, number> = {
-  audio: 35 * 1024 * 1024,
-  backgrounds: 10 * 1024 * 1024,
-  documents: 25 * 1024 * 1024,
-  uploads: 35 * 1024 * 1024,
+export const CATEGORY_MAX_BYTES: Record<StorageUploadCategory, number> = {
+  audio: 100 * 1024 * 1024,
+  backgrounds: 25 * 1024 * 1024,
+  documents: 250 * 1024 * 1024,
+  uploads: 250 * 1024 * 1024,
 };
+
+export function getCategoryMaxBytes(category: StorageUploadCategory): number {
+  return CATEGORY_MAX_BYTES[category] ?? CATEGORY_MAX_BYTES.uploads;
+}
 
 const BLOCKED_EXTENSIONS = new Set([
   '.exe',
@@ -277,6 +281,84 @@ export async function uploadFileToVercelBlob(params: {
     params.file instanceof File
       ? params.file
       : new File([params.file], resolvedName, { type: resolvedType });
+
+  // Preferred path in browser: direct-to-Vercel-Blob upload using a short-lived
+  // scoped client token (bypasses Vercel 4.5 MB payload cap and Render RAM limits).
+  if (typeof window !== 'undefined' && !params.fetchFn) {
+    let shouldFallbackToServerUpload = false;
+    try {
+      const tokenRes = await fetch(apiUrl('/api/blob/upload-token'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          fileName: resolvedName,
+          fileSize: params.file.size,
+          contentType: resolvedType,
+          category: check.category,
+          prefixId: params.prefixId,
+        }),
+      });
+
+      if (tokenRes.status === 404) {
+        shouldFallbackToServerUpload = true;
+      } else {
+        const tokenData = (await tokenRes.json().catch(() => null)) as {
+          ok?: boolean;
+          clientToken?: string;
+          pathname?: string;
+          contentType?: string;
+          category?: StorageUploadCategory;
+          error?: unknown;
+          code?: string;
+        } | null;
+
+        if (!tokenRes.ok || !tokenData?.ok || !tokenData.clientToken || !tokenData.pathname) {
+          if (tokenRes.status === 503 || tokenData?.code === 'BLOB_NOT_CONFIGURED') {
+            markVercelBlobUnavailable();
+          }
+          throw new Error(
+            formatReadableError(
+              tokenData?.error,
+              `Falha ao preparar envio direto para o Vercel Blob (HTTP ${tokenRes.status}).`
+            )
+          );
+        }
+
+        const { put } = await import('@vercel/blob/client');
+        const uploadContentType = tokenData.contentType || resolvedType;
+        const blob = await put(tokenData.pathname, fileForForm, {
+          access: 'public',
+          token: tokenData.clientToken,
+          contentType: uploadContentType,
+          multipart: fileForForm.size > 4 * 1024 * 1024,
+          onUploadProgress: params.onProgress
+            ? (evt) => {
+                const pct = Math.min(100, Math.max(0, Math.round(evt.percentage || 0)));
+                params.onProgress?.(pct);
+              }
+            : undefined,
+        });
+
+        params.onProgress?.(100);
+        return {
+          url: blob.url,
+          storagePath: blob.pathname || tokenData.pathname,
+          fileName: resolvedName,
+          sizeBytes: params.file.size,
+          contentType: blob.contentType || uploadContentType,
+          category: tokenData.category || check.category,
+        };
+      }
+    } catch (directErr) {
+      if (!shouldFallbackToServerUpload) {
+        throw directErr;
+      }
+    }
+  }
 
   const formData = new FormData();
   formData.append('file', fileForForm, resolvedName);

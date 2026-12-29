@@ -2,10 +2,12 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { del, list, put } from '@vercel/blob';
+import { generateClientTokenFromReadWriteToken } from '@vercel/blob/client';
 import { sanitizeId } from '../src/utils/sermonSync';
 import { formatReadableError } from '../src/utils/errorFormat';
 import {
   buildUserStoragePath,
+  getCategoryMaxBytes,
   inferStorageCategoryFromFile,
   type StorageUploadCategory,
   type StoredCloudFileItem,
@@ -16,7 +18,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const VERCEL_BLOB_STORE_NAME = 'yeshua-pregador-g3ps-blob';
-export const MAX_VERCEL_BLOB_UPLOAD_BYTES = 35 * 1024 * 1024;
+export const MAX_VERCEL_BLOB_UPLOAD_BYTES = 100 * 1024 * 1024;
+const DIRECT_TOKEN_TTL_MS = 15 * 60 * 1000;
 
 interface VerifiedTokenCacheEntry {
   uid: string;
@@ -284,6 +287,97 @@ export async function putFileToVercelBlob(params: {
     sizeBytes: params.buffer.length,
     contentType: blob.contentType || resolvedType,
     category: check.category,
+  };
+}
+
+export function prepareDirectVercelBlobUpload(params: {
+  uid: string;
+  fileName: string;
+  fileSize: number;
+  contentType?: string;
+  category?: StorageUploadCategory;
+  prefixId?: string;
+}):
+  | {
+      ok: true;
+      pathname: string;
+      contentType: string;
+      category: StorageUploadCategory;
+      maxBytes: number;
+    }
+  | { ok: false; error: string } {
+  const uid = sanitizeId(params.uid, '');
+  if (!uid) {
+    return { ok: false, error: 'Usuário inválido para envio de arquivo.' };
+  }
+  const cleanName = path.basename(String(params.fileName || '').trim());
+  const resolvedType =
+    params.contentType &&
+    params.contentType.trim() &&
+    params.contentType.trim() !== 'application/octet-stream'
+      ? params.contentType.trim()
+      : guessContentTypeFromFileName(cleanName);
+
+  const check = validateStorageUploadFile(
+    { name: cleanName, size: Number(params.fileSize), type: resolvedType },
+    params.category
+  );
+  if (!check.ok) {
+    return { ok: false, error: check.error };
+  }
+
+  const maxBytes = getCategoryMaxBytes(check.category);
+  const pathname = buildUserStoragePath(uid, check.category, cleanName, params.prefixId);
+  return {
+    ok: true,
+    pathname,
+    contentType: resolvedType,
+    category: check.category,
+    maxBytes,
+  };
+}
+
+export async function createDirectVercelBlobUploadToken(params: {
+  uid: string;
+  fileName: string;
+  fileSize: number;
+  contentType?: string;
+  category?: StorageUploadCategory;
+  prefixId?: string;
+}): Promise<{
+  clientToken: string;
+  pathname: string;
+  contentType: string;
+  category: StorageUploadCategory;
+  maxBytes: number;
+}> {
+  const token = getBlobReadWriteToken();
+  if (!token) {
+    throw new Error(
+      'Armazenamento Vercel Blob não configurado. Defina a variável de ambiente BLOB_READ_WRITE_TOKEN no servidor.'
+    );
+  }
+
+  const prepared = prepareDirectVercelBlobUpload(params);
+  if (!prepared.ok) {
+    throw new Error(prepared.error);
+  }
+
+  const clientToken = await generateClientTokenFromReadWriteToken({
+    token,
+    pathname: prepared.pathname,
+    allowedContentTypes: [prepared.contentType],
+    maximumSizeInBytes: prepared.maxBytes,
+    addRandomSuffix: true,
+    validUntil: Date.now() + DIRECT_TOKEN_TTL_MS,
+  });
+
+  return {
+    clientToken,
+    pathname: prepared.pathname,
+    contentType: prepared.contentType,
+    category: prepared.category,
+    maxBytes: prepared.maxBytes,
   };
 }
 
