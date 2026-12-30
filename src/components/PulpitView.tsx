@@ -76,6 +76,7 @@ import {
   setOutlineOnlyMode,
   updatePulpitPref,
 } from '../utils/pulpitPreferences';
+import type { BibleBannerItem } from '../utils/bibleBanners';
 
 interface PulpitViewProps {
   sermon: Sermon;
@@ -118,6 +119,9 @@ interface PulpitViewProps {
   onStopTransmission?: () => void;
   presentationPrefs?: PulpitPresentationPrefs;
   onChangePresentationPrefs?: (next: PulpitPresentationPrefs) => void;
+  bibleProjectionFontScale?: number;
+  onChangeBibleProjectionFontScale?: (scale: number) => void;
+  activeBibleBanner?: BibleBannerItem | null;
 }
 
 function renderEditorialLine(text: string, isDark: boolean): React.ReactNode {
@@ -206,6 +210,9 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
   onStopTransmission,
   presentationPrefs: propPresentationPrefs,
   onChangePresentationPrefs,
+  bibleProjectionFontScale,
+  onChangeBibleProjectionFontScale,
+  activeBibleBanner = null,
 }) => {
   const [pulpitTheme, setPulpitTheme] = useState<'paper' | 'dark'>('paper');
   const [fontSizeLevel, setFontSizeLevel] = useState<'normal' | 'large' | 'huge'>('normal');
@@ -2472,6 +2479,9 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
         activeProjectedReference={customVerseSlide?.reference}
         versesPerScreen={activeVersesPerScreen}
         onChangeVersesPerScreen={handleSelectVersesPerScreen}
+        projectionFontScale={bibleProjectionFontScale}
+        onChangeProjectionFontScale={onChangeBibleProjectionFontScale}
+        activeBibleBanner={activeBibleBanner}
       />
       )}
     </div>

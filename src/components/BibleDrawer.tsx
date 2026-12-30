@@ -12,15 +12,21 @@ import {
   Loader2,
   Tv,
   Zap,
+  Type,
 } from 'lucide-react';
 import { BIBLE_BOOKS, BIBLE_VERSIONS, BibleBookInfo, findBibleBook } from '../data/bibleData';
 import { fetchBibleChapter } from '../utils/bibleClient';
 import { BibleVersion, BibleVerse, VersesPerTelaoScreen } from '../types';
 import {
+  BIBLE_PROJECTION_FONT_STORAGE_KEY,
+  clampSlideFontScale,
   clampVersesPerScreen,
+  formatFontScalePercent,
   formatVerseGroupReference,
   formatVerseGroupText,
 } from '../utils/versePagination';
+import type { BibleBannerItem } from '../utils/bibleBanners';
+import { BibleProjectionSizeControl } from './BibleProjectionSizeControl';
 import {
   filterQuickBibleBooks,
   findVerseInChapter,
@@ -47,6 +53,9 @@ interface BibleDrawerProps {
   versesPerScreen?: VersesPerTelaoScreen;
   onChangeVersesPerScreen?: (count: VersesPerTelaoScreen) => void;
   initialQuickStep?: QuickBibleStep;
+  projectionFontScale?: number;
+  onChangeProjectionFontScale?: (scale: number) => void;
+  activeBibleBanner?: BibleBannerItem | null;
 }
 
 export const BibleDrawer: React.FC<BibleDrawerProps> = ({
@@ -65,6 +74,9 @@ export const BibleDrawer: React.FC<BibleDrawerProps> = ({
   versesPerScreen: propVersesPerScreen,
   onChangeVersesPerScreen,
   initialQuickStep = 'closed',
+  projectionFontScale: propProjectionFontScale,
+  onChangeProjectionFontScale,
+  activeBibleBanner = null,
 }) => {
   const [selectedBook, setSelectedBook] = useState<string>(initialBook);
   const [selectedChapter, setSelectedChapter] = useState<number>(initialChapter);
@@ -78,6 +90,31 @@ export const BibleDrawer: React.FC<BibleDrawerProps> = ({
   const [quickBookQuery, setQuickBookQuery] = useState('');
   const [quickTestament, setQuickTestament] = useState<QuickBibleTestamentFilter>('ALL');
   const [focusedVerseNumber, setFocusedVerseNumber] = useState<number | null>(initialVerse ?? null);
+  const [isProjectionSizeOpen, setIsProjectionSizeOpen] = useState(false);
+  const [internalProjectionFontScale, setInternalProjectionFontScale] = useState<number>(() => {
+    try {
+      const raw = Number(localStorage.getItem(BIBLE_PROJECTION_FONT_STORAGE_KEY));
+      return Number.isFinite(raw) && raw > 0 ? clampSlideFontScale(raw) : 1.0;
+    } catch {
+      return 1.0;
+    }
+  });
+  const effectiveProjectionFontScale = clampSlideFontScale(
+    propProjectionFontScale ?? internalProjectionFontScale
+  );
+  const handleChangeProjectionFontScale = (nextScale: number) => {
+    const clamped = clampSlideFontScale(nextScale);
+    if (onChangeProjectionFontScale) {
+      onChangeProjectionFontScale(clamped);
+    } else {
+      setInternalProjectionFontScale(clamped);
+      try {
+        localStorage.setItem(BIBLE_PROJECTION_FONT_STORAGE_KEY, String(clamped));
+      } catch {
+        // Ignore storage quota failures
+      }
+    }
+  };
   const [internalPerScreen, setInternalPerScreen] = useState<VersesPerTelaoScreen>(() => {
     try {
       return clampVersesPerScreen(localStorage.getItem('ide_app_verses_per_screen'));
@@ -391,23 +428,61 @@ export const BibleDrawer: React.FC<BibleDrawerProps> = ({
               <span className="text-[10px] opacity-75">▾</span>
             </button>
 
-            <button
-              type="button"
-              data-testid="drawer-quick-nav-toggle"
-              onClick={() => setQuickStep((prev) => (prev === 'closed' ? 'books' : 'closed'))}
-              className={`ml-auto inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors ${
-                quickStep !== 'closed'
-                  ? 'bg-slate-800 text-amber-300 border border-amber-500/40'
-                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25'
-              }`}
-            >
-              <Zap className="w-3.5 h-3.5" />
-              <span>{quickStep === 'closed' ? 'Leitura Rápida' : 'Fechar Atalho'}</span>
-            </button>
+            <div className="ml-auto flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="drawer-projection-size-toggle"
+                onClick={() => {
+                  setIsProjectionSizeOpen((prev) => !prev);
+                  if (!isProjectionSizeOpen) setQuickStep('closed');
+                }}
+                aria-expanded={isProjectionSizeOpen}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-bold transition-colors ${
+                  isProjectionSizeOpen
+                    ? 'border-amber-400 bg-amber-500 text-slate-950'
+                    : 'border-slate-700 bg-slate-800 text-amber-300 hover:border-amber-400/70'
+                }`}
+                title="Ajustar tamanho A- / A+ da projeção da Bíblia no Telão"
+              >
+                <Type className="w-3.5 h-3.5" />
+                <span>A-/A+</span>
+                <span className="font-mono text-[10px] opacity-85 tabular-nums">
+                  {formatFontScalePercent(effectiveProjectionFontScale)}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="drawer-quick-nav-toggle"
+                onClick={() => {
+                  setIsProjectionSizeOpen(false);
+                  setQuickStep((prev) => (prev === 'closed' ? 'books' : 'closed'));
+                }}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors ${
+                  quickStep !== 'closed'
+                    ? 'bg-slate-800 text-amber-300 border border-amber-500/40'
+                    : 'bg-amber-500/15 text-amber-300 border border-amber-500/30 hover:bg-amber-500/25'
+                }`}
+              >
+                <Zap className="w-3.5 h-3.5" />
+                <span>{quickStep === 'closed' ? 'Leitura Rápida' : 'Fechar Atalho'}</span>
+              </button>
+            </div>
           </div>
 
+          {/* Collapsible A- / A+ Projection Font Size Panel */}
+          {isProjectionSizeOpen && (
+            <BibleProjectionSizeControl
+              fontScale={effectiveProjectionFontScale}
+              onChangeFontScale={handleChangeProjectionFontScale}
+              activeBanner={activeBibleBanner}
+              variant="compact"
+              onClose={() => setIsProjectionSizeOpen(false)}
+            />
+          )}
+
           {/* Search box within chapter */}
-          {quickStep === 'closed' && (
+          {quickStep === 'closed' && !isProjectionSizeOpen && (
             <div className="relative">
               <Search className="absolute left-2.5 top-2 w-3.5 h-3.5 text-slate-400" />
               <input

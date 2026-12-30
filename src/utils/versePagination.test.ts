@@ -1,10 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BIBLE_PROJECTION_FONT_STEP,
   buildVerseChunksFromChapterVerses,
   clampSlideFontScale,
   clampVersesPerScreen,
+  formatFontScalePercent,
   paginateRawScriptureText,
+  stepVerseFontScale,
 } from './versePagination.ts';
 import {
   mergeCloudAndLocalBackgrounds,
@@ -27,6 +30,18 @@ describe('versePagination & backgroundLibrary helpers', () => {
     assert.equal(clampSlideFontScale(1.15), 1.15);
     assert.equal(clampSlideFontScale(2.4), 1.5);
     assert.equal(clampSlideFontScale(NaN), 1.0);
+  });
+
+  it('steps Bible projection A+/A- scale cleanly and formats percent labels', () => {
+    assert.equal(stepVerseFontScale(1.0, BIBLE_PROJECTION_FONT_STEP), 1.1);
+    assert.equal(stepVerseFontScale(1.1, BIBLE_PROJECTION_FONT_STEP), 1.2);
+    assert.equal(stepVerseFontScale(1.0, -BIBLE_PROJECTION_FONT_STEP), 0.9);
+    assert.equal(stepVerseFontScale(0.8, -BIBLE_PROJECTION_FONT_STEP), 0.75);
+    assert.equal(stepVerseFontScale(1.45, BIBLE_PROJECTION_FONT_STEP), 1.5);
+    assert.equal(formatFontScalePercent(1.0), '100%');
+    assert.equal(formatFontScalePercent(1.2), '120%');
+    assert.equal(formatFontScalePercent(0.75), '75%');
+    assert.equal(formatFontScalePercent(1.5), '150%');
   });
 
   it('paginates chapter verses cleanly 1-by-1 or 2-by-2 (max 2) for Telão projection', () => {

@@ -16,10 +16,27 @@ export function clampVersesPerScreen(raw: unknown): VersesPerTelaoScreen {
   return parsed === 1 ? 1 : 2;
 }
 
+export const SLIDE_FONT_SCALE_MIN = 0.75;
+export const SLIDE_FONT_SCALE_MAX = 1.5;
+export const BIBLE_PROJECTION_FONT_STEP = 0.1;
+export const BIBLE_PROJECTION_FONT_STORAGE_KEY = 'ide_app_verse_font_scale';
+
 export function clampSlideFontScale(raw: unknown): number {
   const parsed = typeof raw === 'number' ? raw : Number(raw);
   if (!Number.isFinite(parsed)) return 1.0;
-  return Math.round(Math.min(1.5, Math.max(0.75, parsed)) * 100) / 100;
+  return (
+    Math.round(
+      Math.min(SLIDE_FONT_SCALE_MAX, Math.max(SLIDE_FONT_SCALE_MIN, parsed)) * 100
+    ) / 100
+  );
+}
+
+export function stepVerseFontScale(current: unknown, delta: number): number {
+  return clampSlideFontScale(clampSlideFontScale(current) + delta);
+}
+
+export function formatFontScalePercent(scale: unknown): string {
+  return `${Math.round(clampSlideFontScale(scale) * 100)}%`;
 }
 
 export function formatVerseGroupText(

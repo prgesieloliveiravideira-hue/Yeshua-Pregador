@@ -16,6 +16,7 @@ import {
   Tv,
   Zap,
   Image as ImageIcon,
+  Type,
 } from 'lucide-react';
 import {
   BIBLE_BOOKS,
@@ -36,7 +37,10 @@ import {
 } from '../utils/bibleClient';
 import { BibleVerse, BibleVersion, VersesPerTelaoScreen } from '../types';
 import {
+  BIBLE_PROJECTION_FONT_STORAGE_KEY,
+  clampSlideFontScale,
   clampVersesPerScreen,
+  formatFontScalePercent,
   formatVerseGroupReference,
   formatVerseGroupText,
 } from '../utils/versePagination';
@@ -63,6 +67,7 @@ import {
   setBibleBannerEnabled,
 } from '../utils/bibleBanners';
 import { BibleBannerPicker } from './BibleBannerPicker';
+import { BibleProjectionSizeControl } from './BibleProjectionSizeControl';
 
 export interface HighlightEntry {
   key: string;
@@ -96,6 +101,8 @@ interface BibleViewProps {
   onSelectBibleBanner?: (bannerId: string) => void;
   onAddCustomBibleBanner?: (banner: BibleBannerItem) => void;
   onRemoveCustomBibleBanner?: (bannerId: string) => void;
+  projectionFontScale?: number;
+  onChangeProjectionFontScale?: (scale: number) => void;
 }
 
 export const BibleView: React.FC<BibleViewProps> = ({
@@ -116,6 +123,8 @@ export const BibleView: React.FC<BibleViewProps> = ({
   onSelectBibleBanner,
   onAddCustomBibleBanner,
   onRemoveCustomBibleBanner,
+  projectionFontScale: propProjectionFontScale,
+  onChangeProjectionFontScale,
 }) => {
   const [selectedBook, setSelectedBook] = useState<BibleBookInfo>(BIBLE_BOOKS[44]); // Romanos
   const [selectedChapter, setSelectedChapter] = useState<number>(8);
@@ -127,7 +136,31 @@ export const BibleView: React.FC<BibleViewProps> = ({
   const [quickStep, setQuickStep] = useState<QuickBibleStep>('closed');
   const [quickTestament, setQuickTestament] = useState<QuickBibleTestamentFilter>('ALL');
   const [quickBookQuery, setQuickBookQuery] = useState('');
-  const [isBannerPickerOpen, setIsBannerPickerOpen] = useState(false);
+  const [activeSettingsTab, setActiveSettingsTab] = useState<'size' | 'banner' | null>(null);
+  const [internalProjectionFontScale, setInternalProjectionFontScale] = useState<number>(() => {
+    try {
+      const raw = Number(localStorage.getItem(BIBLE_PROJECTION_FONT_STORAGE_KEY));
+      return Number.isFinite(raw) && raw > 0 ? clampSlideFontScale(raw) : 1.0;
+    } catch {
+      return 1.0;
+    }
+  });
+  const effectiveProjectionFontScale = clampSlideFontScale(
+    propProjectionFontScale ?? internalProjectionFontScale
+  );
+  const handleChangeProjectionFontScale = (nextScale: number) => {
+    const clamped = clampSlideFontScale(nextScale);
+    if (onChangeProjectionFontScale) {
+      onChangeProjectionFontScale(clamped);
+    } else {
+      setInternalProjectionFontScale(clamped);
+      try {
+        localStorage.setItem(BIBLE_PROJECTION_FONT_STORAGE_KEY, String(clamped));
+      } catch {
+        // Ignore storage quota failures
+      }
+    }
+  };
   const [internalBannerState, setInternalBannerState] = useState<BibleBannerState>(() => {
     try {
       return loadBibleBannerState(localStorage.getItem(BIBLE_BANNER_STORAGE_KEY));
@@ -179,7 +212,7 @@ export const BibleView: React.FC<BibleViewProps> = ({
     }
   };
 
-  useBackButtonHandler(isBannerPickerOpen, () => setIsBannerPickerOpen(false));
+  useBackButtonHandler(activeSettingsTab !== null, () => setActiveSettingsTab(null));
   useBackButtonHandler(quickStep !== 'closed', () => setQuickStep('closed'));
 
   // Chapter Content & Compare Mode
@@ -480,14 +513,34 @@ export const BibleView: React.FC<BibleViewProps> = ({
             )}
           </button>
 
+          {/* Bible Projection Font Size (A- / A+) Trigger */}
+          <button
+            type="button"
+            data-testid="bibleview-size-toggle-btn"
+            onClick={() => setActiveSettingsTab((prev) => (prev === 'size' ? null : 'size'))}
+            aria-expanded={activeSettingsTab === 'size'}
+            className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+              activeSettingsTab === 'size'
+                ? 'border-[#F5B700] bg-[#FDF8EC] dark:bg-amber-500/20 text-[#9C6F00] dark:text-amber-300'
+                : 'border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-stone-700 dark:text-slate-200 hover:border-[#F5B700]'
+            }`}
+            title="Ajustar o tamanho (A- / A+) do texto da Bíblia projetado no Telão"
+          >
+            <Type className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
+            <span>Tamanho A-/A+</span>
+            <span className="font-mono text-[11px] font-bold text-[#9C6F00] dark:text-[#F5B700] tabular-nums">
+              {formatFontScalePercent(effectiveProjectionFontScale)}
+            </span>
+          </button>
+
           {/* Bible Background Banner Selector Trigger */}
           <button
             type="button"
             data-testid="bibleview-banner-toggle-btn"
-            onClick={() => setIsBannerPickerOpen((prev) => !prev)}
-            aria-expanded={isBannerPickerOpen}
+            onClick={() => setActiveSettingsTab((prev) => (prev === 'banner' ? null : 'banner'))}
+            aria-expanded={activeSettingsTab === 'banner'}
             className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-              isBannerPickerOpen
+              activeSettingsTab === 'banner'
                 ? 'border-[#F5B700] bg-[#FDF8EC] dark:bg-amber-500/20 text-[#9C6F00] dark:text-amber-300'
                 : 'border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-stone-700 dark:text-slate-200 hover:border-[#F5B700]'
             }`}
@@ -516,16 +569,87 @@ export const BibleView: React.FC<BibleViewProps> = ({
         </div>
       </div>
 
-      {/* Collapsible Bible Background Banner Picker */}
-      {isBannerPickerOpen && (
-        <BibleBannerPicker
-          state={effectiveBannerState}
-          onToggleEnabled={handleToggleBannerEnabled}
-          onSelectBanner={handleSelectBanner}
-          onAddCustomBanner={handleAddCustomBanner}
-          onRemoveCustomBanner={handleRemoveCustomBanner}
-          onClose={() => setIsBannerPickerOpen(false)}
-        />
+      {/* Collapsible Bible Projection Adjustments Tabs: Tamanho (A-/A+) & Banner de Fundo */}
+      {activeSettingsTab !== null && (
+        <div
+          data-testid="bibleview-projection-settings-panel"
+          className="rounded-2xl border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-[#111722] p-3.5 sm:p-4 shadow-sm space-y-3.5"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-[#EFECE4] dark:border-slate-800 pb-3">
+            <div
+              role="tablist"
+              aria-label="Opções de ajuste da projeção da Bíblia"
+              className="flex items-center gap-1 rounded-xl bg-[#FAF8F4] dark:bg-slate-900 p-1 border border-[#E5E0D5] dark:border-slate-800 min-w-0"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeSettingsTab === 'size'}
+                data-testid="bibleview-settings-tab-size"
+                onClick={() => setActiveSettingsTab('size')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 sm:px-3 py-1.5 text-xs font-bold whitespace-nowrap transition-colors ${
+                  activeSettingsTab === 'size'
+                    ? 'bg-[#F5B700] text-stone-950 shadow-2xs'
+                    : 'text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white'
+                }`}
+              >
+                <Type className="w-3.5 h-3.5 shrink-0" />
+                <span className="sm:hidden">A- / A+</span>
+                <span className="hidden sm:inline">Tamanho (A- / A+)</span>
+                <span className="font-mono text-[10px] opacity-80 tabular-nums">
+                  {formatFontScalePercent(effectiveProjectionFontScale)}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeSettingsTab === 'banner'}
+                data-testid="bibleview-settings-tab-banner"
+                onClick={() => setActiveSettingsTab('banner')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 sm:px-3 py-1.5 text-xs font-bold whitespace-nowrap transition-colors ${
+                  activeSettingsTab === 'banner'
+                    ? 'bg-[#F5B700] text-stone-950 shadow-2xs'
+                    : 'text-stone-600 dark:text-slate-300 hover:text-stone-900 dark:hover:text-white'
+                }`}
+              >
+                <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+                <span className="sm:hidden">Banner</span>
+                <span className="hidden sm:inline">Banner de Fundo</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setActiveSettingsTab(null)}
+              aria-label="Fechar ajustes da projeção da Bíblia"
+              className="rounded-lg p-1.5 text-stone-400 hover:bg-stone-100 dark:hover:bg-slate-800 hover:text-stone-700 dark:hover:text-white transition-colors shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {activeSettingsTab === 'size' ? (
+            <div role="tabpanel" aria-label="Tamanho da projeção da Bíblia">
+              <BibleProjectionSizeControl
+                fontScale={effectiveProjectionFontScale}
+                onChangeFontScale={handleChangeProjectionFontScale}
+                activeBanner={activeBibleBanner}
+                variant="full"
+              />
+            </div>
+          ) : (
+            <div role="tabpanel" aria-label="Banner de fundo da Bíblia">
+              <BibleBannerPicker
+                state={effectiveBannerState}
+                onToggleEnabled={handleToggleBannerEnabled}
+                onSelectBanner={handleSelectBanner}
+                onAddCustomBanner={handleAddCustomBanner}
+                onRemoveCustomBanner={handleRemoveCustomBanner}
+              />
+            </div>
+          )}
+        </div>
       )}
 
       {/* Global Search Bar across all 66 books */}

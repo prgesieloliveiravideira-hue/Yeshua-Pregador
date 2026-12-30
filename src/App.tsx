@@ -1886,6 +1886,12 @@ function PreacherConsoleApp({
     [handleUpdateSermon]
   );
 
+  const handleChangeVerseFontScale = useCallback((nextScale: number) => {
+    const clamped = clampSlideFontScale(nextScale);
+    setVerseFontScale(clamped);
+    setCustomVerseSlide((prev) => (prev ? { ...prev, fontScale: clamped } : null));
+  }, []);
+
   const handleProjectBibleVerse = useCallback(
     (verse: BibleVerse) => {
       setCustomVerseSlide(
@@ -2553,6 +2559,9 @@ function PreacherConsoleApp({
           }}
           onStopTransmission={projectionHost.stopTransmission}
           presentationPrefs={pulpitPrefs}
+          bibleProjectionFontScale={verseFontScale}
+          onChangeBibleProjectionFontScale={handleChangeVerseFontScale}
+          activeBibleBanner={activeBibleBanner}
           onChangePresentationPrefs={handleChangePulpitPrefs}
         />
 
@@ -2906,6 +2915,8 @@ function PreacherConsoleApp({
             onSelectBibleBanner={handleSelectBibleBanner}
             onAddCustomBibleBanner={handleAddCustomBibleBanner}
             onRemoveCustomBibleBanner={handleRemoveCustomBibleBanner}
+            projectionFontScale={verseFontScale}
+            onChangeProjectionFontScale={handleChangeVerseFontScale}
           />
         )}
 
@@ -3337,6 +3348,9 @@ function PreacherConsoleApp({
         activeProjectedReference={customVerseSlide?.reference}
         versesPerScreen={versesPerScreen}
         onChangeVersesPerScreen={setVersesPerScreen}
+        projectionFontScale={verseFontScale}
+        onChangeProjectionFontScale={handleChangeVerseFontScale}
+        activeBibleBanner={activeBibleBanner}
       />
 
       <PresentationLaunchModal
