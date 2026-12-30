@@ -1907,7 +1907,7 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
     if (!activeSermon) return;
     stopAudioPreview();
 
-    let playableSrc = track.url;
+    let playableSrc = track.url.startsWith('/api/') ? apiUrl(track.url) : track.url;
     try {
       const localCached = await loadAudioBlobLocally(track.url);
       if (localCached?.blob) {

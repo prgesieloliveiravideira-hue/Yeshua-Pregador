@@ -2221,7 +2221,10 @@ function PreacherConsoleApp({
       _trackIndex?: number
     ): Promise<string> => {
       const rawUrl = track.url || '';
-      if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://') || rawUrl.startsWith('/api/')) {
+      if (rawUrl.startsWith('/api/')) {
+        return apiUrl(rawUrl);
+      }
+      if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
         return rawUrl;
       }
       if (rawUrl.startsWith('blob:')) {
@@ -2748,7 +2751,7 @@ function PreacherConsoleApp({
           const localRec = await loadAudioBlobLocally(track.id || `${sermon.id}::${track.fileName}`);
           let blob: Blob | null = localRec?.blob || null;
           if (!blob && track.url) {
-            const resp = await fetch(track.url);
+            const resp = await fetch(track.url.startsWith('/api/') ? apiUrl(track.url) : track.url);
             if (resp.ok) blob = await resp.blob();
           }
           if (!blob) throw new Error('Arquivo MP3 local não encontrado para envio.');
