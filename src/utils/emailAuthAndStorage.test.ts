@@ -1,10 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  mapFirebaseAuthError,
-  validateEmailPasswordAuthForm,
-} from './emailAuth.ts';
-import {
   buildUserStoragePath,
   inferStorageCategoryFromFile,
   isCloudStorageUrl,
@@ -22,91 +18,6 @@ import {
   parseBearerToken,
   prepareDirectVercelBlobUpload,
 } from '../../server/blobStorage.ts';
-
-describe('emailAuth validation and error mapping', () => {
-  it('validates login form inputs and trims email', () => {
-    const emptyEmail = validateEmailPasswordAuthForm({
-      mode: 'login',
-      email: '   ',
-      password: 'secret',
-    });
-    assert.equal(emptyEmail.ok, false);
-
-    const badEmail = validateEmailPasswordAuthForm({
-      mode: 'login',
-      email: 'not-an-email',
-      password: 'secret',
-    });
-    assert.equal(badEmail.ok, false);
-
-    const shortPw = validateEmailPasswordAuthForm({
-      mode: 'login',
-      email: 'pastor@igreja.com',
-      password: '123',
-    });
-    assert.equal(shortPw.ok, false);
-
-    const okLogin = validateEmailPasswordAuthForm({
-      mode: 'login',
-      email: '  pastor@igreja.com  ',
-      password: 'password123',
-    });
-    assert.equal(okLogin.ok, true);
-    if (okLogin.ok) {
-      assert.equal(okLogin.email, 'pastor@igreja.com');
-    }
-  });
-
-  it('validates signup password confirmation and optional display name', () => {
-    const mismatch = validateEmailPasswordAuthForm({
-      mode: 'signup',
-      email: 'pastor@igreja.com',
-      password: 'password123',
-      confirmPassword: 'password456',
-      displayName: 'Pr. Gesiel',
-    });
-    assert.equal(mismatch.ok, false);
-    if (!mismatch.ok) {
-      assert.match(mismatch.error, /coincidem/i);
-    }
-
-    const okSignup = validateEmailPasswordAuthForm({
-      mode: 'signup',
-      email: 'pastor@igreja.com',
-      password: 'password123',
-      confirmPassword: 'password123',
-      displayName: '  Pastor Gesiel  ',
-    });
-    assert.equal(okSignup.ok, true);
-    if (okSignup.ok) {
-      assert.equal(okSignup.displayName, 'Pastor Gesiel');
-    }
-  });
-
-  it('validates password reset mode without requiring a password', () => {
-    const resetRes = validateEmailPasswordAuthForm({
-      mode: 'reset',
-      email: 'pastor@igreja.com',
-      password: '',
-    });
-    assert.equal(resetRes.ok, true);
-  });
-
-  it('maps Firebase Auth error codes into friendly Portuguese messages', () => {
-    assert.match(
-      mapFirebaseAuthError({ code: 'auth/email-already-in-use' }),
-      /já está cadastrado/i
-    );
-    assert.match(
-      mapFirebaseAuthError({ code: 'auth/invalid-credential' }),
-      /incorretos/i
-    );
-    assert.match(
-      mapFirebaseAuthError({ code: 'auth/weak-password' }),
-      /6 caracteres/i
-    );
-  });
-});
 
 describe('formatReadableError (prevents [object Object] alerts)', () => {
   it('extracts message from Error, plain objects, nested errors, and falls back safely', () => {
@@ -224,8 +135,8 @@ describe('Vercel Blob path sanitization, validation, ownership, and fallback', (
       /BLOB_READ_WRITE_TOKEN/i
     );
     assert.match(
-      mapStorageError({ message: 'HTTP 401 Faça login' }),
-      /Faça login/i
+      mapStorageError({ message: 'HTTP 401 Chave de acesso inválida' }),
+      /Chave de acesso inválida/i
     );
   });
 

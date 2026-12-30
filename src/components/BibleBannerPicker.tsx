@@ -1,6 +1,5 @@
 import React, { useRef, useState } from 'react';
 import { Check, Image as ImageIcon, Loader2, Plus, Trash2, X } from 'lucide-react';
-import { auth } from '../firebase';
 import { compressImageFileToBackgroundAsset } from '../utils/backgroundLibrary';
 import { uploadFileToVercelBlob } from '../utils/firebaseStorageSync';
 import {
@@ -49,31 +48,27 @@ export const BibleBannerPicker: React.FC<BibleBannerPickerProps> = ({
 
     try {
       const selectedFiles = Array.from(files).slice(0, 6);
-      const currentUser = auth.currentUser;
 
       for (const file of selectedFiles) {
         try {
           const asset = await compressImageFileToBackgroundAsset(file);
           let bannerUrl = asset.dataUrl;
 
-          if (currentUser) {
-            try {
-              const blob = await fetch(asset.dataUrl).then((r) => r.blob());
-              const ext = asset.mimeType === 'image/webp' ? '.webp' : '.jpg';
-              const uploaded = await uploadFileToVercelBlob({
-                uid: currentUser.uid,
-                file: blob,
-                fileName: `${asset.name}${ext}`,
-                contentType: asset.mimeType || 'image/jpeg',
-                category: 'backgrounds',
-                prefixId: asset.id,
-              });
-              if (uploaded?.url) {
-                bannerUrl = uploaded.url;
-              }
-            } catch {
-              // Keep compressed local data URL if cloud upload is unavailable
+          try {
+            const blob = await fetch(asset.dataUrl).then((r) => r.blob());
+            const ext = asset.mimeType === 'image/webp' ? '.webp' : '.jpg';
+            const uploaded = await uploadFileToVercelBlob({
+              file: blob,
+              fileName: `${asset.name}${ext}`,
+              contentType: asset.mimeType || 'image/jpeg',
+              category: 'backgrounds',
+              prefixId: asset.id,
+            });
+            if (uploaded?.url) {
+              bannerUrl = uploaded.url;
             }
+          } catch {
+            // Keep compressed local data URL if cloud upload is unavailable
           }
 
           onAddCustomBanner({

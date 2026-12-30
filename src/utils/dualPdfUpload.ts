@@ -13,7 +13,6 @@ import {
   normalizeZipEntryPath,
   renderPptxSlidesToExtractedSlides,
 } from './pptxCanvasRenderer';
-import { auth } from '../firebase';
 import { uploadFileToVercelBlob } from './firebaseStorageSync';
 import { formatReadableError } from './errorFormat';
 import { apiUrl } from './apiConfig';
@@ -316,8 +315,7 @@ export async function uploadOriginalSlideImagesToCloudIfSignedIn(
   slides: ExtractedOriginalSlide[],
   onProgress?: (label: string) => void
 ): Promise<ExtractedOriginalSlide[]> {
-  const uid = auth?.currentUser?.uid;
-  if (!uid || !Array.isArray(slides) || slides.length === 0) {
+  if (!Array.isArray(slides) || slides.length === 0) {
     return slides;
   }
 
@@ -346,7 +344,6 @@ export async function uploadOriginalSlideImagesToCloudIfSignedIn(
         if (!parsed) return;
         try {
           const uploaded = await uploadFileToVercelBlob({
-            uid,
             file: parsed.blob,
             fileName: `slide-${String(slide.slideNumber || idx + 1).padStart(2, '0')}.${parsed.ext}`,
             contentType: parsed.mime,
@@ -383,7 +380,7 @@ export async function extractOriginalPptxSlides(
   originalSlides: ExtractedOriginalSlide[];
 }> {
   const includeImages = options?.includeImages ?? true;
-  const preserveHighQuality = options?.preserveHighQuality ?? Boolean(auth?.currentUser?.uid);
+  const preserveHighQuality = options?.preserveHighQuality ?? true;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const minEocd = Math.max(0, bytes.length - 65557);
   let eocdOffset = -1;
@@ -569,7 +566,7 @@ export async function extractOriginalDeckSlides(
   const isPptx =
     deckFile.fileKind === 'pptx' || deckFile.fileName.toLowerCase().endsWith('.pptx');
 
-  const preserveHighQuality = Boolean(auth?.currentUser?.uid);
+  const preserveHighQuality = true;
   if (isPptx) {
     onProgress?.('Renderizando slides originais do PowerPoint em alta definição...');
     const parsed = await extractOriginalPptxSlides(deckFile.bytes, {
@@ -769,7 +766,7 @@ export async function postDualPdfCrossReference(params: {
     preparedCompactPayload = true;
   } else {
     try {
-      const preserveHighQuality = Boolean(auth?.currentUser?.uid);
+      const preserveHighQuality = true;
       onProgress?.('Capturando cada página do PDF de slides 100% fiel...');
       const rendered = await renderPdfInBrowser(slidesPdf.bytes, {
         renderImages: true,

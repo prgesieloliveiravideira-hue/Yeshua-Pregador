@@ -1,15 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  doc,
-  getDoc,
-  getDocFromServer,
-  onSnapshot,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-} from 'firebase/firestore';
-import { FIRESTORE_DATABASE_ID, OperationType, db, handleFirestoreError } from '../firebase';
-import firebaseConfig from '../../firebase-applet-config.json';
 import type {
   CustomVerseSlide,
   ProjectionAudioState,
@@ -22,33 +11,26 @@ import {
   buildFixedChurchReceiverLink,
   buildFixedChurchRoomCode,
   buildReceiverLink,
-  firestoreDocToProjectionRoom,
   generateLocalHostId,
   isDevPreviewOrigin,
   isFixedChurchCode,
-  isLegacyOrInvalidProjectionRoomDoc,
   isValidProjectionRoomCode,
   normalizeProjectionCode,
   pickFreshRoomCode,
   resolvePublicReceiverOrigin,
-  sanitizeCustomVerseSlide,
-  sanitizeProjectionRoomForFirestoreDetailed,
 } from './projectionSync';
 import { normalizeSlideAspectRatio } from './slideUtils';
 import { resolveAudioPlaybackUrl, sanitizeProjectionAudioState } from './audioSync';
 import { getBibleBannerVisualKey } from './bibleBanners';
 import {
   applyProjectionDelta,
-  buildFirestoreDeltaFields,
   buildServerSyncPatch,
   computeProjectedTopicsSignature,
   shouldAcceptIncomingRoomState,
 } from './projectionDelta';
 import { buildStandaloneTelaoHtml } from './standaloneTelaoHtml';
-import { compressDataUrlForProjection } from './backgroundLibrary';
 import {
   assessFixedRoomOccupancy,
-  isRemoteDeviceTakeover,
   type FixedRoomOccupancyInfo,
 } from './projectionSessionRules';
 import { apiUrl, wsUrl } from './apiConfig';
@@ -135,20 +117,6 @@ function getOrCreateLocalHostId(): string {
   } catch {
     return generateLocalHostId();
   }
-}
-
-function describeCloudRelayError(err: unknown): string {
-  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
-  if (msg.includes('permission') || msg.includes('insufficient')) {
-    return 'Não foi possível publicar este código de sala pública. Gere um novo código para continuar.';
-  }
-  if (msg.includes('quota') || msg.includes('resource-exhausted')) {
-    return 'Cota diária gratuita da nuvem atingida. Use a mesma rede local/Wi-Fi ou tente amanhã.';
-  }
-  if (msg.includes('offline') || msg.includes('network') || msg.includes('unavailable')) {
-    return 'Sem acesso à internet para a sala pública. A projeção local (Wi-Fi/Bluetooth) continua ativa.';
-  }
-  return 'Falha ao sincronizar a sala pública do Telão. Tentando novamente...';
 }
 
 const PROJECTION_BC_CHANNEL = 'ide_app_projection_v1';
@@ -318,135 +286,25 @@ export function useProjectionHost({
     } catch {}
   }, []);
 
-  // Single-document live listener for Fixed Church Telão occupancy & single-device conflict takeover
+  // Restore Fixed Telão session automatically after reload on the SAME device
   useEffect(() => {
     if (!isFixedChurchCode(fixedChurchCode)) {
       setFixedRoomOccupancy({ occupiedByOtherDevice: false });
       return;
     }
-
-    const fixedRoomRef = doc(db, 'projectionRooms', fixedChurchCode);
-    const unsub = onSnapshot(
-      fixedRoomRef,
-      (snap) => {
-        const myDeviceId = localHostIdRef.current;
-        const myFixedHostUid = fixedHostUidRef.current;
-
-        if (!snap.exists()) {
-          setFixedRoomOccupancy((prev) =>
-            prev.occupiedByOtherDevice ? { occupiedByOtherDevice: false } : prev
-          );
-          if (getSavedFixedConnectedCode() === fixedChurchCode) {
-            setSavedFixedConnectedCode(null);
-          }
-          restoredFixedForCodeRef.current = fixedChurchCode;
-          return;
-        }
-
-        const raw = snap.data() as Record<string, unknown>;
-        const parsed = firestoreDocToProjectionRoom(raw);
-        const remoteHostUid = typeof raw.hostUid === 'string' ? raw.hostUid : undefined;
-
-        const nextOccupancy = assessFixedRoomOccupancy(
-          parsed
-            ? {
-                exists: true,
-                sermonId: parsed.sermonId,
-                sermonTitle: parsed.sermonTitle,
-                controllerOnline: parsed.controllerOnline,
-                activeDeviceId: parsed.activeDeviceId,
-                hostUid: remoteHostUid,
-                updatedAt: parsed.updatedAt,
-              }
-            : null,
-          myDeviceId,
-          myFixedHostUid
-        );
-
-        setFixedRoomOccupancy((prev) => {
-          if (
-            prev.occupiedByOtherDevice === nextOccupancy.occupiedByOtherDevice &&
-            prev.activeDeviceId === nextOccupancy.activeDeviceId &&
-            prev.sermonTitle === nextOccupancy.sermonTitle &&
-            prev.updatedAt === nextOccupancy.updatedAt
-          ) {
-            return prev;
-          }
-          return nextOccupancy;
-        });
-
-        // If this device holds the Fixed Telão lock and another device intentionally took over,
-        // yield immediately without sending a stop write so the new owner keeps control with zero ping-pong.
-        if (
-          transmissionTargetRef.current === 'fixed' &&
-          parsed &&
-          isRemoteDeviceTakeover({
-            remoteDeviceId: parsed.activeDeviceId,
-            controllerOnline: parsed.controllerOnline,
-            sermonId: parsed.sermonId,
-            myDeviceId,
-            localConnectedAtMs: localFixedConnectedAtRef.current,
-            remoteUpdatedAtMs: parsed.updatedAt,
-          })
-        ) {
-          remoteTakeoverBlockedRef.current = true;
-          setSavedFixedConnectedCode(null);
-          if (cloudRetryTimerRef.current) {
-            window.clearTimeout(cloudRetryTimerRef.current);
-            cloudRetryTimerRef.current = null;
-          }
-          if (cloudDebounceTimerRef.current) {
-            window.clearTimeout(cloudDebounceTimerRef.current);
-            cloudDebounceTimerRef.current = null;
-          }
-          pendingCloudSyncRef.current = false;
-          setTransmissionTarget('none');
-          transmissionTargetRef.current = 'none';
-          setConnectedDisplays(0);
-          setIsSocketConnected(false);
-          setIsHttpFallbackActive(false);
-          setCloudRelayActive(false);
-          setCloudRelayError(null);
-          setFixedRoomTakenOverNotice(
-            'O Telão Fixo foi conectado em outro aparelho. Este aparelho foi desconectado para evitar conflito.'
-          );
-          return;
-        }
-
-        // Restore Fixed Telão connection automatically after a reload on the SAME device
-        // only when Firestore still shows this device as the active single controller.
-        if (
-          transmissionTargetRef.current === 'none' &&
-          restoredFixedForCodeRef.current !== fixedChurchCode
-        ) {
-          restoredFixedForCodeRef.current = fixedChurchCode;
-          const savedCode = getSavedFixedConnectedCode();
-          if (
-            savedCode === fixedChurchCode &&
-            parsed &&
-            parsed.activeDeviceId === myDeviceId &&
-            parsed.controllerOnline !== false &&
-            parsed.sermonId &&
-            parsed.sermonId !== 'waiting-fixed'
-          ) {
-            remoteTakeoverBlockedRef.current = false;
-            localFixedConnectedAtRef.current = Date.now();
-            knownCreatedCodesRef.current.add(fixedChurchCode);
-            setTransmissionTarget('fixed');
-            transmissionTargetRef.current = 'fixed';
-          } else if (savedCode === fixedChurchCode) {
-            setSavedFixedConnectedCode(null);
-          }
-        }
-      },
-      () => {
-        // Ignore transient listener errors; explicit occupancy check still runs on connect.
+    if (
+      transmissionTargetRef.current === 'none' &&
+      restoredFixedForCodeRef.current !== fixedChurchCode
+    ) {
+      restoredFixedForCodeRef.current = fixedChurchCode;
+      if (getSavedFixedConnectedCode() === fixedChurchCode) {
+        remoteTakeoverBlockedRef.current = false;
+        localFixedConnectedAtRef.current = Date.now();
+        knownCreatedCodesRef.current.add(fixedChurchCode);
+        setTransmissionTarget('fixed');
+        transmissionTargetRef.current = 'fixed';
       }
-    );
-
-    return () => {
-      unsub();
-    };
+    }
   }, [fixedChurchCode]);
 
   const clearFixedRoomTakenOverNotice = useCallback(() => {
@@ -569,15 +427,6 @@ export function useProjectionHost({
         ),
         { method: 'DELETE', keepalive: true }
       ).catch(() => {});
-
-      if (wasFixed && isFixedChurchCode(roomCode)) {
-        const roomRef = doc(db, 'projectionRooms', roomCode);
-        void updateDoc(roomRef, {
-          controllerOnline: false,
-          activeDeviceId: '',
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
-      }
     },
     [sendMessage]
   );
@@ -747,63 +596,34 @@ export function useProjectionHost({
       return { occupiedByOtherDevice: false };
     }
 
-    const [serverCheck, firestoreCheck] = await Promise.all([
-      withFastTimeout(
-        fetch(apiUrl(`/api/projection/session/${encodeURIComponent(fixedCode)}`))
-          .then(async (res) => {
-            if (!res.ok) return { occupiedByOtherDevice: false };
-            const data = (await res.json()) as {
-              ok?: boolean;
-              state?: ProjectionRoomSnapshot;
-            };
-            if (!data?.state) return { occupiedByOtherDevice: false };
-            return assessFixedRoomOccupancy(
-              {
-                exists: true,
-                sermonId: data.state.sermonId,
-                sermonTitle: data.state.sermonTitle,
-                controllerOnline: data.state.controllerOnline,
-                activeDeviceId: data.state.activeDeviceId,
-                updatedAt: data.state.updatedAt,
-              },
-              myDeviceId,
-              myFixedHostUid
-            );
-          })
-          .catch(() => ({ occupiedByOtherDevice: false })),
-        900,
-        { occupiedByOtherDevice: false }
-      ),
-      withFastTimeout(
-        getDocFromServer(doc(db, 'projectionRooms', fixedCode))
-          .then((snap) => {
-            if (!snap.exists()) return { occupiedByOtherDevice: false };
-            knownCreatedCodesRef.current.add(fixedCode);
-            const raw = snap.data() as Record<string, unknown>;
-            const parsed = firestoreDocToProjectionRoom(raw);
-            if (!parsed) return { occupiedByOtherDevice: false };
-            return assessFixedRoomOccupancy(
-              {
-                exists: true,
-                sermonId: parsed.sermonId,
-                sermonTitle: parsed.sermonTitle,
-                controllerOnline: parsed.controllerOnline,
-                activeDeviceId: parsed.activeDeviceId,
-                hostUid: typeof raw.hostUid === 'string' ? raw.hostUid : undefined,
-                updatedAt: parsed.updatedAt,
-              },
-              myDeviceId,
-              myFixedHostUid
-            );
-          })
-          .catch(() => ({ occupiedByOtherDevice: false })),
-        1100,
-        { occupiedByOtherDevice: false }
-      ),
-    ]);
+    const serverCheck = await withFastTimeout(
+      fetch(apiUrl(`/api/projection/session/${encodeURIComponent(fixedCode)}`))
+        .then(async (res) => {
+          if (!res.ok) return { occupiedByOtherDevice: false };
+          const data = (await res.json()) as {
+            ok?: boolean;
+            state?: ProjectionRoomSnapshot;
+          };
+          if (!data?.state) return { occupiedByOtherDevice: false };
+          return assessFixedRoomOccupancy(
+            {
+              exists: true,
+              sermonId: data.state.sermonId,
+              sermonTitle: data.state.sermonTitle,
+              controllerOnline: data.state.controllerOnline,
+              activeDeviceId: data.state.activeDeviceId,
+              updatedAt: data.state.updatedAt,
+            },
+            myDeviceId,
+            myFixedHostUid
+          );
+        })
+        .catch(() => ({ occupiedByOtherDevice: false })),
+      900,
+      { occupiedByOtherDevice: false }
+    );
 
     if (serverCheck.occupiedByOtherDevice) return serverCheck;
-    if (firestoreCheck.occupiedByOtherDevice) return firestoreCheck;
     return { occupiedByOtherDevice: false };
   }, []);
 
@@ -952,400 +772,17 @@ export function useProjectionHost({
       setCloudRelayError(null);
       return;
     }
-
-    if (isWritingCloudRef.current) {
-      pendingCloudSyncRef.current = true;
-      return;
-    }
-
     const targetRoomCode =
       currentTarget === 'fixed' ? fixedChurchCodeRef.current : codeRef.current;
-    const targetHostUid =
-      currentTarget === 'fixed' ? fixedHostUidRef.current : localHostIdRef.current;
-    const isFixedMode = currentTarget === 'fixed';
-    const snap = latestStateRef.current;
-
-    if (
-      !targetRoomCode ||
-      (!isFixedMode && !/^\d{6}$/.test(targetRoomCode)) ||
-      (isFixedMode && !isFixedChurchCode(targetRoomCode))
-    ) {
+    if (!targetRoomCode) {
       setCloudRelayActive(false);
       setCloudRelayError(null);
       return;
     }
-
-    if (isFixedMode && remoteTakeoverBlockedRef.current) {
-      return;
-    }
-
-    if (!isFixedMode && rotatedRejectedCodesRef.current.has(targetRoomCode)) {
-      const freshCode = pickFreshRoomCode(rotatedRejectedCodesRef.current);
-      applyRotatedRoomCode(freshCode);
-      pendingCloudSyncRef.current = true;
-      return;
-    }
-
-    isWritingCloudRef.current = true;
-    pendingCloudSyncRef.current = false;
-
-    const roomPath = `projectionRooms/${targetRoomCode}`;
-    const topicsSig = computeProjectedTopicsSignature({
-      sermonId: snap.sermon.id,
-      sermonTitle: snap.sermon.title,
-      mainPassage: snap.sermon.mainPassage,
-      topics: snap.sermon.topics,
-    });
-    const currentFastSig = JSON.stringify([
-      currentTarget,
-      targetRoomCode,
-      targetHostUid,
-      localHostIdRef.current,
-      snap.sermon.id,
-      snap.currentTopicIndex,
-      snap.isBlackout,
-      snap.slideTheme,
-      snap.sermon.presentationAspect || '16:9',
-      snap.customVerseSlide
-        ? `${snap.customVerseSlide.reference}:${snap.customVerseSlide.version}:${snap.customVerseSlide.text.length}:${snap.customVerseSlide.fontScale ?? 1}:${getBibleBannerVisualKey(snap.customVerseSlide)}`
-        : '',
-      snap.audioState
-        ? `${snap.audioState.url}:${snap.audioState.isPlaying}:${snap.audioState.volume}:${snap.audioState.loop}:${snap.audioState.commandSeq ?? 0}`
-        : '',
-    ]);
-    const prevSyncedCheck = syncedCloudTopicsMapRef.current.get(targetRoomCode);
-    if (
-      knownCreatedCodesRef.current.has(targetRoomCode) &&
-      prevSyncedCheck &&
-      prevSyncedCheck.sig === topicsSig &&
-      prevSyncedCheck.fastSig === currentFastSig
-    ) {
-      isWritingCloudRef.current = false;
-      return;
-    }
-
-    const syncTargetRoom = async (): Promise<'ok' | 'rotated'> => {
-      const roomRef = doc(db, 'projectionRooms', targetRoomCode);
-      const prevSynced = syncedCloudTopicsMapRef.current.get(targetRoomCode);
-      const canUseDeltaOnly =
-        knownCreatedCodesRef.current.has(targetRoomCode) &&
-        Boolean(prevSynced) &&
-        prevSynced!.sig === topicsSig;
-
-      if (canUseDeltaOnly) {
-        const idx = Math.max(0, Math.floor(snap.currentTopicIndex || 0));
-        let liveSlideBgUpdate: string | null | undefined;
-        let liveSlideBgIdxUpdate: number | null | undefined;
-
-        const targetTopic = snap.sermon.topics?.[idx];
-        const rawBg = String(
-          targetTopic?.customBackgroundUrl ?? targetTopic?.slide?.customBackgroundUrl ?? ''
-        ).trim();
-        const needsLiveBg =
-          prevSynced!.strippedInlineIndices.has(idx) ||
-          (rawBg.startsWith('data:') && rawBg.length > 215_000);
-
-        if (needsLiveBg && rawBg && rawBg !== 'none' && rawBg !== 'solid') {
-          const fittedBg =
-            rawBg.length <= 215_000
-              ? rawBg
-              : await compressDataUrlForProjection(rawBg, 195_000);
-          if (fittedBg && fittedBg.length <= 215_000) {
-            liveSlideBgUpdate = fittedBg;
-            liveSlideBgIdxUpdate = idx;
-          } else if (prevSynced!.lastSentLiveBgIdx !== null) {
-            liveSlideBgUpdate = null;
-            liveSlideBgIdxUpdate = null;
-          }
-        } else if (prevSynced!.lastSentLiveBgIdx !== null) {
-          liveSlideBgUpdate = null;
-          liveSlideBgIdxUpdate = null;
-        }
-
-        const deltaPatch = buildFirestoreDeltaFields({
-          currentTopicIndex: snap.currentTopicIndex,
-          isBlackout: snap.isBlackout,
-          slideTheme: snap.slideTheme,
-          presentationAspect: normalizeSlideAspectRatio(snap.sermon.presentationAspect),
-          customVerseSlide: sanitizeCustomVerseSlide(snap.customVerseSlide),
-          audioState: snap.audioState,
-          updatedAt: serverTimestamp(),
-          syncSeq: syncSeqRef.current,
-          ...(liveSlideBgUpdate !== undefined ? { liveSlideBg: liveSlideBgUpdate } : {}),
-          ...(liveSlideBgIdxUpdate !== undefined ? { liveSlideBgIndex: liveSlideBgIdxUpdate } : {}),
-        });
-        try {
-          if (isFixedMode && remoteTakeoverBlockedRef.current) {
-            return 'ok';
-          }
-          await updateDoc(roomRef, {
-            ...deltaPatch,
-            activeDeviceId: localHostIdRef.current,
-            controllerOnline: true,
-          });
-          prevSynced!.fastSig = currentFastSig;
-          if (liveSlideBgIdxUpdate === null) {
-            prevSynced!.lastSentLiveBgIdx = null;
-          } else if (liveSlideBgIdxUpdate !== undefined) {
-            prevSynced!.lastSentLiveBgIdx = liveSlideBgIdxUpdate;
-          }
-          return 'ok';
-        } catch (deltaErr) {
-          const dCode = (deltaErr as { code?: string })?.code || '';
-          const dMsg = (deltaErr instanceof Error ? deltaErr.message : String(deltaErr || '')).toLowerCase();
-          if (
-            dCode !== 'permission-denied' &&
-            dCode !== 'not-found' &&
-            !dMsg.includes('permission') &&
-            !dMsg.includes('not-found')
-          ) {
-            throw deltaErr;
-          }
-          knownCreatedCodesRef.current.delete(targetRoomCode);
-          syncedCloudTopicsMapRef.current.delete(targetRoomCode);
-        }
-      }
-
-      const waitingBg = getWaitingBackgroundUrl();
-      const { payload, strippedInlineTopicIndices } = sanitizeProjectionRoomForFirestoreDetailed(
-        {
-          code: targetRoomCode,
-          hostUid: targetHostUid,
-          sermon: snap.sermon,
-          currentTopicIndex: snap.currentTopicIndex,
-          isBlackout: snap.isBlackout,
-          slideTheme: snap.slideTheme,
-          customVerseSlide: snap.customVerseSlide,
-          audioState: snap.audioState,
-          activeDeviceId: localHostIdRef.current,
-          controllerOnline: true,
-          waitingBackgroundUrl: waitingBg,
-          syncSeq: syncSeqRef.current,
-        },
-        {
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }
-      );
-
-      // If the active slide's background exceeded 215 KB or was stripped during compaction,
-      // compress it once and ship it via `liveSlideBg` so the very first Firestore snapshot has the image!
-      const activeIdx = Math.max(0, Math.floor(snap.currentTopicIndex || 0));
-      let initialLiveBg: string | null = null;
-      let initialLiveBgIdx: number | null = null;
-      if (strippedInlineTopicIndices.includes(activeIdx)) {
-        const activeTopic = snap.sermon.topics?.[activeIdx];
-        const rawActiveBg = String(
-          activeTopic?.customBackgroundUrl ?? activeTopic?.slide?.customBackgroundUrl ?? ''
-        ).trim();
-        if (rawActiveBg && rawActiveBg !== 'none' && rawActiveBg !== 'solid') {
-          const fitted =
-            rawActiveBg.length <= 215_000
-              ? rawActiveBg
-              : await compressDataUrlForProjection(rawActiveBg, 195_000);
-          if (fitted && fitted.length <= 215_000) {
-            initialLiveBg = fitted;
-            initialLiveBgIdx = activeIdx;
-            payload.liveSlideBg = fitted;
-            payload.liveSlideBgIndex = activeIdx;
-          }
-        }
-      }
-
-      const recordSynced = () => {
-        knownCreatedCodesRef.current.add(targetRoomCode);
-        syncedCloudTopicsMapRef.current.set(targetRoomCode, {
-          sig: topicsSig,
-          fastSig: currentFastSig,
-          strippedInlineIndices: new Set(strippedInlineTopicIndices),
-          lastSentLiveBgIdx: initialLiveBgIdx,
-        });
-      };
-
-      const buildMutableRoomFields = () => ({
-        sermonId: payload.sermonId,
-        sermonTitle: payload.sermonTitle,
-        mainPassage: payload.mainPassage,
-        topics: payload.topics,
-        currentTopicIndex: payload.currentTopicIndex,
-        isBlackout: payload.isBlackout,
-        slideTheme: payload.slideTheme,
-        presentationAspect: payload.presentationAspect,
-        customVerseSlide: payload.customVerseSlide,
-        audioState: payload.audioState,
-        activeDeviceId: localHostIdRef.current,
-        controllerOnline: true,
-        waitingBackgroundUrl: waitingBg ?? null,
-        syncSeq: syncSeqRef.current,
-        liveSlideBg: initialLiveBg,
-        liveSlideBgIndex: initialLiveBgIdx,
-        updatedAt: serverTimestamp(),
-      });
-
-      const writeRoomDoc = async (forceServerCheck: boolean): Promise<'ok' | 'rotated'> => {
-        if (isFixedMode && remoteTakeoverBlockedRef.current) {
-          return 'ok';
-        }
-        // Optimistic fast-path on first write: 1 RTT instead of pre-flight getDoc + getDocFromServer!
-        if (!forceServerCheck && !knownCreatedCodesRef.current.has(targetRoomCode)) {
-          if (!isFixedMode) {
-            try {
-              await setDoc(roomRef, payload);
-              recordSynced();
-              return 'ok';
-            } catch (createErr) {
-              const cCode = (createErr as { code?: string })?.code || '';
-              const cMsg = (createErr instanceof Error ? createErr.message : String(createErr || '')).toLowerCase();
-              if (
-                cCode !== 'permission-denied' &&
-                cCode !== 'already-exists' &&
-                !cMsg.includes('permission')
-              ) {
-                throw createErr;
-              }
-              return await writeRoomDoc(true);
-            }
-          } else {
-            // Fixed room: try direct updateDoc first (most common after first ever setup -> 1 RTT)
-            try {
-              await updateDoc(roomRef, buildMutableRoomFields());
-              recordSynced();
-              return 'ok';
-            } catch (optUpdateErr) {
-              const oCode = (optUpdateErr as { code?: string })?.code || '';
-              const oMsg = (optUpdateErr instanceof Error ? optUpdateErr.message : String(optUpdateErr || '')).toLowerCase();
-              if (oCode === 'not-found' || oMsg.includes('no document to update') || oMsg.includes('not-found')) {
-                await setDoc(roomRef, payload);
-                recordSynced();
-                return 'ok';
-              }
-              if (oCode !== 'permission-denied' && !oMsg.includes('permission')) {
-                throw optUpdateErr;
-              }
-              return await writeRoomDoc(true);
-            }
-          }
-        }
-
-        if (forceServerCheck) {
-          const existingSnap = await getDocFromServer(roomRef);
-          if (!existingSnap.exists()) {
-            await setDoc(roomRef, payload);
-            recordSynced();
-            return 'ok';
-          }
-
-          const existingData = existingSnap.data() as Record<string, unknown>;
-          const canUpdateExisting =
-            isFixedMode ||
-            (existingData?.hostUid === targetHostUid &&
-              !isLegacyOrInvalidProjectionRoomDoc(existingData, targetHostUid, targetRoomCode));
-
-          if (canUpdateExisting) {
-            try {
-              await updateDoc(roomRef, buildMutableRoomFields());
-              recordSynced();
-              return 'ok';
-            } catch (updateErr) {
-              const uCode = (updateErr as { code?: string })?.code || '';
-              const uMsg = (updateErr instanceof Error ? updateErr.message : String(updateErr || '')).toLowerCase();
-              if (
-                uCode === 'permission-denied' ||
-                uCode === 'not-found' ||
-                uMsg.includes('permission') ||
-                uMsg.includes('not-found')
-              ) {
-                if (!isFixedMode) {
-                  rotatedRejectedCodesRef.current.add(targetRoomCode);
-                }
-                knownCreatedCodesRef.current.delete(targetRoomCode);
-                syncedCloudTopicsMapRef.current.delete(targetRoomCode);
-                return isFixedMode ? 'ok' : 'rotated';
-              }
-              throw updateErr;
-            }
-          }
-
-          if (!isFixedMode) {
-            rotatedRejectedCodesRef.current.add(targetRoomCode);
-          }
-          knownCreatedCodesRef.current.delete(targetRoomCode);
-          syncedCloudTopicsMapRef.current.delete(targetRoomCode);
-          return 'rotated';
-        }
-
-        await updateDoc(roomRef, buildMutableRoomFields());
-        recordSynced();
-        return 'ok';
-      };
-
-      try {
-        return await writeRoomDoc(false);
-      } catch (firstErr) {
-        const errCode = (firstErr as { code?: string })?.code || '';
-        const errMsg = (firstErr instanceof Error ? firstErr.message : String(firstErr || '')).toLowerCase();
-        const isRecoverable =
-          errCode === 'permission-denied' ||
-          errCode === 'not-found' ||
-          errMsg.includes('permission') ||
-          errMsg.includes('not-found');
-        if (!isRecoverable) {
-          throw firstErr;
-        }
-        knownCreatedCodesRef.current.delete(targetRoomCode);
-        syncedCloudTopicsMapRef.current.delete(targetRoomCode);
-        return await writeRoomDoc(true);
-      }
-    };
-
-    try {
-      const result = await syncTargetRoom();
-
-      if (result === 'rotated' && !isFixedMode) {
-        const excluded = new Set(rotatedRejectedCodesRef.current);
-        excluded.add(targetRoomCode);
-        const freshCode = pickFreshRoomCode(excluded);
-        knownCreatedCodesRef.current.delete(targetRoomCode);
-        syncedCloudTopicsMapRef.current.delete(targetRoomCode);
-        applyRotatedRoomCode(freshCode);
-        pendingCloudSyncRef.current = true;
-        return;
-      }
-
-      if (cloudRetryTimerRef.current) {
-        window.clearTimeout(cloudRetryTimerRef.current);
-        cloudRetryTimerRef.current = null;
-      }
-      setCloudRelayActive(true);
-      setCloudRelayError(null);
-    } catch (err) {
-      knownCreatedCodesRef.current.delete(targetRoomCode);
-      syncedCloudTopicsMapRef.current.delete(targetRoomCode);
-      setCloudRelayActive(false);
-      setCloudRelayError(describeCloudRelayError(err));
-      try {
-        handleFirestoreError(err, OperationType.WRITE, roomPath);
-      } catch {}
-      const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
-      const isPermanentError =
-        msg.includes('permission') ||
-        msg.includes('insufficient') ||
-        msg.includes('quota') ||
-        msg.includes('resource-exhausted');
-      if (!isPermanentError && !cloudRetryTimerRef.current) {
-        cloudRetryTimerRef.current = window.setTimeout(() => {
-          cloudRetryTimerRef.current = null;
-          void flushCloudSync();
-        }, 3000);
-      }
-    } finally {
-      isWritingCloudRef.current = false;
-      if (pendingCloudSyncRef.current && transmissionTargetRef.current !== 'none') {
-        pendingCloudSyncRef.current = false;
-        void flushCloudSync();
-      }
-    }
-  }, [applyRotatedRoomCode]);
+    await syncRoomViaHttp(targetRoomCode, false);
+    setCloudRelayActive(false);
+    setCloudRelayError(null);
+  }, [syncRoomViaHttp]);
 
   // Connect WS & HTTP heartbeat ONLY while a presentation broadcast is active ('fixed' or 'code')
   useEffect(() => {
@@ -1681,10 +1118,6 @@ export function useProjectionHost({
       initialCode: code,
       autoConnectInitialCode: isFixed,
       appOrigin,
-      firebaseConfig: {
-        ...firebaseConfig,
-        firestoreDatabaseId: FIRESTORE_DATABASE_ID,
-      },
     });
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -1961,43 +1394,9 @@ export function useProjectionDisplay(initialCode = '') {
         }
       };
 
-      // 1. Cross-email & cross-origin real-time listener via Firestore (skip bare local 'FIXO')
-      if (isValidProjectionRoomCode(code)) {
-        const firestorePath = `projectionRooms/${code}`;
-        unsubFirestoreRef.current = onSnapshot(
-          doc(db, 'projectionRooms', code),
-          (snapshot) => {
-            if (manualDisconnectRef.current || activeCodeRef.current !== code) return;
-            firestoreResolved = true;
-
-            if (snapshot.exists()) {
-              const parsed = firestoreDocToProjectionRoom(
-                snapshot.data() as Record<string, unknown>
-              );
-              if (parsed) {
-                firestoreNotFound = false;
-                hasFirestoreState = true;
-                applyRoomState(parsed, 'firestore');
-                return;
-              }
-            }
-
-            firestoreNotFound = true;
-            maybeShowNotFoundError();
-          },
-          (error) => {
-            firestoreResolved = true;
-            firestoreNotFound = true;
-            try {
-              handleFirestoreError(error, OperationType.GET, firestorePath);
-            } catch {}
-            maybeShowNotFoundError();
-          }
-        );
-      } else {
-        firestoreResolved = true;
-        firestoreNotFound = true;
-      }
+      // 1. No Firebase Firestore relay (projection runs directly via BroadcastChannel, WebSocket, and HTTP)
+      firestoreResolved = true;
+      firestoreNotFound = true;
 
       // 2. Same-origin / LAN / Bluetooth PAN low-latency WebSocket transport with delta streaming
       const openWs = (retryDelay = 400) => {

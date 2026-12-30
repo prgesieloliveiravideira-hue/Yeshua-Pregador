@@ -93,7 +93,6 @@ import {
 } from '../utils/audioSync';
 import type { AudioSwitchEvaluation } from '../utils/audioSync';
 import { loadAudioBlobLocally, saveAudioBlobLocally } from '../utils/localPersistence';
-import { auth } from '../firebase';
 import { uploadAudioFileWithFallback } from '../utils/firebaseStorageSync';
 import { fetchBibleChapter } from '../utils/bibleClient';
 import { parseScriptureReference } from '../data/bibleData';
@@ -1836,9 +1835,8 @@ export const MessageEditor: React.FC<MessageEditorProps> = ({
         let uploadedUrl = '';
         let uploadedFileName = file.name;
 
-        setAudioUploadProgress(auth.currentUser ? 0 : null);
+        setAudioUploadProgress(0);
         const uploaded = await uploadAudioFileWithFallback({
-          uid: auth.currentUser?.uid,
           file,
           fileName: file.name,
           contentType: file.type || 'audio/mpeg',

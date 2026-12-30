@@ -63,7 +63,6 @@ import {
   readAndValidateOutlineMessageFile,
   readAndValidateSlidesDeckFile,
 } from '../utils/dualPdfUpload';
-import { auth } from '../firebase';
 import { uploadFileToVercelBlob } from '../utils/firebaseStorageSync';
 import { formatReadableError } from '../utils/errorFormat';
 
@@ -404,13 +403,10 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
       } else {
         setMessagePdf(loaded);
       }
-      if (auth.currentUser) {
-        void uploadFileToVercelBlob({
-          uid: auth.currentUser.uid,
-          file,
-          category: 'documents',
-        }).catch(() => {});
-      }
+      void uploadFileToVercelBlob({
+        file,
+        category: 'documents',
+      }).catch(() => {});
     } catch (err: unknown) {
       setErrorMsg(formatReadableError(err, 'Arquivo selecionado inválido.'));
     }
@@ -425,15 +421,11 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
       file,
       previewUrl: URL.createObjectURL(file),
     }));
-    if (auth.currentUser) {
-      const uid = auth.currentUser.uid;
-      for (const photoFile of accepted) {
-        void uploadFileToVercelBlob({
-          uid,
-          file: photoFile,
-          category: 'backgrounds',
-        }).catch(() => {});
-      }
+    for (const photoFile of accepted) {
+      void uploadFileToVercelBlob({
+        file: photoFile,
+        category: 'backgrounds',
+      }).catch(() => {});
     }
     setAttachedPhotos((prev) => [...prev, ...newItems]);
     e.target.value = '';

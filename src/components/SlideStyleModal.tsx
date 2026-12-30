@@ -26,7 +26,6 @@ import {
   compressImageFileToBackgroundAsset,
   createBackgroundAssetFromUrl,
 } from '../utils/backgroundLibrary';
-import { auth } from '../firebase';
 import { uploadFileToVercelBlob } from '../utils/firebaseStorageSync';
 import { formatReadableError } from '../utils/errorFormat';
 import { SLIDE_BACKGROUND_ASSETS, SLIDE_BACKGROUND_LABELS } from '../utils/slideArt';
@@ -196,14 +195,13 @@ export const SlideStyleModal: React.FC<SlideStyleModalProps> = ({
 
     try {
       const slice = Array.from(files).slice(0, 12);
-      const currentUser = auth.currentUser;
+      let uploadedToBlob = false;
       for (const file of slice) {
         const asset = await compressImageFileToBackgroundAsset(file);
-        if (currentUser) {
+        try {
           const blob = await fetch(asset.dataUrl).then((r) => r.blob());
           const ext = asset.mimeType === 'image/webp' ? '.webp' : '.jpg';
           const uploaded = await uploadFileToVercelBlob({
-            uid: currentUser.uid,
             file: blob,
             fileName: `${asset.name}${ext}`,
             contentType: asset.mimeType || 'image/jpeg',
@@ -211,6 +209,9 @@ export const SlideStyleModal: React.FC<SlideStyleModalProps> = ({
             prefixId: asset.id,
           });
           asset.dataUrl = uploaded.url;
+          uploadedToBlob = true;
+        } catch {
+          // Keep compressed local data URL if Vercel Blob is unavailable
         }
         created.push(asset);
       }
@@ -219,8 +220,8 @@ export const SlideStyleModal: React.FC<SlideStyleModalProps> = ({
         handleSetCustomBackground(created[0].dataUrl);
         flashStatus(
           created.length === 1
-            ? `Fundo "${created[0].name}" salvo${auth.currentUser ? ' no Vercel Blob' : ' no banco'} e aplicado no Slide ${safeIndex + 1}.`
-            : `${created.length} fundos salvos${auth.currentUser ? ' no Vercel Blob' : ' no banco'}!`
+            ? `Fundo "${created[0].name}" salvo${uploadedToBlob ? ' no Vercel Blob' : ' localmente'} e aplicado no Slide ${safeIndex + 1}.`
+            : `${created.length} fundos salvos${uploadedToBlob ? ' no Vercel Blob' : ' localmente'}!`
         );
       }
     } catch (err: unknown) {

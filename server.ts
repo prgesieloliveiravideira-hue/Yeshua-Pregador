@@ -36,23 +36,34 @@ import {
   structureUploadedPhotosWithAI,
 } from './server/outlineImporter';
 import { generateSlidesWithAI } from './server/slideGenerator';
-import {
-  buildStandaloneTelaoHtml,
-  type StandaloneTelaoFirebaseConfig,
-} from './src/utils/standaloneTelaoHtml';
+import { buildStandaloneTelaoHtml } from './src/utils/standaloneTelaoHtml';
 import { createDualPdfJobStore } from './server/dualPdfJobs';
 import { executeGeminiWithFallback } from './server/geminiTimeout';
 import {
   createDirectVercelBlobUploadToken,
+  DEFAULT_BLOB_WORKSPACE_UID,
   deleteUserVercelBlob,
   isVercelBlobConfigured,
   listUserVercelBlobs,
   MAX_VERCEL_BLOB_UPLOAD_BYTES,
-  parseBearerToken,
   putFileToVercelBlob,
   VERCEL_BLOB_STORE_NAME,
-  verifyFirebaseIdToken,
 } from './server/blobStorage';
+import {
+  deleteBackground,
+  fetchWorkspaceSnapshot,
+  getMessageById,
+  getWorkspaceId,
+  isDatabaseConfigured,
+  listMessages,
+  softDeleteEvent,
+  softDeleteMessage,
+  upsertBackgrounds,
+  upsertEvents,
+  upsertMessages,
+  upsertPreferences,
+  verifyOptionalAccessKey,
+} from './server/messagesDb';
 import { formatReadableError } from './src/utils/errorFormat';
 
 dotenv.config();
@@ -135,7 +146,7 @@ async function startServer() {
         );
         res.setHeader(
           'Access-Control-Allow-Headers',
-          'Content-Type, Authorization, Accept, X-Async-Job'
+          'Content-Type, Authorization, Accept, X-Async-Job, X-Access-Key'
         );
         res.setHeader('Access-Control-Max-Age', '86400');
         if (req.method === 'OPTIONS') {
@@ -462,21 +473,6 @@ async function startServer() {
     const rawCodigo = String(req.query.codigo || req.query.sala || '');
     const code = normalizePairingCode(rawCodigo);
     const autoConnectInitialCode = req.query.auto === '1' || isFixedChurchCode(code);
-    const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
-    const rawFirebaseConfig = JSON.parse(
-      fs.readFileSync(configPath, 'utf8')
-    ) as Partial<StandaloneTelaoFirebaseConfig>;
-    const firebaseConfig: StandaloneTelaoFirebaseConfig = {
-      projectId: rawFirebaseConfig.projectId || '',
-      appId: rawFirebaseConfig.appId || '',
-      apiKey: rawFirebaseConfig.apiKey || '',
-      authDomain: rawFirebaseConfig.authDomain || '',
-      firestoreDatabaseId:
-        rawFirebaseConfig.firestoreDatabaseId ||
-        'ai-studio-ideapptemporizad-f65489cb-5afd-426b-9bac-33448aad7911',
-      storageBucket: rawFirebaseConfig.storageBucket,
-      messagingSenderId: rawFirebaseConfig.messagingSenderId,
-    };
     const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
     const rawProto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim() || 'https';
     const envAppUrl = String(process.env.APP_URL || '').trim();
@@ -495,7 +491,6 @@ async function startServer() {
       initialCode: code,
       autoConnectInitialCode,
       appOrigin,
-      firebaseConfig,
     });
     const fileName = isFixedChurchCode(code)
       ? 'IDE-Telao-Fixo-Igreja.html'
@@ -1552,7 +1547,265 @@ DIRETRIZES DE EXCELÊNCIA:
     }
   });
 
-  // Vercel Blob Public Storage API (yeshua-pregador-g3ps-blob) — replaces Firebase Storage
+  const requireOptionalAccessKey = (
+    req: express.Request,
+    res: express.Response
+  ): boolean => {
+    const authHeader = req.headers.authorization || req.headers['x-access-key'];
+    if (!verifyOptionalAccessKey(authHeader)) {
+      res.status(401).json({
+        ok: false,
+        error: 'Chave de acesso inválida ou ausente para este servidor.',
+      });
+      return false;
+    }
+    return true;
+  };
+
+  const ensureNeonConfigured = (res: express.Response): boolean => {
+    if (!isDatabaseConfigured()) {
+      res.status(503).json({
+        ok: false,
+        code: 'DATABASE_NOT_CONFIGURED',
+        error:
+          'Banco Neon Postgres não configurado. Defina a variável DATABASE_URL nas variáveis de ambiente.',
+      });
+      return false;
+    }
+    return true;
+  };
+
+  // Neon Postgres Messages & Sync API (mirrors Vercel Serverless Functions in /api)
+  app.get('/api/sync', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    if (!requireOptionalAccessKey(req, res)) return;
+    if (!ensureNeonConfigured(res)) return;
+    try {
+      const workspaceId = getWorkspaceId(req.query.workspaceId);
+      const snapshot = await fetchWorkspaceSnapshot(workspaceId);
+      return res.json({ ok: true, ...snapshot });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: formatReadableError(err, 'Erro ao sincronizar dados com o Neon Postgres.'),
+      });
+    }
+  });
+
+  app.post('/api/sync', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    if (!requireOptionalAccessKey(req, res)) return;
+    if (!ensureNeonConfigured(res)) return;
+    try {
+      const workspaceId = getWorkspaceId(req.query.workspaceId);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const results: Record<string, unknown> = { ok: true, workspaceId };
+
+      if (Array.isArray(body.messages) && body.messages.length > 0) {
+        const up = await upsertMessages(body.messages, workspaceId);
+        results.savedMessages = up.saved.length;
+        results.skippedMessages = up.skipped;
+      }
+      if (Array.isArray(body.deletedMessageIds) && body.deletedMessageIds.length > 0) {
+        let deletedCount = 0;
+        for (const id of body.deletedMessageIds.slice(0, 100)) {
+          if (typeof id === 'string' && (await softDeleteMessage(id, workspaceId))) {
+            deletedCount += 1;
+          }
+        }
+        results.deletedMessages = deletedCount;
+      }
+      if (Array.isArray(body.events) && body.events.length > 0) {
+        results.savedEvents = await upsertEvents(body.events, workspaceId);
+      }
+      if (Array.isArray(body.deletedEventIds) && body.deletedEventIds.length > 0) {
+        let deletedEvents = 0;
+        for (const id of body.deletedEventIds.slice(0, 100)) {
+          if (typeof id === 'string' && (await softDeleteEvent(id, workspaceId))) {
+            deletedEvents += 1;
+          }
+        }
+        results.deletedEvents = deletedEvents;
+      }
+      if (Array.isArray(body.backgroundAssets) && body.backgroundAssets.length > 0) {
+        results.savedBackgrounds = await upsertBackgrounds(body.backgroundAssets, workspaceId);
+      }
+      if (Array.isArray(body.deletedBackgroundIds) && body.deletedBackgroundIds.length > 0) {
+        for (const id of body.deletedBackgroundIds.slice(0, 100)) {
+          if (typeof id === 'string') {
+            await deleteBackground(id, workspaceId);
+          }
+        }
+      }
+      if (body.preferences && typeof body.preferences === 'object') {
+        const savedPrefs = await upsertPreferences(body.preferences, workspaceId);
+        results.savedPreferences = Boolean(savedPrefs);
+      }
+      results.serverTime = new Date().toISOString();
+      return res.json(results);
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: formatReadableError(err, 'Erro ao gravar alterações no Neon Postgres.'),
+      });
+    }
+  });
+
+  app.get('/api/messages', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    if (!requireOptionalAccessKey(req, res)) return;
+    if (!ensureNeonConfigured(res)) return;
+    try {
+      const workspaceId = getWorkspaceId(req.query.workspaceId);
+      if (req.query.includeAll === '1') {
+        const snapshot = await fetchWorkspaceSnapshot(workspaceId);
+        return res.json({ ok: true, ...snapshot });
+      }
+      const { messages, deletedMessageIds } = await listMessages(workspaceId);
+      return res.json({
+        ok: true,
+        workspaceId,
+        messages,
+        deletedMessageIds,
+        serverTime: new Date().toISOString(),
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: formatReadableError(err, 'Erro ao carregar mensagens do Neon Postgres.'),
+      });
+    }
+  });
+
+  const handleUpsertMessages = async (req: express.Request, res: express.Response) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    if (!requireOptionalAccessKey(req, res)) return;
+    if (!ensureNeonConfigured(res)) return;
+    try {
+      const workspaceId = getWorkspaceId(req.query.workspaceId);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const list = Array.isArray(body.messages)
+        ? body.messages
+        : body.message && typeof body.message === 'object'
+        ? [body.message]
+        : body.id
+        ? [body]
+        : [];
+      if (list.length === 0) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Informe uma mensagem válida (ou lista "messages") para salvar.',
+        });
+      }
+      const result = await upsertMessages(list, workspaceId);
+      return res.json({
+        ok: true,
+        savedCount: result.saved.length,
+        skippedCount: result.skipped,
+        messages: result.saved,
+        serverTime: new Date().toISOString(),
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: formatReadableError(err, 'Erro ao salvar mensagem no Neon Postgres.'),
+      });
+    }
+  };
+  app.post('/api/messages', handleUpsertMessages);
+  app.put('/api/messages', handleUpsertMessages);
+
+  app.delete('/api/messages', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    if (!requireOptionalAccessKey(req, res)) return;
+    if (!ensureNeonConfigured(res)) return;
+    try {
+      const workspaceId = getWorkspaceId(req.query.workspaceId);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const targetId = String(req.query.id || body.id || '').trim();
+      if (!targetId) {
+        return res.status(400).json({ ok: false, error: 'Informe o ID da mensagem para excluir.' });
+      }
+      const deleted = await softDeleteMessage(targetId, workspaceId);
+      if (!deleted) {
+        return res.status(400).json({ ok: false, error: 'ID de mensagem inválido.' });
+      }
+      return res.json({ ok: true, id: targetId, serverTime: new Date().toISOString() });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: formatReadableError(err, 'Erro ao excluir mensagem no Neon Postgres.'),
+      });
+    }
+  });
+
+  app.get('/api/messages/:id', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    if (!requireOptionalAccessKey(req, res)) return;
+    if (!ensureNeonConfigured(res)) return;
+    try {
+      const workspaceId = getWorkspaceId(req.query.workspaceId);
+      const message = await getMessageById(req.params.id, workspaceId);
+      if (!message) {
+        return res.status(404).json({ ok: false, error: 'Mensagem não encontrada.' });
+      }
+      return res.json({ ok: true, message });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: formatReadableError(err, 'Erro ao ler mensagem no Neon Postgres.'),
+      });
+    }
+  });
+
+  const handleSaveSingleMessage = async (req: express.Request, res: express.Response) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    if (!requireOptionalAccessKey(req, res)) return;
+    if (!ensureNeonConfigured(res)) return;
+    try {
+      const workspaceId = getWorkspaceId(req.query.workspaceId);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const payload = { ...body, id: req.params.id };
+      const result = await upsertMessages([payload], workspaceId);
+      if (result.saved.length === 0) {
+        return res.status(400).json({ ok: false, error: 'Dados da mensagem inválidos.' });
+      }
+      return res.json({
+        ok: true,
+        message: result.saved[0],
+        serverTime: new Date().toISOString(),
+      });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: formatReadableError(err, 'Erro ao atualizar mensagem no Neon Postgres.'),
+      });
+    }
+  };
+  app.put('/api/messages/:id', handleSaveSingleMessage);
+  app.patch('/api/messages/:id', handleSaveSingleMessage);
+  app.post('/api/messages/:id', handleSaveSingleMessage);
+
+  app.delete('/api/messages/:id', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    if (!requireOptionalAccessKey(req, res)) return;
+    if (!ensureNeonConfigured(res)) return;
+    try {
+      const workspaceId = getWorkspaceId(req.query.workspaceId);
+      const deleted = await softDeleteMessage(req.params.id, workspaceId);
+      if (!deleted) {
+        return res.status(400).json({ ok: false, error: 'ID de mensagem inválido.' });
+      }
+      return res.json({ ok: true, id: req.params.id, serverTime: new Date().toISOString() });
+    } catch (err) {
+      return res.status(500).json({
+        ok: false,
+        error: formatReadableError(err, 'Erro ao excluir mensagem no Neon Postgres.'),
+      });
+    }
+  });
+
+  // Vercel Blob Public Storage API (yeshua-pregador-g3ps-blob)
   const uploadBlobMulter = multer({
     storage: multer.memoryStorage(),
     limits: {
@@ -1573,6 +1826,7 @@ DIRETRIZES DE EXCELÊNCIA:
   });
 
   app.post('/api/blob/upload-token', async (req, res) => {
+    if (!requireOptionalAccessKey(req, res)) return;
     if (!isVercelBlobConfigured()) {
       return res.status(503).json({
         ok: false,
@@ -1580,19 +1834,6 @@ DIRETRIZES DE EXCELÊNCIA:
         error:
           'Armazenamento Vercel Blob não configurado. Defina a variável BLOB_READ_WRITE_TOKEN nas variáveis de ambiente.',
       });
-    }
-
-    const bearer = parseBearerToken(req.headers.authorization);
-    if (!bearer) {
-      return res.status(401).json({
-        ok: false,
-        error: 'Faça login com sua conta para enviar arquivos ao Vercel Blob.',
-      });
-    }
-
-    const authRes = await verifyFirebaseIdToken(bearer);
-    if (!authRes.ok) {
-      return res.status(authRes.status).json({ ok: false, error: authRes.error });
     }
 
     const body = (req.body || {}) as Record<string, unknown>;
@@ -1609,7 +1850,7 @@ DIRETRIZES DE EXCELÊNCIA:
 
     try {
       const issued = await createDirectVercelBlobUploadToken({
-        uid: authRes.uid,
+        uid: DEFAULT_BLOB_WORKSPACE_UID,
         fileName,
         fileSize,
         contentType,
@@ -1648,6 +1889,7 @@ DIRETRIZES DE EXCELÊNCIA:
       category?: string;
       prefixId?: string;
     }) => {
+      if (!requireOptionalAccessKey(req, res)) return;
       if (!isVercelBlobConfigured()) {
         return res.status(503).json({
           ok: false,
@@ -1655,19 +1897,6 @@ DIRETRIZES DE EXCELÊNCIA:
           error:
             'Armazenamento Vercel Blob não configurado. Defina a variável BLOB_READ_WRITE_TOKEN nas variáveis de ambiente.',
         });
-      }
-
-      const bearer = parseBearerToken(req.headers.authorization);
-      if (!bearer) {
-        return res.status(401).json({
-          ok: false,
-          error: 'Faça login com sua conta para enviar arquivos ao Vercel Blob.',
-        });
-      }
-
-      const authRes = await verifyFirebaseIdToken(bearer);
-      if (!authRes.ok) {
-        return res.status(authRes.status).json({ ok: false, error: authRes.error });
       }
 
       const validCategories = new Set(['audio', 'backgrounds', 'documents', 'uploads']);
@@ -1678,7 +1907,7 @@ DIRETRIZES DE EXCELÊNCIA:
 
       try {
         const result = await putFileToVercelBlob({
-          uid: authRes.uid,
+          uid: DEFAULT_BLOB_WORKSPACE_UID,
           buffer: params.buffer,
           fileName: params.fileName,
           contentType: params.contentType,
@@ -1727,7 +1956,7 @@ DIRETRIZES DE EXCELÊNCIA:
       if (uploadErr) {
         const msg =
           uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
-            ? 'O arquivo excede o limite máximo permitido de 100 MB no envio direto pelo servidor.'
+            ? 'O arquivo excede o limite máximo permitido de 250 MB no envio direto pelo servidor.'
             : formatReadableError(uploadErr, 'Falha ao processar o envio do arquivo.');
         return res.status(400).json({ ok: false, error: msg });
       }
@@ -1753,6 +1982,7 @@ DIRETRIZES DE EXCELÊNCIA:
   });
 
   app.get('/api/blob/list', async (req, res) => {
+    if (!requireOptionalAccessKey(req, res)) return;
     if (!isVercelBlobConfigured()) {
       return res.status(503).json({
         ok: false,
@@ -1762,21 +1992,8 @@ DIRETRIZES DE EXCELÊNCIA:
       });
     }
 
-    const bearer = parseBearerToken(req.headers.authorization);
-    if (!bearer) {
-      return res.status(401).json({
-        ok: false,
-        error: 'Faça login com sua conta para listar seus arquivos no Vercel Blob.',
-      });
-    }
-
-    const authRes = await verifyFirebaseIdToken(bearer);
-    if (!authRes.ok) {
-      return res.status(authRes.status).json({ ok: false, error: authRes.error });
-    }
-
     try {
-      const files = await listUserVercelBlobs(authRes.uid);
+      const files = await listUserVercelBlobs(DEFAULT_BLOB_WORKSPACE_UID);
       return res.json({
         ok: true,
         store: VERCEL_BLOB_STORE_NAME,
@@ -1792,6 +2009,7 @@ DIRETRIZES DE EXCELÊNCIA:
   });
 
   app.delete('/api/blob/delete', async (req, res) => {
+    if (!requireOptionalAccessKey(req, res)) return;
     if (!isVercelBlobConfigured()) {
       return res.status(503).json({
         ok: false,
@@ -1799,19 +2017,6 @@ DIRETRIZES DE EXCELÊNCIA:
         error:
           'Armazenamento Vercel Blob não configurado. Defina a variável BLOB_READ_WRITE_TOKEN nas variáveis de ambiente.',
       });
-    }
-
-    const bearer = parseBearerToken(req.headers.authorization);
-    if (!bearer) {
-      return res.status(401).json({
-        ok: false,
-        error: 'Faça login com sua conta para excluir arquivos do Vercel Blob.',
-      });
-    }
-
-    const authRes = await verifyFirebaseIdToken(bearer);
-    if (!authRes.ok) {
-      return res.status(authRes.status).json({ ok: false, error: authRes.error });
     }
 
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
@@ -1824,7 +2029,7 @@ DIRETRIZES DE EXCELÊNCIA:
     }
 
     try {
-      await deleteUserVercelBlob(target, authRes.uid);
+      await deleteUserVercelBlob(target, DEFAULT_BLOB_WORKSPACE_UID);
       return res.json({ ok: true });
     } catch (err: unknown) {
       const message = formatReadableError(err, 'Não foi possível excluir o arquivo do Vercel Blob.');

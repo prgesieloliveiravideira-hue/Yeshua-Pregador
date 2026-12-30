@@ -110,7 +110,6 @@ export default defineConfig(() => {
       sourcemap: false,
     },
     resolve: {
-      dedupe: ['firebase', '@firebase/app', '@firebase/component'],
       alias: {
         '@': path.resolve(__dirname, '.'),
       },

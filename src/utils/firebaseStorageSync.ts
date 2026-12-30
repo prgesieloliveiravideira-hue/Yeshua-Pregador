@@ -206,8 +206,8 @@ export function mapStorageError(err: unknown): string {
   if (/BLOB_READ_WRITE_TOKEN|não configurado/i.test(raw)) {
     return 'Armazenamento Vercel Blob não está configurado neste ambiente. Verifique a variável BLOB_READ_WRITE_TOKEN.';
   }
-  if (/401|Faça login|Sessão inválida/i.test(raw)) {
-    return 'Faça login com sua conta para enviar ou gerenciar arquivos no Vercel Blob.';
+  if (/401|Chave de acesso|Sessão inválida/i.test(raw)) {
+    return 'Chave de acesso inválida ou ausente para gerenciar arquivos no Vercel Blob.';
   }
   if (/403|própria conta/i.test(raw)) {
     return 'Permissão negada: você só pode gerenciar arquivos da sua própria conta.';
@@ -238,16 +238,16 @@ export function isCloudStorageUrl(urlRaw: unknown): boolean {
 
 export const isFirebaseStorageUrl = isCloudStorageUrl;
 
-async function getCurrentFirebaseIdToken(): Promise<string> {
-  if (typeof window === 'undefined') {
-    throw new Error('Autenticação disponível apenas no navegador.');
+function getOptionalAuthHeaders(explicitToken?: string): Record<string, string> {
+  let token = String(explicitToken || '').trim();
+  if (!token && typeof localStorage !== 'undefined') {
+    try {
+      token = String(localStorage.getItem('yeshua_api_access_key') || '').trim();
+    } catch {
+      token = '';
+    }
   }
-  const { auth } = await import('../firebase');
-  const currentUser = auth.currentUser;
-  if (!currentUser) {
-    throw new Error('Faça login com sua conta para enviar arquivos ao Vercel Blob.');
-  }
-  return currentUser.getIdToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
 export async function uploadFileToVercelBlob(params: {
@@ -276,7 +276,7 @@ export async function uploadFileToVercelBlob(params: {
     throw new Error(check.error);
   }
 
-  const token = params.idToken || (await getCurrentFirebaseIdToken());
+  const authHeaders = getOptionalAuthHeaders(params.idToken);
   const fileForForm =
     params.file instanceof File
       ? params.file
@@ -292,7 +292,7 @@ export async function uploadFileToVercelBlob(params: {
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
-          Authorization: `Bearer ${token}`,
+          ...authHeaders,
         },
         body: JSON.stringify({
           fileName: resolvedName,
@@ -373,7 +373,9 @@ export async function uploadFileToVercelBlob(params: {
     return new Promise<StorageUploadResult>((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', apiUrl('/api/upload'), true);
-      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      if (authHeaders.Authorization) {
+        xhr.setRequestHeader('Authorization', authHeaders.Authorization);
+      }
 
       xhr.upload.onprogress = (evt) => {
         if (evt.lengthComputable && evt.total > 0) {
@@ -435,7 +437,7 @@ export async function uploadFileToVercelBlob(params: {
   const doFetch = params.fetchFn || fetch;
   const res = await doFetch(apiUrl('/api/upload'), {
     method: 'POST',
-    headers: { Authorization: `Bearer ${token}` },
+    headers: { ...authHeaders },
     body: formData,
   });
   const data = (await res.json().catch(() => null)) as {
@@ -512,10 +514,10 @@ export async function uploadAudioFileWithFallback(params: {
   const blobUpload = params.blobUploadFn || params.firebaseUploadFn || uploadFileToVercelBlob;
   const doFetch = params.fetchFn || fetch;
 
-  if (params.uid && !isVercelBlobUnavailable()) {
+  if (!isVercelBlobUnavailable()) {
     try {
       const stored = await blobUpload({
-        uid: params.uid,
+        uid: params.uid || 'yeshua-main',
         file: params.file,
         fileName: resolvedName,
         contentType: resolvedType,
@@ -582,13 +584,13 @@ export async function listUserVercelBlobFiles(
   _uidRaw?: string,
   options?: { idToken?: string; fetchFn?: typeof fetch }
 ): Promise<StoredCloudFileItem[]> {
-  const token = options?.idToken || (await getCurrentFirebaseIdToken());
+  const authHeaders = getOptionalAuthHeaders(options?.idToken);
   const doFetch = options?.fetchFn || fetch;
   const res = await doFetch(apiUrl('/api/blob/list'), {
     method: 'GET',
     headers: {
       Accept: 'application/json',
-      Authorization: `Bearer ${token}`,
+      ...authHeaders,
     },
   });
   const data = (await res.json().catch(() => null)) as {
@@ -618,7 +620,7 @@ export async function deleteFileFromVercelBlob(
 ): Promise<void> {
   const trimmed = String(storagePathOrUrl || '').trim();
   if (!trimmed) return;
-  const token = options?.idToken || (await getCurrentFirebaseIdToken());
+  const authHeaders = getOptionalAuthHeaders(options?.idToken);
   const doFetch = options?.fetchFn || fetch;
 
   const isUrl = /^https?:\/\//i.test(trimmed);
@@ -627,7 +629,7 @@ export async function deleteFileFromVercelBlob(
     headers: {
       'Content-Type': 'application/json',
       Accept: 'application/json',
-      Authorization: `Bearer ${token}`,
+      ...authHeaders,
     },
     body: JSON.stringify(isUrl ? { url: trimmed } : { pathname: trimmed }),
   });

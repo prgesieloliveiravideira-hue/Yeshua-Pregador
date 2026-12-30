@@ -4,7 +4,6 @@
  */
 
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import type { User } from 'firebase/auth';
 import { Header, ActiveTab, FolderHeaderConfig } from './components/Header';
 import { HomeDashboard } from './components/HomeDashboard';
 import { PreacherTimer } from './components/PreacherTimer';
@@ -27,7 +26,6 @@ import { BibleView, HighlightEntry } from './components/BibleView';
 import { ScheduleView } from './components/ScheduleView';
 import { NotesView } from './components/NotesView';
 import { AccountView } from './components/AccountView';
-import { DriveConfirmModal, type DriveConfirmAction } from './components/DriveConfirmModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { ProjectorReceiverView } from './components/ProjectorReceiverView';
 import { PresentationLaunchModal } from './components/PresentationLaunchModal';
@@ -92,14 +90,10 @@ import {
   buildSermonBackupBundle,
   buildSingleSermonBackupBundle,
   buildSingleSermonBackupFilename,
-  compareRevisionDates,
-  mergeCloudAndLocalSermons,
   mergeImportedSermonBackup,
   parseSermonBackupBundle,
   parseStoredSermons,
-  reconcileAccountSermons,
   sanitizeId,
-  shouldMigrateLocalSermonsForAccount,
 } from './utils/sermonSync';
 import {
   loadStoredBackgrounds,
@@ -110,13 +104,9 @@ import {
 import {
   LOCAL_UPDATED_AT_KEY,
   createRecoveryVaultEntry,
-  evaluateSafeSermonSyncReplacement,
   loadAudioBlobLocally,
-  loadLastNonEmptySnapshotFromIndexedDb,
   loadRecoveryVaultFromIndexedDb,
   loadSafetySnapshotsFromIndexedDb,
-  loadSnapshotFromIndexedDb,
-  pickHydratedLocalSnapshot,
   readCompactSafetyMirror,
   readLocalStorageSnapshotFallback,
   readPersistedUnsyncedSermonIds,
@@ -125,65 +115,25 @@ import {
   safeLocalStorageSetItem,
   saveAudioBlobLocally,
   saveRecoveryVaultToIndexedDb,
-  saveSnapshotToIndexedDb,
   vaultSermonsInIndexedDb,
   writeCompactSafetyMirror,
   writePersistedUnsyncedSermonIds,
   type LocalAppSnapshot,
-  type LocalStorageHealth,
   type RecoveryVaultEntry,
   type SafetySnapshotEntry,
 } from './utils/localPersistence';
 import {
-  initGoogleAuth,
-  invalidateCachedDriveAccessToken,
-  logoutGoogleAccount,
-  signInWithGoogleDrive,
-} from './utils/googleAuth';
-import {
-  DriveAuthExpiredError,
-  buildDriveBundleFromState,
-  deleteDriveFile,
-  downloadDriveAudioBlob,
-  downloadDriveBackupBundle,
-  inspectYeshuaDriveState,
-  mergeDriveBundleWithLocalState,
-  saveBackupBundleToDrive,
-  uploadMp3ToDrive,
-  type DriveFileMeta,
-  type DriveWorkspaceInspection,
-} from './utils/googleDriveSync';
-import {
-  clearKnownCloudSyncCache,
-  deleteBackgroundFromFirestore,
-  deleteEventFromFirestore,
-  deleteSermonFromFirestore,
-  ensureUserAccountDocs,
-  fetchUserCloudStateFromFirestore,
-  type FirestoreWriteResult,
-  pushBackgroundToFirestore,
-  pushEventToFirestore,
-  pushPreferencesToFirestore,
-  pushSermonToFirestore,
-  subscribeUserEvents,
-  subscribeUserPreferences,
-  subscribeUserSermons,
-} from './utils/firestoreUserSync';
-import { isFirestoreQuotaPaused } from './firebase';
+  deleteMessageInApi,
+  fetchWorkspaceFromApi,
+  mergeServerAndLocalEvents,
+  mergeServerAndLocalSermons,
+  saveMessagesToApi,
+  saveWorkspaceChangesToApi,
+} from './utils/messagesApiClient';
 import { sortSermonsByOrder } from './utils/sermonOrdering';
-import { EmailPasswordAuthForm } from './components/EmailPasswordAuthForm';
 import {
-  sendPasswordReset,
-  signInWithEmailPassword,
-  signUpWithEmailPassword,
-} from './utils/emailAuth';
-import {
-  deleteFileFromFirebaseStorage,
   isCloudStorageUrl,
-  isFirebaseStorageUnavailable,
-  isFirebaseStorageUrl,
   uploadAudioFileWithFallback,
-  uploadFileToFirebaseStorage,
 } from './utils/firebaseStorageSync';
 import { clampSlideFontScale, clampVersesPerScreen } from './utils/versePagination';
 import {
@@ -274,39 +224,13 @@ function readUrlReceiverParams(): { isReceiver: boolean; code: string } {
   return { isReceiver, code: resolvedCode };
 }
 
-const LAST_CLOUD_UID_KEY = 'ide_app_last_cloud_uid';
+const PENDING_DELETE_SERMONS_KEY = 'ide_app_pending_delete_sermon_ids';
+const PENDING_DELETE_EVENTS_KEY = 'ide_app_pending_delete_event_ids';
 
-function readLastCloudOwnerUid(): string | null {
-  try {
-    if (typeof window === 'undefined') return null;
-    const raw = window.localStorage.getItem(LAST_CLOUD_UID_KEY);
-    return raw && raw.trim() ? raw.trim() : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeLastCloudOwnerUid(uid: string | null): void {
-  try {
-    if (typeof window === 'undefined') return;
-    if (!uid) {
-      window.localStorage.removeItem(LAST_CLOUD_UID_KEY);
-    } else {
-      safeLocalStorageSetItem(window.localStorage, LAST_CLOUD_UID_KEY, uid);
-    }
-  } catch {}
-}
-
-function getSyncedIdsStorageKey(kind: 'sermons' | 'events', uid: string): string {
-  return kind === 'sermons'
-    ? `ide_app_synced_sermon_ids_${uid}`
-    : `ide_app_synced_event_ids_${uid}`;
-}
-
-function readSyncedIdsForUid(kind: 'sermons' | 'events', uid: string): Set<string> {
+function readPendingDeleteIds(key: string): Set<string> {
   try {
     if (typeof window === 'undefined') return new Set();
-    const raw = window.localStorage.getItem(getSyncedIdsStorageKey(kind, uid));
+    const raw = window.localStorage.getItem(key);
     if (!raw) return new Set();
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return new Set();
@@ -314,6 +238,18 @@ function readSyncedIdsForUid(kind: 'sermons' | 'events', uid: string): Set<strin
   } catch {
     return new Set();
   }
+}
+
+function writePendingDeleteIds(key: string, ids: Iterable<string>): void {
+  try {
+    if (typeof window === 'undefined') return;
+    const list = Array.from(new Set(ids)).slice(0, 500);
+    if (list.length === 0) {
+      window.localStorage.removeItem(key);
+      return;
+    }
+    safeLocalStorageSetItem(window.localStorage, key, JSON.stringify(list));
+  } catch {}
 }
 
 const EMPTY_PROJECTION_SERMON: Sermon = {
@@ -334,55 +270,6 @@ const EMPTY_PROJECTION_SERMON: Sermon = {
     },
   ],
 };
-
-function writeSyncedIdsForUid(
-  kind: 'sermons' | 'events',
-  uid: string,
-  ids: Iterable<string>
-): void {
-  try {
-    if (typeof window === 'undefined') return;
-    const list = Array.from(new Set(ids)).slice(0, 500);
-    safeLocalStorageSetItem(
-      window.localStorage,
-      getSyncedIdsStorageKey(kind, uid),
-      JSON.stringify(list)
-    );
-  } catch {}
-}
-
-function getPendingDeleteSermonsStorageKey(uid: string): string {
-  return `ide_app_pending_delete_sermon_ids_${uid}`;
-}
-
-function readPendingDeleteSermonIdsForUid(uid: string): Set<string> {
-  try {
-    if (typeof window === 'undefined' || !uid) return new Set();
-    const raw = window.localStorage.getItem(getPendingDeleteSermonsStorageKey(uid));
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return new Set();
-    return new Set(parsed.filter((item): item is string => typeof item === 'string' && item.length > 0));
-  } catch {
-    return new Set();
-  }
-}
-
-function writePendingDeleteSermonIdsForUid(uid: string, ids: Iterable<string>): void {
-  try {
-    if (typeof window === 'undefined' || !uid) return;
-    const list = Array.from(new Set(ids)).slice(0, 500);
-    if (list.length === 0) {
-      window.localStorage.removeItem(getPendingDeleteSermonsStorageKey(uid));
-      return;
-    }
-    safeLocalStorageSetItem(
-      window.localStorage,
-      getPendingDeleteSermonsStorageKey(uid),
-      JSON.stringify(list)
-    );
-  } catch {}
-}
 
 function isNavGuardState(state: unknown): boolean {
   return Boolean(
@@ -811,40 +698,8 @@ function PreacherConsoleApp({
     quotaBytes: number | null;
   }>({ persisted: false, usageBytes: null, quotaBytes: null });
 
-  const [googleUser, setGoogleUser] = useState<User | null>(null);
-  const [isCheckingAuth, setIsCheckingAuth] = useState(true);
-  const [isSigningInGoogle, setIsSigningInGoogle] = useState(false);
-  const [driveAccessToken, setDriveAccessToken] = useState<string | null>(null);
-  const [authNotice, setAuthNotice] = useState<string | null>(null);
-  const [dismissedLoginPrompt, setDismissedLoginPrompt] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('ide_app_dismissed_login') === '1';
-    } catch {
-      return false;
-    }
-  });
-  const [hasEverSignedIn, setHasEverSignedIn] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('ide_app_has_logged_in') === '1';
-    } catch {
-      return false;
-    }
-  });
-
-  const [driveInspection, setDriveInspection] = useState<DriveWorkspaceInspection | null>(null);
-  const [isInspectingDrive, setIsInspectingDrive] = useState(false);
-  const [isSyncingDrive, setIsSyncingDrive] = useState(false);
-  const [driveError, setDriveError] = useState<string | null>(null);
-  const [driveFeedback, setDriveFeedback] = useState<{
-    type: 'success' | 'error';
-    message: string;
-  } | null>(null);
-  const [lastDriveSyncAt, setLastDriveSyncAt] = useState<string | null>(null);
-  const [lastDriveFileId, setLastDriveFileId] = useState<string | null>(null);
-  const [pendingDriveAction, setPendingDriveAction] = useState<DriveConfirmAction | null>(null);
-
   const [cloudSyncStatus, setCloudSyncStatus] = useState<
-    'idle' | 'syncing' | 'synced' | 'quota-paused'
+    'idle' | 'syncing' | 'synced' | 'offline' | 'unconfigured'
   >('idle');
   const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
   const [isSyncingCloudManual, setIsSyncingCloudManual] = useState(false);
@@ -852,7 +707,6 @@ function PreacherConsoleApp({
     type: 'success' | 'error';
     message: string;
   } | null>(null);
-  const [isLoadingInitialCloudStock, setIsLoadingInitialCloudStock] = useState(false);
   const [isRefreshingCloudStock, setIsRefreshingCloudStock] = useState(false);
   const [recoveryVaultEntries, setRecoveryVaultEntries] = useState<RecoveryVaultEntry[]>([]);
   const [safetySnapshots, setSafetySnapshots] = useState<SafetySnapshotEntry[]>([]);
@@ -879,10 +733,9 @@ function PreacherConsoleApp({
   uiThemeRef.current = uiTheme;
 
   const isHydratingFromCloudRef = useRef(false);
-  const cloudSyncBootstrappedUidRef = useRef<string | null>(null);
   const lastCloudRefreshAtRef = useRef<number>(0);
   const cloudRefreshInFlightRef = useRef<boolean>(false);
-  const cloudRefreshTimerRef = useRef<number | null>(null);
+  const hasCompletedInitialApiSyncRef = useRef<boolean>(false);
   const lastCloudSermonSigRef = useRef<Map<string, string>>(new Map());
   const lastCloudEventSigRef = useRef<Map<string, string>>(new Map());
   const lastCloudBgSigRef = useRef<Map<string, string>>(new Map());
@@ -893,12 +746,13 @@ function PreacherConsoleApp({
       )
     )
   );
-  const pendingDeleteSermonIdsRef = useRef<Set<string>>(new Set());
-  const syncedSermonIdsRef = useRef<Set<string>>(new Set());
-  const syncedEventIdsRef = useRef<Set<string>>(new Set());
+  const pendingDeleteSermonIdsRef = useRef<Set<string>>(
+    readPendingDeleteIds(PENDING_DELETE_SERMONS_KEY)
+  );
+  const pendingDeleteEventIdsRef = useRef<Set<string>>(
+    readPendingDeleteIds(PENDING_DELETE_EVENTS_KEY)
+  );
   const lastCloudPrefsSigRef = useRef<string>('');
-  const driveSyncTimeoutRef = useRef<number | null>(null);
-  const lastUploadedBundleHashRef = useRef<string>('');
   const resolvedBlobUrlsRef = useRef<Map<string, string>>(new Map());
   const restoredPulpitSessionRef = useRef(false);
 
@@ -932,7 +786,7 @@ function PreacherConsoleApp({
     slideTheme,
     customVerseSlide,
     audioState: projectionAudioState,
-    hostIdentityUid: googleUser?.uid || null,
+    hostIdentityUid: null,
   });
 
   const btHost = useBluetoothProjectionHost({
@@ -971,79 +825,60 @@ function PreacherConsoleApp({
 
     const hydrate = async () => {
       try {
-        const [
-          idbSnapshot,
-          lastNonEmptySnapshot,
-          vaultList,
-          snapshotHistory,
-          storageInfo,
-        ] = await Promise.all([
-          loadSnapshotFromIndexedDb(),
-          loadLastNonEmptySnapshotFromIndexedDb(),
+        const lsSnapshot = readLocalStorageSnapshotFallback(localStorage, DEFAULT_SERMONS);
+        if (lsSnapshot) {
+          if (Array.isArray(lsSnapshot.sermons) && lsSnapshot.sermons.length > 0) {
+            setSermons(lsSnapshot.sermons);
+          }
+          if (Array.isArray(lsSnapshot.folders) && lsSnapshot.folders.length > 0) {
+            setFolders(lsSnapshot.folders);
+          }
+          if (Array.isArray(lsSnapshot.preachingThemes) && lsSnapshot.preachingThemes.length > 0) {
+            setPreachingThemes(lsSnapshot.preachingThemes);
+          }
+          if (Array.isArray(lsSnapshot.quickNotes)) {
+            setQuickNotes(lsSnapshot.quickNotes);
+          }
+          if (Array.isArray(lsSnapshot.events) && lsSnapshot.events.length > 0) {
+            setEvents(lsSnapshot.events);
+          }
+          if (Array.isArray(lsSnapshot.backgroundAssets) && lsSnapshot.backgroundAssets.length > 0) {
+            setBackgroundAssets(lsSnapshot.backgroundAssets);
+          }
+          if (Array.isArray(lsSnapshot.savedHighlights)) {
+            setSavedHighlights(lsSnapshot.savedHighlights);
+          }
+          if (typeof lsSnapshot.preacherName === 'string' && lsSnapshot.preacherName) {
+            setPreacherName(lsSnapshot.preacherName);
+          }
+          if (lsSnapshot.activeSermonId) {
+            setActiveSermonId(lsSnapshot.activeSermonId);
+          }
+          if (lsSnapshot.bibleVersion) {
+            setBibleVersion(lsSnapshot.bibleVersion);
+          }
+          if (lsSnapshot.slideTheme) {
+            setSlideTheme(lsSnapshot.slideTheme);
+          }
+          if (lsSnapshot.versesPerScreen) {
+            setVersesPerScreen(clampVersesPerScreen(lsSnapshot.versesPerScreen));
+          }
+          if (typeof lsSnapshot.verseFontScale === 'number') {
+            setVerseFontScale(clampSlideFontScale(lsSnapshot.verseFontScale));
+          }
+        }
+
+        // Load optional vault/storage diagnostics without blocking message sync from Vercel API
+        void Promise.all([
           loadRecoveryVaultFromIndexedDb(),
           loadSafetySnapshotsFromIndexedDb(),
           requestPersistentBrowserStorage(),
-        ]);
-        if (cancelled) return;
-        setStorageHealthMeta(storageInfo);
-        setRecoveryVaultEntries(vaultList);
-        setSafetySnapshots(snapshotHistory);
-
-        const lsSnapshot = readLocalStorageSnapshotFallback(localStorage, DEFAULT_SERMONS);
-        const picked = pickHydratedLocalSnapshot({
-          indexedDbSnapshot: idbSnapshot,
-          lastNonEmptySnapshot,
-          localStorageSnapshot: lsSnapshot,
-          defaultSermonIds,
-        });
-
-        if (picked) {
-          if (Array.isArray(picked.sermons) && picked.sermons.length > 0) {
-            setSermons(picked.sermons);
-          }
-          if (Array.isArray(picked.folders) && picked.folders.length > 0) {
-            setFolders(picked.folders);
-          }
-          if (Array.isArray(picked.preachingThemes) && picked.preachingThemes.length > 0) {
-            setPreachingThemes(picked.preachingThemes);
-          }
-          if (Array.isArray(picked.quickNotes)) {
-            setQuickNotes(picked.quickNotes);
-          }
-          if (Array.isArray(picked.events) && picked.events.length > 0) {
-            setEvents(picked.events);
-          }
-          if (Array.isArray(picked.backgroundAssets) && picked.backgroundAssets.length > 0) {
-            setBackgroundAssets(picked.backgroundAssets);
-          }
-          if (Array.isArray(picked.savedHighlights)) {
-            setSavedHighlights(picked.savedHighlights);
-          }
-          if (typeof picked.preacherName === 'string' && picked.preacherName) {
-            setPreacherName(picked.preacherName);
-          }
-          if (picked.activeSermonId) {
-            setActiveSermonId(picked.activeSermonId);
-          }
-          if (picked.bibleVersion) {
-            setBibleVersion(picked.bibleVersion);
-          }
-          if (picked.slideTheme) {
-            setSlideTheme(picked.slideTheme);
-          }
-          if (picked.versesPerScreen) {
-            setVersesPerScreen(clampVersesPerScreen(picked.versesPerScreen));
-          }
-          if (typeof picked.verseFontScale === 'number') {
-            setVerseFontScale(clampSlideFontScale(picked.verseFontScale));
-          }
-          if (picked.lastDriveSyncAt) {
-            setLastDriveSyncAt(picked.lastDriveSyncAt);
-          }
-          if (picked.lastDriveFileId) {
-            setLastDriveFileId(picked.lastDriveFileId);
-          }
-        }
+        ]).then(([vaultList, snapshotHistory, storageInfo]) => {
+          if (cancelled) return;
+          setRecoveryVaultEntries(vaultList);
+          setSafetySnapshots(snapshotHistory);
+          setStorageHealthMeta(storageInfo);
+        }).catch(() => {});
       } catch (err) {
         console.warn('Local snapshot hydration failed:', err);
       } finally {
@@ -1057,7 +892,7 @@ function PreacherConsoleApp({
     return () => {
       cancelled = true;
     };
-  }, [defaultSermonIds]);
+  }, []);
 
   const buildLocalSnapshotPayload = useCallback(
     (): LocalAppSnapshot => ({
@@ -1077,8 +912,6 @@ function PreacherConsoleApp({
       uiTheme,
       versesPerScreen,
       verseFontScale,
-      ...(lastDriveSyncAt ? { lastDriveSyncAt } : {}),
-      ...(lastDriveFileId ? { lastDriveFileId } : {}),
     }),
     [
       sermons,
@@ -1095,8 +928,6 @@ function PreacherConsoleApp({
       uiTheme,
       versesPerScreen,
       verseFontScale,
-      lastDriveSyncAt,
-      lastDriveFileId,
     ]
   );
 
@@ -1126,16 +957,6 @@ function PreacherConsoleApp({
       quotaHit = true;
     }
     setLocalStorageQuotaHit(quotaHit);
-
-    const snapshotPayload = buildLocalSnapshotPayload();
-    const timer = window.setTimeout(() => {
-      void saveSnapshotToIndexedDb(snapshotPayload);
-      void recordSafetySnapshotInIndexedDb(snapshotPayload, 'auto').then((nextSnaps) => {
-        setSafetySnapshots(nextSnaps);
-      });
-    }, 350);
-
-    return () => window.clearTimeout(timer);
   }, [
     isHydratingLocalStore,
     sermons,
@@ -1151,27 +972,7 @@ function PreacherConsoleApp({
     slideTheme,
     versesPerScreen,
     verseFontScale,
-    buildLocalSnapshotPayload,
   ]);
-
-  useEffect(() => {
-    if (isHydratingLocalStore || typeof window === 'undefined') return;
-    const flushLocal = () => {
-      try {
-        const snap = buildLocalSnapshotPayload();
-        void saveSnapshotToIndexedDb(snap);
-      } catch {}
-    };
-    const handleVisibility = () => {
-      if (document.visibilityState === 'hidden') flushLocal();
-    };
-    window.addEventListener('pagehide', flushLocal);
-    document.addEventListener('visibilitychange', handleVisibility);
-    return () => {
-      window.removeEventListener('pagehide', flushLocal);
-      document.removeEventListener('visibilitychange', handleVisibility);
-    };
-  }, [isHydratingLocalStore, buildLocalSnapshotPayload]);
 
   useEffect(() => {
     if (isHydratingLocalStore || typeof window === 'undefined') return;
@@ -1216,146 +1017,101 @@ function PreacherConsoleApp({
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [isPulpitActive, isRunning]);
 
-  const applyReconciledCloudSermons = useCallback(
-    (
-      uid: string,
-      cloudSermons: Sermon[],
-      options: {
-        fromCache: boolean;
-        nonDestructiveMode?: boolean;
-        preserveCustomLocalOnEmptyCloud?: boolean;
-      }
-    ) => {
-      const prevIds = syncedSermonIdsRef.current;
-      const lastOwnerUid = readLastCloudOwnerUid();
-      const result = reconcileAccountSermons({
-        cloudSermons,
-        localSermons: sermonsRef.current,
-        defaultSermons: DEFAULT_SERMONS,
-        defaultSermonIds,
-        previouslySyncedIds: prevIds,
-        lastCloudOwnerUid: lastOwnerUid,
-        currentUid: uid,
-        fromCache: options.fromCache,
-        protectedIds: pendingCloudSermonIdsRef.current,
-        pendingDeleteIds: pendingDeleteSermonIdsRef.current,
-        nonDestructiveMode: options.nonDestructiveMode,
-        preserveCustomLocalOnEmptyCloud: options.preserveCustomLocalOnEmptyCloud,
-      });
-
-      const safety = evaluateSafeSermonSyncReplacement({
-        previousSermons: sermonsRef.current,
-        incomingSermons: result.sermons,
-        defaultSermonIds,
-        allowEmptyResult: false,
-      });
-
-      if (!safety.blocked && safety.safeSermons.length > 0) {
-        isHydratingFromCloudRef.current = true;
-        setSermons(safety.safeSermons);
-        window.setTimeout(() => {
-          isHydratingFromCloudRef.current = false;
-        }, 0);
-      }
-
-      if (result.displacedSermons.length > 0) {
-        const vaultEntries = result.displacedSermons.map((d) =>
-          createRecoveryVaultEntry(
-            d.sermon,
-            d.reason === 'account-switch' ? 'account-switch' : 'cloud-conflict',
-            d.reason === 'account-switch' ? 'Salvo ao trocar conta' : 'Conflito na nuvem'
-          )
-        );
-        void vaultSermonsInIndexedDb(vaultEntries).then(setRecoveryVaultEntries);
-      }
-
-      syncedSermonIdsRef.current = result.nextSyncedIds;
-      writeSyncedIdsForUid('sermons', uid, result.nextSyncedIds);
-      writeLastCloudOwnerUid(uid);
-
-      for (const s of result.sermonsToUpload) {
-        markLocalSermonPending(s.id);
-        void pushSermonToFirestore(uid, s).then((res) => {
-          if (res.ok) clearLocalSermonPending(s.id);
-        });
-      }
-
-      for (const cs of cloudSermons) {
-        lastCloudSermonSigRef.current.set(sanitizeId(cs.id, 'sermon'), JSON.stringify(cs));
-      }
-
-      return result;
-    },
-    [defaultSermonIds, markLocalSermonPending, clearLocalSermonPending]
-  );
-
-  const loadCloudStock = useCallback(
-    async (user: User, mode: 'initial' | 'refresh' = 'refresh') => {
-      if (isFirestoreQuotaPaused()) {
-        setCloudSyncStatus('quota-paused');
-        return;
-      }
-      if (cloudRefreshInFlightRef.current) return;
+  const syncFromVercelApi = useCallback(
+    async (reason: 'initial' | 'focus' | 'visibility' | 'manual' = 'manual') => {
+      if (cloudRefreshInFlightRef.current) return { ok: false, message: 'Sincronização já em andamento.' };
       cloudRefreshInFlightRef.current = true;
       lastCloudRefreshAtRef.current = Date.now();
-      if (mode === 'initial') setIsLoadingInitialCloudStock(true);
-      else setIsRefreshingCloudStock(true);
+      if (reason !== 'initial') {
+        setIsRefreshingCloudStock(true);
+      }
       setCloudSyncStatus('syncing');
 
       try {
-        await ensureUserAccountDocs(user);
-        const cloud = await fetchUserCloudStateFromFirestore(user.uid);
-        if (!cloud) {
-          setCloudSyncStatus(isFirestoreQuotaPaused() ? 'quota-paused' : 'idle');
-          return;
+        const res = await fetchWorkspaceFromApi();
+        if (!res.ok) {
+          if (res.code === 'DATABASE_NOT_CONFIGURED' || res.status === 503) {
+            setCloudSyncStatus('unconfigured');
+          } else {
+            setCloudSyncStatus('offline');
+          }
+          return { ok: false, message: res.error };
         }
 
-        const pendingDel = readPendingDeleteSermonIdsForUid(user.uid);
-        pendingDeleteSermonIdsRef.current = pendingDel;
-        for (const delId of Array.from(pendingDel)) {
-          const delRes = await deleteSermonFromFirestore(user.uid, delId);
-          if (delRes.ok) {
-            pendingDel.delete(delId);
+        const snapshot = res.data;
+        const pendingDelSermons = Array.from(pendingDeleteSermonIdsRef.current);
+        const pendingDelEvents = Array.from(pendingDeleteEventIdsRef.current);
+
+        // Flush any deletes that were queued while offline
+        if (pendingDelSermons.length > 0 || pendingDelEvents.length > 0) {
+          const flushDel = await saveWorkspaceChangesToApi({
+            deletedMessageIds: pendingDelSermons,
+            deletedEventIds: pendingDelEvents,
+          });
+          if (flushDel.ok) {
+            pendingDeleteSermonIdsRef.current.clear();
+            pendingDeleteEventIdsRef.current.clear();
+            writePendingDeleteIds(PENDING_DELETE_SERMONS_KEY, []);
+            writePendingDeleteIds(PENDING_DELETE_EVENTS_KEY, []);
           }
         }
-        writePendingDeleteSermonIdsForUid(user.uid, pendingDel);
 
-        applyReconciledCloudSermons(user.uid, cloud.sermons, {
-          fromCache: cloud.sermonsFromCache,
-          preserveCustomLocalOnEmptyCloud: true,
+        const serverSermonSet = new Set(snapshot.messages.map((m) => m.id));
+        const sermonMerge = mergeServerAndLocalSermons({
+          serverMessages: snapshot.messages,
+          localMessages: sermonsRef.current,
+          deletedMessageIds: snapshot.deletedMessageIds,
+          pendingLocalDeletes: pendingDelSermons,
         });
 
-        if (cloud.events.length > 0) {
-          isHydratingFromCloudRef.current = true;
-          setEvents((prev) => {
-            const byId = new Map(prev.map((e) => [sanitizeId(e.id, 'event'), e]));
-            for (const ce of cloud.events) {
-              byId.set(sanitizeId(ce.id, 'event'), ce);
-              lastCloudEventSigRef.current.set(sanitizeId(ce.id, 'event'), JSON.stringify(ce));
-            }
-            return Array.from(byId.values());
+        const toPushSermons = sermonMerge.localOnlyToPush.filter(
+          (s) =>
+            !defaultSermonIds.has(s.id) ||
+            pendingCloudSermonIdsRef.current.has(sanitizeId(s.id, 'sermon')) ||
+            serverSermonSet.has(s.id)
+        );
+
+        // Keep server-authoritative order and tombstones cleanly reflected in UI
+        isHydratingFromCloudRef.current = true;
+        if (sermonMerge.merged.length > 0 || snapshot.deletedMessageIds.length > 0) {
+          setSermons(sermonMerge.merged);
+          for (const s of sermonMerge.merged) {
+            lastCloudSermonSigRef.current.set(sanitizeId(s.id, 'sermon'), JSON.stringify(s));
+          }
+          setActiveSermonId((prevId) => {
+            if (prevId && sermonMerge.merged.some((m) => m.id === prevId)) return prevId;
+            return sermonMerge.merged[0]?.id || '';
           });
-          window.setTimeout(() => {
-            isHydratingFromCloudRef.current = false;
-          }, 0);
         }
 
-        if (cloud.backgroundAssets.length > 0) {
+        const eventMerge = mergeServerAndLocalEvents({
+          serverEvents: snapshot.events,
+          localEvents: eventsRef.current,
+          deletedEventIds: snapshot.deletedEventIds,
+          pendingLocalDeletes: pendingDelEvents,
+        });
+        if (eventMerge.merged.length > 0 || snapshot.deletedEventIds.length > 0) {
+          setEvents(eventMerge.merged);
+          for (const ev of eventMerge.merged) {
+            lastCloudEventSigRef.current.set(sanitizeId(ev.id, 'event'), JSON.stringify(ev));
+          }
+        }
+
+        if (snapshot.backgroundAssets.length > 0) {
           setBackgroundAssets((prev) =>
             mergeCloudAndLocalBackgrounds({
-              cloudAssets: cloud.backgroundAssets,
+              cloudAssets: snapshot.backgroundAssets,
               localAssets: prev,
-              fromCache: cloud.sermonsFromCache,
+              fromCache: false,
             })
           );
-          for (const bg of cloud.backgroundAssets) {
+          for (const bg of snapshot.backgroundAssets) {
             lastCloudBgSigRef.current.set(sanitizeId(bg.id, 'bg'), JSON.stringify(bg));
           }
         }
 
-        if (cloud.preferences) {
-          const prefs = cloud.preferences;
-          isHydratingFromCloudRef.current = true;
+        if (snapshot.preferences) {
+          const prefs = snapshot.preferences;
           if (prefs.bibleVersion) setBibleVersion(prefs.bibleVersion);
           if (prefs.slideTheme) setSlideTheme(prefs.slideTheme);
           if (prefs.uiTheme) setUiTheme(prefs.uiTheme);
@@ -1365,201 +1121,133 @@ function PreacherConsoleApp({
           }
           if (prefs.quickNotes) setQuickNotes(prefs.quickNotes);
           if (prefs.savedHighlights) setSavedHighlights(prefs.savedHighlights);
-          if (prefs.activeSermonId && !pendingCloudSermonIdsRef.current.size) {
+          if (
+            prefs.activeSermonId &&
+            !pendingCloudSermonIdsRef.current.size &&
+            sermonMerge.merged.some((m) => m.id === prefs.activeSermonId)
+          ) {
             setActiveSermonId(prefs.activeSermonId);
           }
-          window.setTimeout(() => {
-            isHydratingFromCloudRef.current = false;
-          }, 0);
+          lastCloudPrefsSigRef.current = JSON.stringify({
+            bibleVersion: prefs.bibleVersion ?? bibleVersionRef.current,
+            slideTheme: prefs.slideTheme ?? slideThemeRef.current,
+            activeSermonId: prefs.activeSermonId ?? activeSermonIdRef.current,
+            savedHighlights: prefs.savedHighlights ?? savedHighlightsRef.current,
+            folders: prefs.folders ?? foldersRef.current,
+            preachingThemes: prefs.preachingThemes ?? preachingThemesRef.current,
+            quickNotes: prefs.quickNotes ?? quickNotesRef.current,
+            uiTheme: prefs.uiTheme ?? uiThemeRef.current,
+          });
         }
 
+        window.setTimeout(() => {
+          isHydratingFromCloudRef.current = false;
+        }, 0);
+
+        if (toPushSermons.length > 0 || eventMerge.localOnlyToPush.length > 0) {
+          const pushRes = await saveWorkspaceChangesToApi({
+            messages: toPushSermons,
+            events: eventMerge.localOnlyToPush,
+          });
+          if (pushRes.ok) {
+            for (const s of toPushSermons) {
+              clearLocalSermonPending(s.id);
+              lastCloudSermonSigRef.current.set(sanitizeId(s.id, 'sermon'), JSON.stringify(s));
+            }
+          }
+        }
+
+        hasCompletedInitialApiSyncRef.current = true;
         setCloudSyncStatus('synced');
-        setLastCloudSyncAt(new Date().toISOString());
+        setLastCloudSyncAt(snapshot.serverTime || new Date().toISOString());
+        return {
+          ok: true,
+          message: `Sincronizado com Vercel + Neon (${sermonMerge.merged.length} mensagens).`,
+        };
       } catch (err) {
-        console.warn('Cloud stock load failed:', err);
-        setCloudSyncStatus(isFirestoreQuotaPaused() ? 'quota-paused' : 'idle');
+        setCloudSyncStatus('offline');
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : 'Erro ao sincronizar com a API da Vercel.',
+        };
       } finally {
         cloudRefreshInFlightRef.current = false;
-        setIsLoadingInitialCloudStock(false);
         setIsRefreshingCloudStock(false);
       }
     },
-    [applyReconciledCloudSermons]
+    [defaultSermonIds, clearLocalSermonPending]
   );
 
-  const scheduleThrottledCloudRefresh = useCallback(
-    (user: User) => {
-      const elapsed = Date.now() - lastCloudRefreshAtRef.current;
-      if (elapsed > 25000) {
-        void loadCloudStock(user, 'refresh');
-        return;
-      }
-      if (cloudRefreshTimerRef.current) window.clearTimeout(cloudRefreshTimerRef.current);
-      cloudRefreshTimerRef.current = window.setTimeout(() => {
-        void loadCloudStock(user, 'refresh');
-      }, Math.max(1500, 25000 - elapsed));
-    },
-    [loadCloudStock]
-  );
-
-  const refreshDriveInspection = useCallback(async (token: string | null) => {
-    if (!token) {
-      setDriveInspection(null);
-      return;
-    }
-    setIsInspectingDrive(true);
-    setDriveError(null);
-    try {
-      const info = await inspectYeshuaDriveState(token);
-      setDriveInspection(info);
-    } catch (err) {
-      if (err instanceof DriveAuthExpiredError) {
-        invalidateCachedDriveAccessToken();
-        setDriveAccessToken(null);
-      }
-      setDriveError(err instanceof Error ? err.message : 'Erro ao verificar Google Drive.');
-    } finally {
-      setIsInspectingDrive(false);
-    }
-  }, []);
-
+  // Pull fresh data on app boot, tab return (visibilitychange), and window focus
   useEffect(() => {
-    const unsub = initGoogleAuth((snapshot) => {
-      setGoogleUser(snapshot.user);
-      setDriveAccessToken(snapshot.accessToken);
-      setIsCheckingAuth(snapshot.isCheckingAuth);
-      if (snapshot.user) {
-        setHasEverSignedIn(true);
-        try {
-          safeLocalStorageSetItem(localStorage, 'ide_app_has_logged_in', '1');
-        } catch {}
-        syncedSermonIdsRef.current = readSyncedIdsForUid('sermons', snapshot.user.uid);
-        syncedEventIdsRef.current = readSyncedIdsForUid('events', snapshot.user.uid);
-        pendingDeleteSermonIdsRef.current = readPendingDeleteSermonIdsForUid(snapshot.user.uid);
-      } else {
-        cloudSyncBootstrappedUidRef.current = null;
-        clearKnownCloudSyncCache();
-        setCloudSyncStatus('idle');
-      }
-    });
-    return unsub;
-  }, []);
+    if (isHydratingLocalStore) return;
+    void syncFromVercelApi('initial');
 
-  useEffect(() => {
-    if (!googleUser) return;
-    if (cloudSyncBootstrappedUidRef.current !== googleUser.uid) {
-      cloudSyncBootstrappedUidRef.current = googleUser.uid;
-      void loadCloudStock(googleUser, 'initial');
-    }
-
-    const unsubSermons = subscribeUserSermons(googleUser.uid, ({ sermons: cloudSermons, fromCache }) => {
-      applyReconciledCloudSermons(googleUser.uid, cloudSermons, {
-        fromCache,
-        nonDestructiveMode: true,
-        preserveCustomLocalOnEmptyCloud: true,
-      });
-    });
-
-    const unsubEvents = subscribeUserEvents(googleUser.uid, ({ events: cloudEvents }) => {
-      if (cloudEvents.length === 0) return;
-      isHydratingFromCloudRef.current = true;
-      setEvents((prev) => {
-        const byId = new Map(prev.map((e) => [sanitizeId(e.id, 'event'), e]));
-        for (const ce of cloudEvents) {
-          byId.set(sanitizeId(ce.id, 'event'), ce);
-        }
-        return Array.from(byId.values());
-      });
-      window.setTimeout(() => {
-        isHydratingFromCloudRef.current = false;
-      }, 0);
-    });
-
-    const unsubPrefs = subscribeUserPreferences(googleUser.uid, ({ preferences }) => {
-      if (!preferences) return;
-      isHydratingFromCloudRef.current = true;
-      if (preferences.bibleVersion) setBibleVersion(preferences.bibleVersion);
-      if (preferences.slideTheme) setSlideTheme(preferences.slideTheme);
-      if (preferences.uiTheme) setUiTheme(preferences.uiTheme);
-      if (preferences.folders && preferences.folders.length > 0) setFolders(preferences.folders);
-      if (preferences.preachingThemes && preferences.preachingThemes.length > 0) {
-        setPreachingThemes(preferences.preachingThemes);
-      }
-      if (preferences.quickNotes) setQuickNotes(preferences.quickNotes);
-      if (preferences.savedHighlights) setSavedHighlights(preferences.savedHighlights);
-      window.setTimeout(() => {
-        isHydratingFromCloudRef.current = false;
-      }, 0);
-    });
+    const refreshIfStale = (reason: 'focus' | 'visibility') => {
+      if (Date.now() - lastCloudRefreshAtRef.current < 4000) return;
+      void syncFromVercelApi(reason);
+    };
 
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
-        scheduleThrottledCloudRefresh(googleUser);
+        refreshIfStale('visibility');
       }
     };
+    const onFocus = () => refreshIfStale('focus');
+    const onOnline = () => void syncFromVercelApi('focus');
+
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
 
     return () => {
-      unsubSermons();
-      unsubEvents();
-      unsubPrefs();
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
     };
-  }, [googleUser, loadCloudStock, applyReconciledCloudSermons, scheduleThrottledCloudRefresh]);
+  }, [isHydratingLocalStore, syncFromVercelApi]);
 
+  // Push local changes directly to Vercel API (Neon Postgres)
   useEffect(() => {
-    if (driveAccessToken) {
-      void refreshDriveInspection(driveAccessToken);
-    }
-  }, [driveAccessToken, refreshDriveInspection]);
-
-  useEffect(() => {
-    if (!googleUser || isHydratingLocalStore || isHydratingFromCloudRef.current) return;
-    if (isFirestoreQuotaPaused()) {
-      setCloudSyncStatus('quota-paused');
+    if (
+      isHydratingLocalStore ||
+      isHydratingFromCloudRef.current ||
+      !hasCompletedInitialApiSyncRef.current
+    ) {
       return;
     }
 
-    const uid = googleUser.uid;
     const syncTimer = window.setTimeout(() => {
+      const changedMessages: Sermon[] = [];
       for (const s of sermons) {
         const cleanId = sanitizeId(s.id, 'sermon');
-        if (defaultSermonIds.has(s.id) && !shouldMigrateLocalSermonsForAccount(readLastCloudOwnerUid(), uid)) {
+        if (
+          defaultSermonIds.has(s.id) &&
+          !pendingCloudSermonIdsRef.current.has(cleanId)
+        ) {
           continue;
         }
         const sig = JSON.stringify(s);
         if (lastCloudSermonSigRef.current.get(cleanId) !== sig) {
-          lastCloudSermonSigRef.current.set(cleanId, sig);
-          markLocalSermonPending(s.id);
-          void pushSermonToFirestore(uid, s).then((res) => {
-            if (res.ok) {
-              clearLocalSermonPending(s.id);
-              syncedSermonIdsRef.current.add(cleanId);
-              writeSyncedIdsForUid('sermons', uid, syncedSermonIdsRef.current);
-              setCloudSyncStatus('synced');
-              setLastCloudSyncAt(new Date().toISOString());
-            } else if (res.quotaPaused) {
-              setCloudSyncStatus('quota-paused');
-            }
-          });
+          changedMessages.push(s);
         }
       }
 
+      const changedEvents: ScheduleEvent[] = [];
       for (const ev of events) {
         const cleanId = sanitizeId(ev.id, 'event');
         const sig = JSON.stringify(ev);
         if (lastCloudEventSigRef.current.get(cleanId) !== sig) {
-          lastCloudEventSigRef.current.set(cleanId, sig);
-          void pushEventToFirestore(uid, ev);
+          changedEvents.push(ev);
         }
       }
 
+      const changedBackgrounds: SlideBackgroundAsset[] = [];
       for (const bg of backgroundAssets) {
         const cleanId = sanitizeId(bg.id, 'bg');
         const sig = JSON.stringify(bg);
         if (lastCloudBgSigRef.current.get(cleanId) !== sig) {
-          lastCloudBgSigRef.current.set(cleanId, sig);
-          void pushBackgroundToFirestore(uid, bg);
+          changedBackgrounds.push(bg);
         }
       }
 
@@ -1574,15 +1262,51 @@ function PreacherConsoleApp({
         uiTheme,
       };
       const prefsSig = JSON.stringify(prefsPayload);
-      if (lastCloudPrefsSigRef.current !== prefsSig) {
-        lastCloudPrefsSigRef.current = prefsSig;
-        void pushPreferencesToFirestore(uid, prefsPayload);
+      const prefsChanged = lastCloudPrefsSigRef.current !== prefsSig;
+
+      if (
+        changedMessages.length === 0 &&
+        changedEvents.length === 0 &&
+        changedBackgrounds.length === 0 &&
+        !prefsChanged
+      ) {
+        return;
       }
-    }, 900);
+
+      setCloudSyncStatus('syncing');
+      void saveWorkspaceChangesToApi({
+        ...(changedMessages.length > 0 ? { messages: changedMessages } : {}),
+        ...(changedEvents.length > 0 ? { events: changedEvents } : {}),
+        ...(changedBackgrounds.length > 0 ? { backgroundAssets: changedBackgrounds } : {}),
+        ...(prefsChanged ? { preferences: prefsPayload } : {}),
+      }).then((res) => {
+        if (res.ok) {
+          for (const s of changedMessages) {
+            const cleanId = sanitizeId(s.id, 'sermon');
+            lastCloudSermonSigRef.current.set(cleanId, JSON.stringify(s));
+            clearLocalSermonPending(s.id);
+          }
+          for (const ev of changedEvents) {
+            lastCloudEventSigRef.current.set(sanitizeId(ev.id, 'event'), JSON.stringify(ev));
+          }
+          for (const bg of changedBackgrounds) {
+            lastCloudBgSigRef.current.set(sanitizeId(bg.id, 'bg'), JSON.stringify(bg));
+          }
+          if (prefsChanged) {
+            lastCloudPrefsSigRef.current = prefsSig;
+          }
+          setCloudSyncStatus('synced');
+          setLastCloudSyncAt(res.data.serverTime || new Date().toISOString());
+        } else if (res.code === 'DATABASE_NOT_CONFIGURED' || res.status === 503) {
+          setCloudSyncStatus('unconfigured');
+        } else {
+          setCloudSyncStatus('offline');
+        }
+      });
+    }, 550);
 
     return () => window.clearTimeout(syncTimer);
   }, [
-    googleUser,
     isHydratingLocalStore,
     sermons,
     events,
@@ -1596,7 +1320,6 @@ function PreacherConsoleApp({
     quickNotes,
     uiTheme,
     defaultSermonIds,
-    markLocalSermonPending,
     clearLocalSermonPending,
   ]);
 
@@ -1853,18 +1576,23 @@ function PreacherConsoleApp({
       clearLocalSermonPending(id);
 
       const cleanId = sanitizeId(id, 'sermon');
-      if (googleUser) {
-        pendingDeleteSermonIdsRef.current.add(cleanId);
-        writePendingDeleteSermonIdsForUid(googleUser.uid, pendingDeleteSermonIdsRef.current);
-        void deleteSermonFromFirestore(googleUser.uid, id).then((res) => {
-          if (res.ok) {
-            pendingDeleteSermonIdsRef.current.delete(cleanId);
-            writePendingDeleteSermonIdsForUid(googleUser.uid, pendingDeleteSermonIdsRef.current);
-          }
-        });
-      }
+      lastCloudSermonSigRef.current.delete(cleanId);
+      pendingDeleteSermonIdsRef.current.add(cleanId);
+      writePendingDeleteIds(PENDING_DELETE_SERMONS_KEY, pendingDeleteSermonIdsRef.current);
+      void deleteMessageInApi(id).then((res) => {
+        if (res.ok) {
+          pendingDeleteSermonIdsRef.current.delete(cleanId);
+          writePendingDeleteIds(PENDING_DELETE_SERMONS_KEY, pendingDeleteSermonIdsRef.current);
+          setCloudSyncStatus('synced');
+          setLastCloudSyncAt(res.data.serverTime || new Date().toISOString());
+        } else if (res.code === 'DATABASE_NOT_CONFIGURED' || res.status === 503) {
+          setCloudSyncStatus('unconfigured');
+        } else {
+          setCloudSyncStatus('offline');
+        }
+      });
     },
-    [buildLocalSnapshotPayload, clearLocalSermonPending, googleUser]
+    [buildLocalSnapshotPayload, clearLocalSermonPending]
   );
 
   const handleRestoreVaultEntry = useCallback(
@@ -2245,15 +1973,11 @@ function PreacherConsoleApp({
     );
   }, []);
 
-  const handleDeleteBackgroundAsset = useCallback(
-    (id: string) => {
-      setBackgroundAssets((prev) => prev.filter((a) => a.id !== id));
-      if (googleUser) {
-        void deleteBackgroundFromFirestore(googleUser.uid, id);
-      }
-    },
-    [googleUser]
-  );
+  const handleDeleteBackgroundAsset = useCallback((id: string) => {
+    setBackgroundAssets((prev) => prev.filter((a) => a.id !== id));
+    lastCloudBgSigRef.current.delete(sanitizeId(id, 'bg'));
+    void saveWorkspaceChangesToApi({ deletedBackgroundIds: [id] });
+  }, []);
 
   const handleCopyPairingValue = useCallback(
     async (text: string, key: 'code' | 'link' | 'fixed-link') => {
@@ -2300,25 +2024,9 @@ function PreacherConsoleApp({
         resolvedBlobUrlsRef.current.set(cacheKey, objectUrl);
         return objectUrl;
       }
-      if (track.driveFileId && driveAccessToken) {
-        try {
-          const blob = await downloadDriveAudioBlob(driveAccessToken, track.driveFileId);
-          await saveAudioBlobLocally({
-            key: track.id || cacheKey,
-            blob,
-            fileName: track.fileName,
-            mimeType: blob.type || 'audio/mpeg',
-            driveFileId: track.driveFileId,
-            updatedAt: Date.now(),
-          });
-          const objectUrl = URL.createObjectURL(blob);
-          resolvedBlobUrlsRef.current.set(cacheKey, objectUrl);
-          return objectUrl;
-        } catch {}
-      }
       return rawUrl;
     },
-    [driveAccessToken]
+    []
   );
 
   const activateTelaoAudioTrack = useCallback(
@@ -2395,7 +2103,7 @@ function PreacherConsoleApp({
       if (!sermon) return;
       if (!isValidMp3FileMeta(file.name, file.type) || file.size > MAX_MP3_UPLOAD_BYTES) return;
       const uploaded = await uploadAudioFileWithFallback({
-        uid: googleUser?.uid || null,
+        uid: null,
         file,
         fileName: file.name,
         contentType: file.type || 'audio/mpeg',
@@ -2419,7 +2127,7 @@ function PreacherConsoleApp({
       const updatedFields = buildAudioFieldsUpdate(res.tracks);
       handleUpdateSermon({ ...sermon, ...updatedFields });
     },
-    [isPulpitActive, effectivePulpitSermon, activeSermon, googleUser, handleUpdateSermon]
+    [isPulpitActive, effectivePulpitSermon, activeSermon, handleUpdateSermon]
   );
 
   const handleAdjustAudioVolume = useCallback((delta: number) => {
@@ -2593,96 +2301,33 @@ function PreacherConsoleApp({
     [markLocalSermonPending]
   );
 
-  const applyMergedDriveState = useCallback(
-    (incoming: NonNullable<ReturnType<typeof parseSermonBackupBundle>>) => {
-      const { merged, addedSermons, updatedSermons } = mergeDriveBundleWithLocalState(
-        {
-          sermons: sermonsRef.current,
-          folders: foldersRef.current,
-          preachingThemes: preachingThemesRef.current,
-          quickNotes: quickNotesRef.current,
-          events: eventsRef.current,
-          backgroundAssets: backgroundAssetsRef.current,
-          savedHighlights: savedHighlightsRef.current,
-          preacherName,
-          bibleVersion: bibleVersionRef.current,
-          slideTheme: slideThemeRef.current,
-        },
-        incoming,
-        defaultSermonIds
-      );
-      setSermons(merged.sermons);
-      for (const s of merged.sermons) markLocalSermonPending(s.id);
-      setFolders(merged.folders);
-      setPreachingThemes(merged.preachingThemes);
-      setQuickNotes(merged.quickNotes);
-      setEvents(merged.events);
-      setBackgroundAssets(merged.backgroundAssets);
-      setSavedHighlights(merged.savedHighlights);
-      return { addedSermons, updatedSermons };
-    },
-    [preacherName, defaultSermonIds, markLocalSermonPending]
-  );
-
-  const handleSignInGoogle = useCallback(async () => {
-    setIsSigningInGoogle(true);
-    setAuthNotice(null);
-    try {
-      const res = await signInWithGoogleDrive();
-      setGoogleUser(res.user);
-      setDriveAccessToken(res.accessToken);
-      setDismissedLoginPrompt(false);
-      safeLocalStorageSetItem(localStorage, 'ide_app_dismissed_login', '0');
-    } catch (err) {
-      setAuthNotice(err instanceof Error ? err.message : 'Falha ao entrar com Google.');
-    } finally {
-      setIsSigningInGoogle(false);
-    }
-  }, []);
-
-  const handleSignInEmailPassword = useCallback(
-    async ({ email, password }: { email: string; password: string }) => {
-      setAuthNotice(null);
-      await signInWithEmailPassword({ email, password });
-    },
-    []
-  );
-
-  const handleSignUpEmailPassword = useCallback(
-    async ({ email, password, displayName }: { email: string; password: string; displayName?: string }) => {
-      setAuthNotice(null);
-      await signUpWithEmailPassword({ email, password, displayName });
-    },
-    []
-  );
-
-  const handleSendPasswordReset = useCallback(async (email: string) => {
-    await sendPasswordReset(email);
-  }, []);
-
-  const handleSignOutGoogle = useCallback(async () => {
-    await logoutGoogleAccount();
-    setDriveAccessToken(null);
-    setDriveInspection(null);
-    setAuthNotice(null);
-  }, []);
-
   const handleSyncAndAlignNow = useCallback(async () => {
-    if (!googleUser) return;
     setIsSyncingCloudManual(true);
     setCloudSyncFeedback(null);
     try {
-      const uid = googleUser.uid;
-      for (const s of sermonsRef.current) {
-        if (!defaultSermonIds.has(s.id) || pendingCloudSermonIdsRef.current.has(sanitizeId(s.id, 'sermon'))) {
-          const res = await pushSermonToFirestore(uid, s);
-          if (res.ok) clearLocalSermonPending(s.id);
+      const toPush = sermonsRef.current.filter(
+        (s) =>
+          !defaultSermonIds.has(s.id) ||
+          pendingCloudSermonIdsRef.current.has(sanitizeId(s.id, 'sermon'))
+      );
+      if (toPush.length > 0) {
+        const pushRes = await saveMessagesToApi(toPush);
+        if (!pushRes.ok) {
+          setCloudSyncStatus(
+            pushRes.code === 'DATABASE_NOT_CONFIGURED' || pushRes.status === 503
+              ? 'unconfigured'
+              : 'offline'
+          );
+          setCloudSyncFeedback({ type: 'error', message: pushRes.error });
+          return;
         }
+        for (const s of toPush) clearLocalSermonPending(s.id);
       }
-      await loadCloudStock(googleUser, 'refresh');
+
+      const syncRes = await syncFromVercelApi('manual');
       setCloudSyncFeedback({
-        type: 'success',
-        message: 'Sincronização com a nuvem concluída e alinhada.',
+        type: syncRes.ok ? 'success' : 'error',
+        message: syncRes.message,
       });
     } catch (err) {
       setCloudSyncFeedback({
@@ -2692,174 +2337,7 @@ function PreacherConsoleApp({
     } finally {
       setIsSyncingCloudManual(false);
     }
-  }, [googleUser, defaultSermonIds, clearLocalSermonPending, loadCloudStock]);
-
-  const handleRestoreFromDrive = useCallback(async () => {
-    if (!driveAccessToken || !driveInspection?.backupFile) return;
-    setIsSyncingDrive(true);
-    setDriveFeedback(null);
-    try {
-      const bundle = await downloadDriveBackupBundle(driveAccessToken, driveInspection.backupFile.id);
-      if (!bundle) throw new Error('Backup no Drive está vazio ou inválido.');
-      const { addedSermons, updatedSermons } = applyMergedDriveState(bundle);
-      setDriveFeedback({
-        type: 'success',
-        message: `Drive restaurado: ${addedSermons} novas, ${updatedSermons} atualizadas.`,
-      });
-    } catch (err) {
-      setDriveFeedback({
-        type: 'error',
-        message: err instanceof Error ? err.message : 'Erro ao restaurar do Drive.',
-      });
-    } finally {
-      setIsSyncingDrive(false);
-    }
-  }, [driveAccessToken, driveInspection, applyMergedDriveState]);
-
-  const pendingLocalMp3Uploads = useMemo(() => {
-    const out: Array<{ sermonId: string; sermonTitle: string; fileName: string }> = [];
-    for (const s of sermons) {
-      for (const t of getSermonAudioTracks(s)) {
-        if (!t.driveFileId && !isCloudStorageUrl(t.url)) {
-          out.push({ sermonId: s.id, sermonTitle: s.title, fileName: t.fileName });
-        }
-      }
-    }
-    return out;
-  }, [sermons]);
-
-  const handleRequestUploadBackupToDrive = useCallback(() => {
-    setPendingDriveAction({
-      type: 'upload-backup',
-      isOverwrite: Boolean(driveInspection?.backupFile),
-      existingModifiedAt: driveInspection?.backupFile?.modifiedTime,
-      sermonsCount: sermons.length,
-      foldersCount: folders.length,
-      eventsCount: events.length,
-      notesCount: quickNotes.length,
-      backgroundsCount: backgroundAssets.length,
-      pendingAudioUploads: pendingLocalMp3Uploads,
-    });
-  }, [
-    driveInspection,
-    sermons.length,
-    folders.length,
-    events.length,
-    quickNotes.length,
-    backgroundAssets.length,
-    pendingLocalMp3Uploads,
-  ]);
-
-  const handleRequestUploadAudioToDrive = useCallback((sermon: Sermon, trackIndex = 0) => {
-    const tracks = getSermonAudioTracks(sermon);
-    const track = tracks[trackIndex];
-    if (!track) return;
-    setPendingDriveAction({
-      type: 'upload-audio',
-      sermonId: sermon.id,
-      sermonTitle: sermon.title,
-      fileName: track.fileName,
-      trackIndex,
-    });
-  }, []);
-
-  const handleRequestDeleteDriveFile = useCallback(
-    (file: DriveFileMeta, isBackupJson: boolean) => {
-      setPendingDriveAction({
-        type: 'delete-drive-file',
-        fileId: file.id,
-        fileName: file.name,
-        isBackupJson,
-      });
-    },
-    []
-  );
-
-  const handleExecuteConfirmedDriveAction = useCallback(async () => {
-    if (!pendingDriveAction || !driveAccessToken) return;
-    setIsSyncingDrive(true);
-    setDriveFeedback(null);
-    try {
-      if (pendingDriveAction.type === 'upload-backup') {
-        const bundle = buildDriveBundleFromState({
-          sermons,
-          folders,
-          preachingThemes,
-          quickNotes,
-          events,
-          backgroundAssets,
-          savedHighlights,
-          preacherName,
-          bibleVersion,
-          slideTheme,
-        });
-        const res = await saveBackupBundleToDrive(driveAccessToken, {
-          bundle,
-          folderId: driveInspection?.folderId,
-          existingFileId: driveInspection?.backupFile?.id,
-        });
-        setLastDriveSyncAt(new Date().toISOString());
-        setLastDriveFileId(res.file.id);
-        setDriveFeedback({ type: 'success', message: 'Backup salvo no Google Drive.' });
-        await refreshDriveInspection(driveAccessToken);
-      } else if (pendingDriveAction.type === 'upload-audio') {
-        const sermon = sermons.find((s) => s.id === pendingDriveAction.sermonId);
-        const tracks = getSermonAudioTracks(sermon);
-        const idx = pendingDriveAction.trackIndex ?? 0;
-        const track = tracks[idx];
-        if (sermon && track) {
-          const localRec = await loadAudioBlobLocally(track.id || `${sermon.id}::${track.fileName}`);
-          let blob: Blob | null = localRec?.blob || null;
-          if (!blob && track.url) {
-            const resp = await fetch(track.url.startsWith('/api/') ? apiUrl(track.url) : track.url);
-            if (resp.ok) blob = await resp.blob();
-          }
-          if (!blob) throw new Error('Arquivo MP3 local não encontrado para envio.');
-          const uploaded = await uploadMp3ToDrive(driveAccessToken, {
-            file: blob,
-            fileName: track.fileName,
-            folderId: driveInspection?.folderId,
-            sermonId: sermon.id,
-          });
-          const nextTracks = updateSermonAudioTrackAt(sermon, idx, { driveFileId: uploaded.file.id });
-          handleUpdateSermon({ ...sermon, ...buildAudioFieldsUpdate(nextTracks) });
-          setDriveFeedback({ type: 'success', message: `Áudio "${track.fileName}" enviado ao Drive.` });
-          await refreshDriveInspection(driveAccessToken);
-        }
-      } else if (pendingDriveAction.type === 'delete-drive-file') {
-        await deleteDriveFile(driveAccessToken, pendingDriveAction.fileId);
-        setDriveFeedback({
-          type: 'success',
-          message: `Arquivo "${pendingDriveAction.fileName}" removido do Drive.`,
-        });
-        await refreshDriveInspection(driveAccessToken);
-      }
-      setPendingDriveAction(null);
-    } catch (err) {
-      setDriveFeedback({
-        type: 'error',
-        message: err instanceof Error ? err.message : 'Erro na operação com Google Drive.',
-      });
-    } finally {
-      setIsSyncingDrive(false);
-    }
-  }, [
-    pendingDriveAction,
-    driveAccessToken,
-    sermons,
-    folders,
-    preachingThemes,
-    quickNotes,
-    events,
-    backgroundAssets,
-    savedHighlights,
-    preacherName,
-    bibleVersion,
-    slideTheme,
-    driveInspection,
-    refreshDriveInspection,
-    handleUpdateSermon,
-  ]);
+  }, [defaultSermonIds, clearLocalSermonPending, syncFromVercelApi]);
 
   const currentNavLoc: AppNavLocation = useMemo(
     () => ({
@@ -2893,7 +2371,7 @@ function PreacherConsoleApp({
     overlays: {
       hasRegisteredSubModal: false,
       isExitConfirmOpen,
-      isPendingDriveConfirmOpen: Boolean(pendingDriveAction),
+      isPendingDriveConfirmOpen: false,
       isPendingDuplicateOpen: Boolean(pendingDuplicateSermon),
       isSlideStyleModalOpen: slideStyleModalIndex !== null,
       isBibleDrawerOpen,
@@ -2910,7 +2388,7 @@ function PreacherConsoleApp({
     overlays: {
       hasRegisteredSubModal: hasRegisteredBackHandler(),
       isExitConfirmOpen,
-      isPendingDriveConfirmOpen: Boolean(pendingDriveAction),
+      isPendingDriveConfirmOpen: false,
       isPendingDuplicateOpen: Boolean(pendingDuplicateSermon),
       isSlideStyleModalOpen: slideStyleModalIndex !== null,
       isBibleDrawerOpen,
@@ -2942,7 +2420,6 @@ function PreacherConsoleApp({
       } else if (action.type === 'close-overlay') {
         switch (action.overlay) {
           case 'isPendingDriveConfirmOpen':
-            setPendingDriveAction(null);
             break;
           case 'isPendingDuplicateOpen':
             setPendingDuplicateSermon(null);
@@ -3207,9 +2684,6 @@ function PreacherConsoleApp({
     );
   }
 
-  const shouldShowFreshLoginGate =
-    !isCheckingAuth && !googleUser && !hasEverSignedIn && !dismissedLoginPrompt;
-
   const projectionSummary = summarizeRoomStatus({
     target: projectionHost.transmissionTarget,
     pairingCode: projectionHost.pairingCode,
@@ -3232,13 +2706,6 @@ function PreacherConsoleApp({
         onChangeUiTheme={handleChangeUiTheme}
         preacherName={preacherName}
         folderHeader={activeTab === 'sermons' ? folderHeader : null}
-        googleAccountState={{
-          isSignedIn: Boolean(googleUser),
-          hasDriveToken: Boolean(driveAccessToken),
-          isGoogleProvider: googleUser?.providerData.some((p) => p.providerId === 'google.com'),
-          photoUrl: googleUser?.photoURL,
-          displayName: googleUser?.displayName,
-        }}
       />
 
       {isRefreshingCloudStock && (
@@ -3271,7 +2738,7 @@ function PreacherConsoleApp({
       <main className="flex-1 pb-24">
         {activeTab === 'home' && (
           <HomeDashboard
-            userName={preacherName || googleUser?.displayName}
+            userName={preacherName}
             activeSermon={activeSermon}
             sermonsCount={sermons.length}
             events={events}
@@ -3396,8 +2863,6 @@ function PreacherConsoleApp({
             onAddBackgroundAssets={handleAddBackgroundAssets}
             onRenameBackgroundAsset={handleRenameBackgroundAsset}
             onDeleteBackgroundAsset={handleDeleteBackgroundAsset}
-            hasDriveToken={Boolean(driveAccessToken)}
-            onRequestUploadAudioToDrive={handleRequestUploadAudioToDrive}
             onEnsurePlayableAudioUrl={ensurePlayableAudioUrl}
             onExportSingleSermonBackup={handleExportSingleSermonBackup}
             onShareSingleSermonBackup={handleShareSingleSermonBackup}
@@ -3664,7 +3129,16 @@ function PreacherConsoleApp({
             onAddEvent={(ev) => setEvents((prev) => [ev, ...prev])}
             onDeleteEvent={(id) => {
               setEvents((prev) => prev.filter((e) => e.id !== id));
-              if (googleUser) void deleteEventFromFirestore(googleUser.uid, id);
+              const cleanId = sanitizeId(id, 'event');
+              lastCloudEventSigRef.current.delete(cleanId);
+              pendingDeleteEventIdsRef.current.add(cleanId);
+              writePendingDeleteIds(PENDING_DELETE_EVENTS_KEY, pendingDeleteEventIdsRef.current);
+              void saveWorkspaceChangesToApi({ deletedEventIds: [id] }).then((res) => {
+                if (res.ok) {
+                  pendingDeleteEventIdsRef.current.delete(cleanId);
+                  writePendingDeleteIds(PENDING_DELETE_EVENTS_KEY, pendingDeleteEventIdsRef.current);
+                }
+              });
             }}
             onSelectSermonToPreach={(sermonId) => {
               const found = sermons.find((s) => s.id === sermonId);
@@ -3701,27 +3175,6 @@ function PreacherConsoleApp({
               quotaBytes: storageHealthMeta.quotaBytes,
               localStorageQuotaHit,
             }}
-            googleUser={googleUser}
-            isCheckingAuth={isCheckingAuth}
-            isSigningInGoogle={isSigningInGoogle}
-            hasDriveToken={Boolean(driveAccessToken)}
-            authNotice={authNotice}
-            onSignInGoogle={handleSignInGoogle}
-            onSignInEmailPassword={handleSignInEmailPassword}
-            onSignUpEmailPassword={handleSignUpEmailPassword}
-            onSendPasswordReset={handleSendPasswordReset}
-            onSignOutGoogle={handleSignOutGoogle}
-            driveInspection={driveInspection}
-            isInspectingDrive={isInspectingDrive}
-            isSyncingDrive={isSyncingDrive}
-            driveError={driveError}
-            driveFeedback={driveFeedback}
-            lastDriveSyncAt={lastDriveSyncAt}
-            pendingLocalMp3Count={pendingLocalMp3Uploads.length}
-            onRefreshDrive={() => void refreshDriveInspection(driveAccessToken)}
-            onRequestUploadBackupToDrive={handleRequestUploadBackupToDrive}
-            onRestoreFromDrive={handleRestoreFromDrive}
-            onRequestDeleteDriveFile={handleRequestDeleteDriveFile}
             cloudSyncStatus={cloudSyncStatus}
             lastCloudSyncAt={lastCloudSyncAt}
             isSyncingCloudManual={isSyncingCloudManual}
@@ -3922,80 +3375,6 @@ function PreacherConsoleApp({
           onRenameBackgroundAsset={handleRenameBackgroundAsset}
           onDeleteBackgroundAsset={handleDeleteBackgroundAsset}
         />
-      )}
-
-      <DriveConfirmModal
-        action={pendingDriveAction}
-        isBusy={isSyncingDrive}
-        onCancel={() => setPendingDriveAction(null)}
-        onConfirm={() => void handleExecuteConfirmedDriveAction()}
-      />
-
-      {isLoadingInitialCloudStock && (
-        <div
-          data-testid="initial-stock-loading-screen"
-          className="fixed inset-0 z-[80] flex items-center justify-center bg-[#FAF8F5]/95 dark:bg-[#0B0F17]/95 backdrop-blur-sm p-6"
-        >
-          <div className="max-w-xs w-full text-center space-y-3">
-            <Loader2 className="w-8 h-8 animate-spin text-[#D99B00] mx-auto" />
-            <h2 className="font-display text-base font-extrabold text-stone-900 dark:text-white">
-              Carregando suas mensagens
-            </h2>
-            <p className="text-xs text-stone-500 dark:text-slate-400">
-              Sincronizando esboços, histórico e preferências com segurança...
-            </p>
-          </div>
-        </div>
-      )}
-
-      {shouldShowFreshLoginGate && (
-        <div
-          data-testid="fresh-install-login-gate"
-          className="fixed inset-0 z-[75] flex items-center justify-center bg-black/65 backdrop-blur-sm p-4 overflow-y-auto"
-        >
-          <div className="w-full max-w-md rounded-2xl border border-[#E5E0D5] dark:border-slate-800 bg-white dark:bg-[#111722] p-6 shadow-2xl space-y-5">
-            <div className="text-center space-y-1.5">
-              <h2 className="font-display text-lg font-extrabold text-stone-900 dark:text-white">
-                Bem-vindo ao YESHUA
-              </h2>
-              <p className="text-xs text-stone-500 dark:text-slate-400">
-                Entre para sincronizar suas mensagens entre computador, tablet e celular, ou continue offline neste aparelho.
-              </p>
-            </div>
-
-            {authNotice && (
-              <div className="rounded-xl bg-rose-500/10 border border-rose-500/20 px-3 py-2 text-xs text-rose-600 dark:text-rose-300">
-                {authNotice}
-              </div>
-            )}
-
-            <button
-              type="button"
-              disabled={isSigningInGoogle}
-              onClick={() => void handleSignInGoogle()}
-              className="w-full rounded-xl bg-[#D99B00] hover:bg-[#B8860B] text-white py-2.5 text-sm font-bold shadow-sm transition-colors disabled:opacity-60"
-            >
-              {isSigningInGoogle ? 'Conectando...' : 'Entrar com Google'}
-            </button>
-
-            <EmailPasswordAuthForm
-              onSignInEmailPassword={handleSignInEmailPassword}
-              onSignUpEmailPassword={handleSignUpEmailPassword}
-              onSendPasswordReset={handleSendPasswordReset}
-            />
-
-            <button
-              type="button"
-              onClick={() => {
-                setDismissedLoginPrompt(true);
-                safeLocalStorageSetItem(localStorage, 'ide_app_dismissed_login', '1');
-              }}
-              className="w-full text-center text-xs font-semibold text-stone-500 dark:text-slate-400 hover:text-stone-800 dark:hover:text-slate-200 py-1.5"
-            >
-              Continuar neste aparelho sem conta
-            </button>
-          </div>
-        </div>
       )}
 
       <ExitAppConfirmModal

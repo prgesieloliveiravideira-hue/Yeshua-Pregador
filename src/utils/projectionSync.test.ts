@@ -119,30 +119,21 @@ describe('projectionSync cross-email link & Firestore room helpers', () => {
     assert.equal(parsed?.controllerOnline, true);
   });
 
-  it('builds self-contained standalone Telão HTML wired to named Firestore database', () => {
+  it('builds self-contained standalone Telão HTML without Firebase dependencies', () => {
     const html = buildStandaloneTelaoHtml({
       initialCode: '91-9213</script>',
-      firebaseConfig: {
-        projectId: 'studied-vortex-pbcxw',
-        appId: '1:123:web:abc',
-        apiKey: 'AIzaTestKey',
-        authDomain: 'studied-vortex-pbcxw.firebaseapp.com',
-        firestoreDatabaseId: 'ai-studio-db-test</script>',
-      },
+      appOrigin: 'https://example.com/</script>',
     });
 
-    assert.match(html, /https:\/\/www\.gstatic\.com\/firebasejs\/11\.6\.1\/firebase-app\.js/);
-    assert.match(html, /https:\/\/www\.gstatic\.com\/firebasejs\/11\.6\.1\/firebase-firestore\.js/);
-    assert.match(html, /getFirestore\(app, databaseId\)/);
+    assert.doesNotMatch(html, /gstatic\.com\/firebasejs/);
+    assert.doesNotMatch(html, /getFirestore/);
     assert.match(html, /const initialCode = "919213"/);
     assert.match(html, /const autoConnectInitialCode = false;/);
     assert.match(html, /Parear Telão com Celular ou Tablet/);
     assert.match(html, /Parear Celular \/ Tablet/);
     assert.match(html, /URLSearchParams\(window\.location\.search\)/);
-    assert.match(html, /hideError\(\);\s*hideWaiting\(\);\s*renderRoom\(snap\.data\(\)\)/);
     assert.ok(!html.includes('</script>"'));
     assert.match(html, /\\u003c\/script>/);
-    assert.match(html, /doc\(db, 'projectionRooms', code\)/);
     assert.match(html, /id="telao-audio"/);
     assert.match(html, /id="unlock-audio-btn"/);
     assert.match(html, /syncTelaoAudio\(data && data\.audioState \? data\.audioState : null\)/);
@@ -403,13 +394,6 @@ describe('projectionSync cross-email link & Firestore room helpers', () => {
     const standaloneFixedHtml = buildStandaloneTelaoHtml({
       initialCode: fixedCode,
       autoConnectInitialCode: true,
-      firebaseConfig: {
-        projectId: 'studied-vortex-pbcxw',
-        appId: '1:123:web:abc',
-        apiKey: 'AIzaTestKey',
-        authDomain: 'studied-vortex-pbcxw.firebaseapp.com',
-        firestoreDatabaseId: 'ai-studio-db-test',
-      },
     });
     assert.match(standaloneFixedHtml, /const initialCode = "FIXO_GoogleUser_AbCd1234"/);
     assert.match(standaloneFixedHtml, /const autoConnectInitialCode = true;/);
@@ -565,13 +549,6 @@ describe('projectionSync cross-email link & Firestore room helpers', () => {
       initialCode: 'FIXO_IgrejaLocal1',
       autoConnectInitialCode: true,
       appOrigin: 'https://ais-pre-example.us-east1.run.app/',
-      firebaseConfig: {
-        projectId: 'studied-vortex-pbcxw',
-        appId: '1:123:web:abc',
-        apiKey: 'AIzaTestKey',
-        authDomain: 'studied-vortex-pbcxw.firebaseapp.com',
-        firestoreDatabaseId: 'ai-studio-db-test',
-      },
     });
 
     assert.match(html, /const appOrigin = "https:\/\/ais-pre-example\.us-east1\.run\.app";/);
@@ -584,7 +561,6 @@ describe('projectionSync cross-email link & Firestore room helpers', () => {
     assert.match(html, /msg\.type === 'session:state'/);
     assert.match(html, /msg\.type === 'session:delta'/);
     assert.match(html, /session:request-state/);
-    assert.match(html, /lastAppliedTransport !== 'firestore'/);
     assert.doesNotMatch(html, /type: 'display:join'/);
   });
 });

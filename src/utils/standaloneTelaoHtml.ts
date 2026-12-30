@@ -1,37 +1,13 @@
 import { normalizeProjectionCode } from './projectionSync';
 
-export interface StandaloneTelaoFirebaseConfig {
-  projectId: string;
-  appId: string;
-  apiKey: string;
-  authDomain: string;
-  firestoreDatabaseId: string;
-  storageBucket?: string;
-  messagingSenderId?: string;
-}
-
 export function buildStandaloneTelaoHtml(options: {
   initialCode?: string;
   autoConnectInitialCode?: boolean;
   appOrigin?: string;
-  firebaseConfig: StandaloneTelaoFirebaseConfig;
 }): string {
   const safeCode = normalizeProjectionCode(options.initialCode || '');
   const autoConnectFlag = Boolean(options.autoConnectInitialCode);
   const safeAppOrigin = String(options.appOrigin || '').trim().replace(/\/+$/, '');
-
-  const safeConfigJson = JSON.stringify({
-    apiKey: options.firebaseConfig.apiKey,
-    authDomain: options.firebaseConfig.authDomain,
-    projectId: options.firebaseConfig.projectId,
-    storageBucket: options.firebaseConfig.storageBucket || '',
-    messagingSenderId: options.firebaseConfig.messagingSenderId || '',
-    appId: options.firebaseConfig.appId,
-  }).replace(/</g, '\\u003c');
-
-  const safeDbIdJson = JSON.stringify(
-    options.firebaseConfig.firestoreDatabaseId
-  ).replace(/</g, '\\u003c');
 
   const safeInitialCodeJson = JSON.stringify(safeCode).replace(/</g, '\\u003c');
   const safeAppOriginJson = JSON.stringify(safeAppOrigin).replace(/</g, '\\u003c');
@@ -559,17 +535,9 @@ export function buildStandaloneTelaoHtml(options: {
     </div>
 
     <script type="module">
-      import { initializeApp } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js';
-      import { getFirestore, doc, onSnapshot } from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js';
-
-      const firebaseConfig = ${safeConfigJson};
-      const databaseId = ${safeDbIdJson};
       const initialCode = ${safeInitialCodeJson};
       const autoConnectInitialCode = ${autoConnectFlag};
       const appOrigin = ${safeAppOriginJson};
-
-      const app = initializeApp(firebaseConfig);
-      const db = getFirestore(app, databaseId);
 
       const pairingView = document.getElementById('pairing-view');
       const stageBackdrop = document.getElementById('stage-backdrop');
@@ -593,7 +561,7 @@ export function buildStandaloneTelaoHtml(options: {
       const telaoAudio = document.getElementById('telao-audio');
       const unlockAudioBtn = document.getElementById('unlock-audio-btn');
 
-      let unsub = null;
+      let httpPollTimer = null;
       let wsConn = null;
       let wsReconnectTimer = null;
       let bcChannel = null;
@@ -843,7 +811,7 @@ export function buildStandaloneTelaoHtml(options: {
         if (incSeq !== undefined && curSeq !== undefined && lastAppliedState.sermonId === data.sermonId && sameDevice && !isSessionRestart) {
           if (incSeq < curSeq) return false;
           if (incSeq > curSeq) return true;
-        } else if (transport === 'firestore') {
+        } else if (transport === 'http') {
           const sinceFast = Date.now() - lastFastTransportAt;
           if (sinceFast >= 0 && sinceFast < 1800 && lastAppliedState.sermonId === data.sermonId) {
             if (incTs <= curTs + 2500) return false;
@@ -852,7 +820,7 @@ export function buildStandaloneTelaoHtml(options: {
         return true;
       }
 
-      function renderRoom(data, transport = 'firestore') {
+      function renderRoom(data, transport = 'http') {
         if (!shouldAcceptStandaloneState(data, transport)) return;
         lastAppliedState = data;
         lastAppliedTransport = transport;
@@ -1055,7 +1023,7 @@ export function buildStandaloneTelaoHtml(options: {
       }
 
       function cleanupTransports() {
-        if (unsub) { unsub(); unsub = null; }
+        if (httpPollTimer) { clearTimeout(httpPollTimer); httpPollTimer = null; }
         if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
         if (wsConn) {
           try { wsConn.close(); } catch {}
@@ -1089,7 +1057,7 @@ export function buildStandaloneTelaoHtml(options: {
                 hideWaiting();
                 renderRoom(incomingState, 'ws');
               } else if (msg.type === 'session:delta' && msg.delta && msg.delta.code === code) {
-                if (lastAppliedState && lastAppliedState.code === code && lastAppliedTransport !== 'firestore') {
+                if (lastAppliedState && lastAppliedState.code === code) {
                   const merged = Object.assign({}, lastAppliedState, msg.delta);
                   connectBtn.disabled = false;
                   connectBtn.textContent = 'Parear e Projetar Slides';
@@ -1154,7 +1122,7 @@ export function buildStandaloneTelaoHtml(options: {
                 hideWaiting();
                 renderRoom(incomingState, 'bc');
               } else if (msg.type === 'session:delta' && msg.delta) {
-                if (lastAppliedState && lastAppliedState.code === code && lastAppliedTransport !== 'firestore') {
+                if (lastAppliedState && lastAppliedState.code === code) {
                   const merged = Object.assign({}, lastAppliedState, msg.delta);
                   connectBtn.disabled = false;
                   connectBtn.textContent = 'Parear e Projetar Slides';
@@ -1172,35 +1140,48 @@ export function buildStandaloneTelaoHtml(options: {
 
         attachSameOriginWs(code);
 
-        unsub = onSnapshot(
-          doc(db, 'projectionRooms', code),
-          (snap) => {
-            connectBtn.disabled = false;
-            connectBtn.textContent = 'Parear e Projetar Slides';
-            if (!snap.exists()) {
-              if (lastAppliedState) return;
-              stageBackdrop.classList.add('hidden');
-              pairingView.classList.remove('hidden');
-              if (fixedMode) {
-                showWaiting('⛪ Telão Fixo da Igreja Local conectado. Os slides aparecerão automaticamente assim que o pregador abrir o aplicativo.');
+        const apiBase = isHttpOrigin ? window.location.origin : appOrigin;
+        const pollHttp = async () => {
+          if (activeRoomCode !== code) return;
+          const wsOpen = wsConn && wsConn.readyState === WebSocket.OPEN;
+          if (!wsOpen && apiBase) {
+            try {
+              const res = await fetch(apiBase + '/api/projection/session/' + encodeURIComponent(code), {
+                cache: 'no-store',
+              });
+              if (activeRoomCode !== code) return;
+              connectBtn.disabled = false;
+              connectBtn.textContent = 'Parear e Projetar Slides';
+              if (!res.ok) {
+                if (!lastAppliedState) {
+                  stageBackdrop.classList.add('hidden');
+                  pairingView.classList.remove('hidden');
+                  if (fixedMode) {
+                    showWaiting('⛪ Telão Fixo da Igreja Local conectado. Os slides aparecerão automaticamente assim que o pregador abrir o aplicativo.');
+                  } else {
+                    showError('Sala ' + code + ' não encontrada no momento. Confira se o aparelho do pregador está com a apresentação aberta.');
+                  }
+                }
               } else {
-                showError('Sala ' + code + ' não encontrada no momento. Confira se o aparelho do pregador está com a apresentação aberta.');
+                const payload = await res.json();
+                if (payload && payload.state) {
+                  hideError();
+                  hideWaiting();
+                  renderRoom(payload.state, 'http');
+                }
               }
-              return;
+            } catch {
+              if (!lastAppliedState) {
+                connectBtn.disabled = false;
+                connectBtn.textContent = 'Parear e Projetar Slides';
+              }
             }
-            hideError();
-            hideWaiting();
-            renderRoom(snap.data());
-          },
-          (err) => {
-            if (lastAppliedState) return;
-            connectBtn.disabled = false;
-            connectBtn.textContent = 'Parear e Projetar Slides';
-            stageBackdrop.classList.add('hidden');
-            pairingView.classList.remove('hidden');
-            showError('Erro ao conectar à sala pública: ' + (err && err.message ? err.message : 'tente novamente.'));
           }
-        );
+          if (activeRoomCode === code) {
+            httpPollTimer = setTimeout(pollHttp, wsOpen ? 3000 : 900);
+          }
+        };
+        pollHttp();
       }
 
       document.getElementById('pairing-form').addEventListener('submit', (e) => {

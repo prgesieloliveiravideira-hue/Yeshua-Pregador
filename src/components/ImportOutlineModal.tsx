@@ -27,9 +27,8 @@ import {
   readAndValidateSlidesDeckFile,
 } from '../utils/dualPdfUpload';
 import { buildSermonFromOriginalDeck } from '../utils/originalDeckBuilder';
-import { auth } from '../firebase';
 import { apiUrl } from '../utils/apiConfig';
-import { uploadFileToFirebaseStorage } from '../utils/firebaseStorageSync';
+import { uploadFileToVercelBlob } from '../utils/firebaseStorageSync';
 import { useBackButtonHandler } from '../utils/backNavigationRegistry';
 
 interface ImportOutlineModalProps {
@@ -522,13 +521,10 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
     console.groupEnd();
 
     setLoadedDocument(docPayload);
-    if (auth.currentUser) {
-      void uploadFileToFirebaseStorage({
-        uid: auth.currentUser.uid,
-        file,
-        category: 'documents',
-      }).catch(() => {});
-    }
+    void uploadFileToVercelBlob({
+      file,
+      category: 'documents',
+    }).catch(() => {});
     await runServerPreview(docPayload, versionToCheck);
   };
 
@@ -569,13 +565,10 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
       } else {
         setMessagePdf(loaded);
       }
-      if (auth.currentUser) {
-        void uploadFileToFirebaseStorage({
-          uid: auth.currentUser.uid,
-          file,
-          category: 'documents',
-        }).catch(() => {});
-      }
+      void uploadFileToVercelBlob({
+        file,
+        category: 'documents',
+      }).catch(() => {});
     } catch (err: unknown) {
       setErrorMessage(err instanceof Error ? err.message : 'Arquivo selecionado inválido.');
     }
@@ -590,13 +583,10 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
         'PowerPoint Pronto (.pptx ou .pdf)'
       );
       setDirectDeckFile(loaded);
-      if (auth.currentUser) {
-        void uploadFileToFirebaseStorage({
-          uid: auth.currentUser.uid,
-          file,
-          category: 'documents',
-        }).catch(() => {});
-      }
+      void uploadFileToVercelBlob({
+        file,
+        category: 'documents',
+      }).catch(() => {});
       if (!directDeckTitle.trim()) {
         setDirectDeckTitle(
           loaded.fileName
