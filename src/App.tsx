@@ -76,6 +76,19 @@ import {
   serializePulpitPrefs,
 } from './utils/pulpitPreferences';
 import {
+  BIBLE_BANNER_STORAGE_KEY,
+  type BibleBannerItem,
+  type BibleBannerState,
+  addCustomBibleBanner,
+  applyBibleBannerToVerseSlide,
+  loadBibleBannerState,
+  removeCustomBibleBanner,
+  resolveActiveBibleBanner,
+  selectBibleBanner,
+  serializeBibleBannerState,
+  setBibleBannerEnabled,
+} from './utils/bibleBanners';
+import {
   buildSermonBackupBundle,
   buildSingleSermonBackupBundle,
   buildSingleSermonBackupFilename,
@@ -621,6 +634,48 @@ function PreacherConsoleApp({
     return 'noir';
   });
   const [customVerseSlide, setCustomVerseSlide] = useState<CustomVerseSlide | null>(null);
+  const [bibleBannerState, setBibleBannerState] = useState<BibleBannerState>(() => {
+    try {
+      return loadBibleBannerState(localStorage.getItem(BIBLE_BANNER_STORAGE_KEY));
+    } catch {
+      return loadBibleBannerState(null);
+    }
+  });
+  const activeBibleBanner = useMemo(
+    () => resolveActiveBibleBanner(bibleBannerState),
+    [bibleBannerState]
+  );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(BIBLE_BANNER_STORAGE_KEY, serializeBibleBannerState(bibleBannerState));
+    } catch {
+      // Ignore storage quota errors cleanly
+    }
+  }, [bibleBannerState]);
+
+  const handleToggleBibleBannerEnabled = useCallback((enabled: boolean) => {
+    setBibleBannerState((prev) => setBibleBannerEnabled(prev, enabled));
+  }, []);
+
+  const handleSelectBibleBanner = useCallback((bannerId: string) => {
+    setBibleBannerState((prev) => selectBibleBanner(prev, bannerId));
+  }, []);
+
+  const handleAddCustomBibleBanner = useCallback((banner: BibleBannerItem) => {
+    setBibleBannerState((prev) => addCustomBibleBanner(prev, banner));
+  }, []);
+
+  const handleRemoveCustomBibleBanner = useCallback((bannerId: string) => {
+    setBibleBannerState((prev) => removeCustomBibleBanner(prev, bannerId));
+  }, []);
+
+  useEffect(() => {
+    setCustomVerseSlide((prev) =>
+      prev ? applyBibleBannerToVerseSlide(prev, activeBibleBanner) : null
+    );
+  }, [activeBibleBanner]);
+
   const [copiedKey, setCopiedKey] = useState<'code' | 'link' | 'fixed-link' | null>(null);
   const [showAdvancedTelaoTools, setShowAdvancedTelaoTools] = useState(false);
 
@@ -2105,15 +2160,20 @@ function PreacherConsoleApp({
 
   const handleProjectBibleVerse = useCallback(
     (verse: BibleVerse) => {
-      setCustomVerseSlide({
-        reference: verse.reference || `${verse.book} ${verse.chapter}:${verse.verse}`,
-        text: verse.text,
-        version: verse.version,
-        fontScale: verseFontScale,
-      });
+      setCustomVerseSlide(
+        applyBibleBannerToVerseSlide(
+          {
+            reference: verse.reference || `${verse.book} ${verse.chapter}:${verse.verse}`,
+            text: verse.text,
+            version: verse.version,
+            fontScale: verseFontScale,
+          },
+          activeBibleBanner
+        )
+      );
       setIsBlackout(false);
     },
-    [verseFontScale]
+    [verseFontScale, activeBibleBanner]
   );
 
   const activeSlideFontScale = useMemo(() => {
@@ -3376,6 +3436,11 @@ function PreacherConsoleApp({
             requestedPassage={requestedBiblePassage}
             versesPerScreen={versesPerScreen}
             onChangeVersesPerScreen={setVersesPerScreen}
+            bibleBannerState={bibleBannerState}
+            onToggleBibleBannerEnabled={handleToggleBibleBannerEnabled}
+            onSelectBibleBanner={handleSelectBibleBanner}
+            onAddCustomBibleBanner={handleAddCustomBibleBanner}
+            onRemoveCustomBibleBanner={handleRemoveCustomBibleBanner}
           />
         )}
 

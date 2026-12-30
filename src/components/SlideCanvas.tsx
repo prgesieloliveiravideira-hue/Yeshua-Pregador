@@ -246,10 +246,22 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     !isOriginalSlide && !hasExplicitNoPhoto
       ? resolveBackgroundImageSrc(activePreset, activeVisualStyle)
       : null;
+  const customBibleBannerImageUrl = customVerseSlide?.backgroundImageUrl?.trim() || null;
+  const customBibleBannerColor =
+    !customBibleBannerImageUrl && customVerseSlide?.backgroundColor?.trim()
+      ? customVerseSlide.backgroundColor.trim()
+      : null;
+  const hasCustomBibleBanner = Boolean(customBibleBannerImageUrl || customBibleBannerColor);
+  const isBibleLightInk = hasCustomBibleBanner && customVerseSlide?.textMode !== 'dark';
+
   const primaryBgImageSrc = isBlackout
     ? null
     : customVerseSlide
-    ? DEFAULT_BIBLE_BACKGROUND_IMAGE
+    ? customBibleBannerImageUrl
+      ? customBibleBannerImageUrl
+      : customBibleBannerColor
+      ? null
+      : DEFAULT_BIBLE_BACKGROUND_IMAGE
     : !hasExplicitNoPhoto
     ? (activeCustomBg && activeCustomBg.trim()) || presetFallbackSrc
     : null;
@@ -261,6 +273,11 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
   const bgImageSrc =
     primaryBgImageSrc && primaryBgImageSrc !== failedBgSrc
       ? primaryBgImageSrc
+      : !isBlackout &&
+        customVerseSlide &&
+        customBibleBannerImageUrl &&
+        primaryBgImageSrc === failedBgSrc
+      ? DEFAULT_BIBLE_BACKGROUND_IMAGE
       : !isBlackout &&
         !customVerseSlide &&
         !isOriginalSlide &&
@@ -284,7 +301,10 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     customVerseSlide?.fontScale ?? slideFontScale
   );
 
-  const isLightMode = !isBlackout && !isOriginalSlide && (Boolean(customVerseSlide) || isLightVisualStyle(activeVisualStyle));
+  const isLightMode =
+    !isBlackout &&
+    !isOriginalSlide &&
+    (customVerseSlide ? !isBibleLightInk : isLightVisualStyle(activeVisualStyle));
   const aspectClass = resolveSlideAspectClass(aspectRatio);
 
   const containerPadding = hasPureOriginalImage
@@ -309,40 +329,66 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
   const surfaceClasses = isBlackout
     ? 'bg-black border-black text-black select-none'
     : customVerseSlide
-    ? 'bg-white text-[#0B2545] border-transparent select-none'
+    ? isBibleLightInk
+      ? 'bg-[#0B1D3A] text-white border-transparent select-none'
+      : hasCustomBibleBanner
+      ? 'bg-[#F6F1E3] text-[#1C1917] border-transparent select-none'
+      : 'bg-white text-[#0B2545] border-transparent select-none'
     : isOriginalSlide
     ? 'bg-[#080B11] text-white border-slate-800'
     : isLightMode
     ? 'bg-[#FAF6EC] text-stone-900 border-[#DED7C8]'
     : getSlideThemeClasses(activeTheme);
 
+  const biblePrimaryInk = isBibleLightInk
+    ? 'text-white'
+    : hasCustomBibleBanner
+    ? 'text-[#1C1917]'
+    : 'text-[#0B2545]';
+  const bibleSecondaryInk = isBibleLightInk
+    ? 'text-amber-300'
+    : hasCustomBibleBanner
+    ? 'text-[#8C5B00]'
+    : 'text-[#103D87]';
+  const bibleMutedInk = isBibleLightInk
+    ? 'text-white/80'
+    : hasCustomBibleBanner
+    ? 'text-[#1C1917]/75'
+    : 'text-[#0B2545]/85';
+
   const inkPrimary = customVerseSlide
-    ? 'text-[#0B2545]'
+    ? biblePrimaryInk
     : isLightMode
     ? 'text-stone-950'
     : 'text-white';
   const inkSecondary = customVerseSlide
-    ? 'text-[#103D87]'
+    ? bibleSecondaryInk
     : isLightMode
     ? 'text-stone-700'
     : 'text-amber-100/85';
   const inkMuted = customVerseSlide
-    ? 'text-[#0B2545]/85'
+    ? bibleMutedInk
     : isLightMode
     ? 'text-stone-500'
     : 'text-slate-300/85';
   const inkEyebrow = customVerseSlide
-    ? 'text-[#0B2545]'
+    ? biblePrimaryInk
     : isLightMode
     ? 'text-[#8C5B00]'
     : 'text-amber-400';
   const dividerClass = customVerseSlide
-    ? 'border-[#0B2545]/20'
+    ? isBibleLightInk
+      ? 'border-white/20'
+      : hasCustomBibleBanner
+      ? 'border-[#1C1917]/15'
+      : 'border-[#0B2545]/20'
     : isLightMode
     ? 'border-stone-900/12'
     : 'border-white/10';
   const accentLineClass = customVerseSlide
-    ? 'via-[#103D87]/70'
+    ? isBibleLightInk
+      ? 'via-amber-300/75'
+      : 'via-[#103D87]/70'
     : isLightMode
     ? 'via-[#D99B00]/80'
     : 'via-amber-400/80';
@@ -994,8 +1040,14 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     );
   };
 
+  const surfaceStyle: React.CSSProperties | undefined =
+    !isBlackout && customBibleBannerColor
+      ? { backgroundColor: customBibleBannerColor }
+      : undefined;
+
   return (
     <div
+      style={surfaceStyle}
       className={`relative overflow-hidden flex flex-col justify-between ${
         fullscreenLayout ? 'transition-none' : 'transition-colors duration-150'
       } ${containerPadding} ${surfaceClasses}`}
@@ -1007,7 +1059,9 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
             src={bgImageSrc}
             alt={
               customVerseSlide
-                ? 'Fundo Padrão Bíblia Videira'
+                ? hasCustomBibleBanner
+                  ? 'Banner de Fundo da Bíblia'
+                  : 'Fundo Padrão Bíblia Videira'
                 : isOriginalSlide
                 ? resolvedSlide?.headline || currentTopic?.title || 'Slide PowerPoint'
                 : ''
@@ -1022,16 +1076,40 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
                 : 'object-cover object-center'
             }`}
           />
-          {!hasPureOriginalImage && !customVerseSlide && (
+          {!hasPureOriginalImage && (!customVerseSlide || hasCustomBibleBanner) && (
             <div
               aria-hidden="true"
               className={`pointer-events-none absolute inset-0 ${
-                isOriginalSlide
+                customVerseSlide
+                  ? isBibleLightInk
+                    ? 'bg-gradient-to-t from-black/68 via-black/48 to-black/58'
+                    : 'bg-gradient-to-br from-[#FFFDF9]/80 via-[#FAF5EA]/70 to-[#F5EEDB]/66'
+                  : isOriginalSlide
                   ? 'bg-black/55'
                   : getScrimClasses(activeVisualStyle, true)
               }`}
             />
           )}
+        </>
+      )}
+
+      {/* Subtle lighting texture for custom solid color Bible banners */}
+      {!isBlackout && customBibleBannerColor && (
+        <>
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute inset-0 ${
+              isBibleLightInk
+                ? 'bg-[radial-gradient(circle_at_88%_12%,rgba(251,191,36,0.14),transparent_48%),radial-gradient(circle_at_12%_90%,rgba(255,255,255,0.06),transparent_48%)]'
+                : 'bg-[radial-gradient(circle_at_88%_12%,rgba(217,155,0,0.10),transparent_48%),radial-gradient(circle_at_12%_90%,rgba(11,37,69,0.05),transparent_48%)]'
+            }`}
+          />
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute inset-x-0 top-0 ${
+              compact ? 'h-0.5' : 'h-1'
+            } bg-gradient-to-r from-transparent ${accentLineClass} to-transparent`}
+          />
         </>
       )}
 
@@ -1064,10 +1142,10 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
               compact ? 'text-[9px] pb-1.5' : 'text-[11px] sm:text-xs pb-3'
             }`}
           >
-            <span className="font-bold text-[#0B2545]/85 truncate max-w-[65%]">
+            <span className={`font-bold ${bibleMutedInk} truncate max-w-[65%]`}>
               {sermonTitle}
             </span>
-            <span className="font-mono text-[#0B2545] font-extrabold shrink-0">
+            <span className={`font-mono ${biblePrimaryInk} font-extrabold shrink-0`}>
               Palavra no Telão · {customVerseSlide.version}
             </span>
           </div>
@@ -1083,11 +1161,11 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
                   <p
                     key={idx}
                     style={customVerseTextStyle}
-                    className="font-serif italic text-[#0B2545] font-semibold leading-relaxed"
+                    className={`font-serif italic ${biblePrimaryInk} font-semibold leading-relaxed`}
                   >
                     {ln.num && (
                       <sup
-                        className="mr-2.5 font-mono not-italic font-black text-[#103D87] text-[0.8em]"
+                        className={`mr-2.5 font-mono not-italic font-black ${bibleSecondaryInk} text-[0.8em]`}
                       >
                         {ln.num}
                       </sup>
@@ -1100,7 +1178,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
               ) : (
                 <p
                   style={customVerseTextStyle}
-                  className="font-serif italic text-[#0B2545] font-semibold leading-relaxed"
+                  className={`font-serif italic ${biblePrimaryInk} font-semibold leading-relaxed`}
                 >
                   “{stripOuterQuotes(customVerseSlide.text)}”
                 </p>
@@ -1108,7 +1186,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
             </div>
 
             <span
-              className={`block font-mono font-black tracking-wider text-[#0B2545] ${
+              className={`block font-mono font-black tracking-wider ${biblePrimaryInk} ${
                 fullscreenLayout
                   ? 'mt-7 text-xl sm:text-3xl'
                   : compact
@@ -1121,7 +1199,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
           </div>
 
           <div
-            className={`relative z-10 flex items-center justify-between text-[#0B2545]/85 border-t ${dividerClass} ${
+            className={`relative z-10 flex items-center justify-between ${bibleMutedInk} border-t ${dividerClass} ${
               compact ? 'text-[8px] pt-1.5' : 'text-[11px] sm:text-xs pt-3'
             }`}
           >

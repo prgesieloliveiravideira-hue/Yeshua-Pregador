@@ -202,7 +202,21 @@ export function extractProjectionControlSignature(
     Boolean(state.isBlackout),
     state.slideTheme,
     state.presentationAspect || '16:9',
-    cv ? [cv.reference, cv.text, cv.version, cv.fontScale ?? 1] : null,
+    cv
+      ? [
+          cv.reference,
+          cv.text,
+          cv.version,
+          cv.fontScale ?? 1,
+          cv.backgroundColor || '',
+          cv.backgroundImageUrl
+            ? cv.backgroundImageUrl.length > 120
+              ? `len:${cv.backgroundImageUrl.length}:${cv.backgroundImageUrl.slice(-24)}`
+              : cv.backgroundImageUrl
+            : '',
+          cv.textMode || '',
+        ]
+      : null,
     audio
       ? [
           audio.url,

@@ -15,6 +15,7 @@ import {
   X,
   Tv,
   Zap,
+  Image as ImageIcon,
 } from 'lucide-react';
 import {
   BIBLE_BOOKS,
@@ -49,6 +50,19 @@ import {
   stepVerseNumber,
 } from '../utils/quickBibleNav';
 import { stripOuterQuotes } from '../utils/sermonFormatting';
+import {
+  BIBLE_BANNER_STORAGE_KEY,
+  BibleBannerItem,
+  BibleBannerState,
+  addCustomBibleBanner,
+  loadBibleBannerState,
+  removeCustomBibleBanner,
+  resolveActiveBibleBanner,
+  selectBibleBanner,
+  serializeBibleBannerState,
+  setBibleBannerEnabled,
+} from '../utils/bibleBanners';
+import { BibleBannerPicker } from './BibleBannerPicker';
 
 export interface HighlightEntry {
   key: string;
@@ -77,6 +91,11 @@ interface BibleViewProps {
   } | null;
   versesPerScreen?: VersesPerTelaoScreen;
   onChangeVersesPerScreen?: (count: VersesPerTelaoScreen) => void;
+  bibleBannerState?: BibleBannerState;
+  onToggleBibleBannerEnabled?: (enabled: boolean) => void;
+  onSelectBibleBanner?: (bannerId: string) => void;
+  onAddCustomBibleBanner?: (banner: BibleBannerItem) => void;
+  onRemoveCustomBibleBanner?: (bannerId: string) => void;
 }
 
 export const BibleView: React.FC<BibleViewProps> = ({
@@ -92,6 +111,11 @@ export const BibleView: React.FC<BibleViewProps> = ({
   requestedPassage = null,
   versesPerScreen: propVersesPerScreen,
   onChangeVersesPerScreen,
+  bibleBannerState: propBibleBannerState,
+  onToggleBibleBannerEnabled,
+  onSelectBibleBanner,
+  onAddCustomBibleBanner,
+  onRemoveCustomBibleBanner,
 }) => {
   const [selectedBook, setSelectedBook] = useState<BibleBookInfo>(BIBLE_BOOKS[44]); // Romanos
   const [selectedChapter, setSelectedChapter] = useState<number>(8);
@@ -103,7 +127,59 @@ export const BibleView: React.FC<BibleViewProps> = ({
   const [quickStep, setQuickStep] = useState<QuickBibleStep>('closed');
   const [quickTestament, setQuickTestament] = useState<QuickBibleTestamentFilter>('ALL');
   const [quickBookQuery, setQuickBookQuery] = useState('');
+  const [isBannerPickerOpen, setIsBannerPickerOpen] = useState(false);
+  const [internalBannerState, setInternalBannerState] = useState<BibleBannerState>(() => {
+    try {
+      return loadBibleBannerState(localStorage.getItem(BIBLE_BANNER_STORAGE_KEY));
+    } catch {
+      return loadBibleBannerState(null);
+    }
+  });
+  const effectiveBannerState = propBibleBannerState ?? internalBannerState;
+  const activeBibleBanner = resolveActiveBibleBanner(effectiveBannerState);
 
+  const persistInternalBannerState = (next: BibleBannerState) => {
+    setInternalBannerState(next);
+    try {
+      localStorage.setItem(BIBLE_BANNER_STORAGE_KEY, serializeBibleBannerState(next));
+    } catch {
+      // Ignore storage quota failures
+    }
+  };
+
+  const handleToggleBannerEnabled = (enabled: boolean) => {
+    if (onToggleBibleBannerEnabled) {
+      onToggleBibleBannerEnabled(enabled);
+    } else {
+      persistInternalBannerState(setBibleBannerEnabled(effectiveBannerState, enabled));
+    }
+  };
+
+  const handleSelectBanner = (bannerId: string) => {
+    if (onSelectBibleBanner) {
+      onSelectBibleBanner(bannerId);
+    } else {
+      persistInternalBannerState(selectBibleBanner(effectiveBannerState, bannerId));
+    }
+  };
+
+  const handleAddCustomBanner = (banner: BibleBannerItem) => {
+    if (onAddCustomBibleBanner) {
+      onAddCustomBibleBanner(banner);
+    } else {
+      persistInternalBannerState(addCustomBibleBanner(effectiveBannerState, banner));
+    }
+  };
+
+  const handleRemoveCustomBanner = (bannerId: string) => {
+    if (onRemoveCustomBibleBanner) {
+      onRemoveCustomBibleBanner(bannerId);
+    } else {
+      persistInternalBannerState(removeCustomBibleBanner(effectiveBannerState, bannerId));
+    }
+  };
+
+  useBackButtonHandler(isBannerPickerOpen, () => setIsBannerPickerOpen(false));
   useBackButtonHandler(quickStep !== 'closed', () => setQuickStep('closed'));
 
   // Chapter Content & Compare Mode
@@ -404,6 +480,31 @@ export const BibleView: React.FC<BibleViewProps> = ({
             )}
           </button>
 
+          {/* Bible Background Banner Selector Trigger */}
+          <button
+            type="button"
+            data-testid="bibleview-banner-toggle-btn"
+            onClick={() => setIsBannerPickerOpen((prev) => !prev)}
+            aria-expanded={isBannerPickerOpen}
+            className={`flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+              isBannerPickerOpen
+                ? 'border-[#F5B700] bg-[#FDF8EC] dark:bg-amber-500/20 text-[#9C6F00] dark:text-amber-300'
+                : 'border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800/80 text-stone-700 dark:text-slate-200 hover:border-[#F5B700]'
+            }`}
+            title="Escolher banner de fundo para a projeção da Bíblia no Telão"
+          >
+            {activeBibleBanner?.kind === 'color' ? (
+              <span
+                aria-hidden="true"
+                style={{ backgroundColor: activeBibleBanner.value }}
+                className="h-3.5 w-3.5 rounded-sm border border-black/20 dark:border-white/25 shrink-0"
+              />
+            ) : (
+              <ImageIcon className="w-3.5 h-3.5 text-[#D99B00] shrink-0" />
+            )}
+            <span>Banner de Fundo</span>
+          </button>
+
           {/* Open floating drawer */}
           <button
             onClick={() => onOpenPulpitDrawer(selectedBook.name, selectedChapter, targetVerseFocus ?? undefined)}
@@ -414,6 +515,18 @@ export const BibleView: React.FC<BibleViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Collapsible Bible Background Banner Picker */}
+      {isBannerPickerOpen && (
+        <BibleBannerPicker
+          state={effectiveBannerState}
+          onToggleEnabled={handleToggleBannerEnabled}
+          onSelectBanner={handleSelectBanner}
+          onAddCustomBanner={handleAddCustomBanner}
+          onRemoveCustomBanner={handleRemoveCustomBanner}
+          onClose={() => setIsBannerPickerOpen(false)}
+        />
+      )}
 
       {/* Global Search Bar across all 66 books */}
       <form

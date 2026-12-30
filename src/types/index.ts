@@ -177,6 +177,9 @@ export interface CustomVerseSlide {
   text: string;
   version: string;
   fontScale?: number;
+  backgroundColor?: string;
+  backgroundImageUrl?: string;
+  textMode?: 'light' | 'dark';
 }
 
 export interface ProjectionRoomSnapshot {

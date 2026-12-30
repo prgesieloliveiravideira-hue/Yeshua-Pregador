@@ -36,6 +36,7 @@ import {
 } from './projectionSync';
 import { normalizeSlideAspectRatio } from './slideUtils';
 import { resolveAudioPlaybackUrl, sanitizeProjectionAudioState } from './audioSync';
+import { getBibleBannerVisualKey } from './bibleBanners';
 import {
   applyProjectionDelta,
   buildFirestoreDeltaFields,
@@ -1006,7 +1007,7 @@ export function useProjectionHost({
       snap.slideTheme,
       snap.sermon.presentationAspect || '16:9',
       snap.customVerseSlide
-        ? `${snap.customVerseSlide.reference}:${snap.customVerseSlide.version}:${snap.customVerseSlide.text.length}:${snap.customVerseSlide.fontScale ?? 1}`
+        ? `${snap.customVerseSlide.reference}:${snap.customVerseSlide.version}:${snap.customVerseSlide.text.length}:${snap.customVerseSlide.fontScale ?? 1}:${getBibleBannerVisualKey(snap.customVerseSlide)}`
         : '',
       snap.audioState
         ? `${snap.audioState.url}:${snap.audioState.isPlaying}:${snap.audioState.volume}:${snap.audioState.loop}:${snap.audioState.commandSeq ?? 0}`
@@ -1362,7 +1363,7 @@ export function useProjectionHost({
       mainPassage: initialSnap.sermon.mainPassage,
       topics: initialSnap.sermon.topics,
     });
-    const initialVisualKey = `${activeBroadcastCode}:${initialSig}:${initialSnap.currentTopicIndex}:${initialSnap.isBlackout}:${initialSnap.slideTheme}:${initialSnap.customVerseSlide?.reference || ''}:${initialSnap.audioState?.commandSeq ?? ''}`;
+    const initialVisualKey = `${activeBroadcastCode}:${initialSig}:${initialSnap.currentTopicIndex}:${initialSnap.isBlackout}:${initialSnap.slideTheme}:${initialSnap.customVerseSlide?.reference || ''}:${getBibleBannerVisualKey(initialSnap.customVerseSlide)}:${initialSnap.audioState?.commandSeq ?? ''}`;
     lastStartupHttpKeyRef.current = `${activeBroadcastCode}:${initialSig}`;
     lastStartupVisualKeyRef.current = initialVisualKey;
 
@@ -1564,7 +1565,7 @@ export function useProjectionHost({
       },
     });
 
-    const currentVisualKey = `${activeBroadcastCode}:${topicsSignature}:${currentTopicIndex}:${isBlackout}:${slideTheme}:${customVerseSlide?.reference || ''}:${resolvedAudioState?.commandSeq ?? ''}`;
+    const currentVisualKey = `${activeBroadcastCode}:${topicsSignature}:${currentTopicIndex}:${isBlackout}:${slideTheme}:${customVerseSlide?.reference || ''}:${getBibleBannerVisualKey(customVerseSlide)}:${resolvedAudioState?.commandSeq ?? ''}`;
     if (wsSent) {
       lastServerTopicsSigRef.current = topicsSignature;
     } else if (
@@ -1586,7 +1587,7 @@ export function useProjectionHost({
       slideTheme,
       sermon.presentationAspect || '16:9',
       customVerseSlide
-        ? `${customVerseSlide.reference}:${customVerseSlide.version}:${customVerseSlide.text.length}:${customVerseSlide.fontScale ?? 1}`
+        ? `${customVerseSlide.reference}:${customVerseSlide.version}:${customVerseSlide.text.length}:${customVerseSlide.fontScale ?? 1}:${getBibleBannerVisualKey(customVerseSlide)}`
         : '',
       resolvedAudioState
         ? `${resolvedAudioState.url}:${resolvedAudioState.isPlaying}:${resolvedAudioState.volume}:${resolvedAudioState.loop}:${resolvedAudioState.commandSeq ?? 0}`

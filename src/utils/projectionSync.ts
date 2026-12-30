@@ -17,6 +17,11 @@ import {
 import { normalizeSlideAspectRatio } from './slideUtils';
 import { clampSlideFontScale } from './versePagination';
 import { sanitizeProjectionAudioState } from './audioSync';
+import {
+  sanitizeBibleBannerHexColor,
+  sanitizeBibleBannerImageUrl,
+  sanitizeBibleBannerTextMode,
+} from './bibleBanners';
 
 const TEMP_ROOM_CODE_PATTERN = /^\d{6}$/;
 export const FIXED_CHURCH_CODE_PATTERN = /^FIXO_[a-zA-Z0-9_-]{4,64}$/;
@@ -148,11 +153,19 @@ export function sanitizeCustomVerseSlide(
     typeof verse.fontScale === 'number' && Number.isFinite(verse.fontScale)
       ? clampSlideFontScale(verse.fontScale)
       : undefined;
+  const backgroundColor = sanitizeBibleBannerHexColor(verse.backgroundColor);
+  const backgroundImageUrl = sanitizeBibleBannerImageUrl(verse.backgroundImageUrl);
+  const textMode = sanitizeBibleBannerTextMode(verse.textMode);
   return {
     reference,
     text,
     version,
     ...(fontScale !== undefined ? { fontScale } : {}),
+    ...(backgroundImageUrl
+      ? { backgroundImageUrl, ...(textMode ? { textMode } : {}) }
+      : backgroundColor
+      ? { backgroundColor, ...(textMode ? { textMode } : {}) }
+      : {}),
   };
 }
 

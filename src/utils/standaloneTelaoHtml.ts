@@ -255,6 +255,54 @@ export function buildStandaloneTelaoHtml(options: {
       .theme-bible-videira .stage-bg-scrim {
         display: none !important;
       }
+      .theme-bible-custom-light {
+        background: #0b1d3a !important;
+        color: #ffffff !important;
+      }
+      .theme-bible-custom-light .slide-header, .theme-bible-custom-light .slide-footer {
+        border-color: rgba(255,255,255,0.2) !important;
+        color: rgba(255,255,255,0.85) !important;
+        font-weight: 700;
+      }
+      .theme-bible-custom-light .eyebrow, .theme-bible-custom-light .accent-text, .theme-bible-custom-light .scripture-ref {
+        color: #ffffff !important;
+        font-weight: 800;
+      }
+      .theme-bible-custom-light .scripture-quote {
+        color: #ffffff !important;
+        font-weight: 600;
+      }
+      .theme-bible-custom-light sup {
+        color: #fcd34d !important;
+        font-weight: 900;
+      }
+      .theme-bible-custom-light .stage-bg-scrim {
+        background: linear-gradient(to top, rgba(0,0,0,0.68), rgba(0,0,0,0.48), rgba(0,0,0,0.58)) !important;
+      }
+      .theme-bible-custom-dark {
+        background: #f6f1e3 !important;
+        color: #1c1917 !important;
+      }
+      .theme-bible-custom-dark .slide-header, .theme-bible-custom-dark .slide-footer {
+        border-color: rgba(28,25,23,0.16) !important;
+        color: rgba(28,25,23,0.8) !important;
+        font-weight: 700;
+      }
+      .theme-bible-custom-dark .eyebrow, .theme-bible-custom-dark .accent-text, .theme-bible-custom-dark .scripture-ref {
+        color: #1c1917 !important;
+        font-weight: 800;
+      }
+      .theme-bible-custom-dark .scripture-quote {
+        color: #1c1917 !important;
+        font-weight: 600;
+      }
+      .theme-bible-custom-dark sup {
+        color: #8c5b00 !important;
+        font-weight: 900;
+      }
+      .theme-bible-custom-dark .stage-bg-scrim {
+        background: linear-gradient(135deg, rgba(255,253,249,0.80), rgba(250,245,234,0.70), rgba(245,238,219,0.66)) !important;
+      }
       .theme-blackout {
         background: #000000 !important;
         color: #000000 !important;
@@ -841,11 +889,19 @@ export function buildStandaloneTelaoHtml(options: {
         const fontScale = Math.min(1.5, Math.max(0.75, Number.isFinite(rawScale) ? rawScale : 1));
         stageView.style.setProperty('--fs', String(fontScale));
 
+        const cvBgImage = (hasCustomVerse && typeof customVerse.backgroundImageUrl === 'string') ? customVerse.backgroundImageUrl.trim() : '';
+        const cvBgColor = (hasCustomVerse && !cvBgImage && typeof customVerse.backgroundColor === 'string') ? customVerse.backgroundColor.trim() : '';
+        const hasCvCustomBanner = Boolean(cvBgImage || cvBgColor);
+        const cvLightInk = hasCvCustomBanner && customVerse.textMode !== 'dark';
+
+        stageView.style.background = cvBgColor ? cvBgColor : '';
         stageView.className = 'stage-root ' + ratioClass + ' ' + (
           isBlackout
             ? 'theme-blackout'
             : hasCustomVerse
-            ? 'theme-bible-videira'
+            ? hasCvCustomBanner
+              ? (cvLightInk ? 'theme-bible-custom-light' : 'theme-bible-custom-dark')
+              : 'theme-bible-videira'
             : isOriginalSlide
             ? 'theme-noir'
             : isLightStyle
@@ -854,7 +910,7 @@ export function buildStandaloneTelaoHtml(options: {
         );
         slideHeader.classList.toggle('hidden', isBlackout || isOriginalSlide);
         slideFooter.classList.toggle('hidden', isBlackout || isOriginalSlide);
-        topAccent.classList.toggle('hidden', isBlackout || isOriginalSlide);
+        topAccent.classList.toggle('hidden', isBlackout || isOriginalSlide || (hasCustomVerse && !cvBgColor));
         slideBody.classList.toggle('hidden', isBlackout);
         barRoom.textContent = isFixedCode(data.code || '') ? 'Telão Fixo da Igreja' : ('Sala ' + (data.code || ''));
 
@@ -872,7 +928,7 @@ export function buildStandaloneTelaoHtml(options: {
         const nextBgSrc = isBlackout
           ? ''
           : hasCustomVerse
-          ? resolveAssetUrl(DEFAULT_BIBLE_BG_PATH)
+          ? (cvBgImage ? resolveAssetUrl(cvBgImage) : cvBgColor ? '' : resolveAssetUrl(DEFAULT_BIBLE_BG_PATH))
           : (customBg || presetBgUrl);
         activeFallbackBgSrc = (!isBlackout && !hasCustomVerse && !isOriginalSlide && customBg && presetBgUrl && customBg !== presetBgUrl)
           ? presetBgUrl
@@ -886,9 +942,9 @@ export function buildStandaloneTelaoHtml(options: {
             slideBgImg.src = nextBgSrc;
           }
           slideBgImg.style.objectFit = isOriginalSlide ? 'contain' : 'cover';
-          slideBgImg.style.background = isOriginalSlide ? '#000' : hasCustomVerse ? '#fff' : '';
+          slideBgImg.style.background = isOriginalSlide ? '#000' : (hasCustomVerse && !hasCvCustomBanner) ? '#fff' : '';
           slideBgImg.classList.remove('hidden');
-          slideBgScrim.classList.toggle('hidden', isOriginalSlide || hasCustomVerse);
+          slideBgScrim.classList.toggle('hidden', isOriginalSlide || (hasCustomVerse && !cvBgImage));
         } else {
           if (lastBgSrc) {
             lastBgSrc = '';
@@ -907,10 +963,11 @@ export function buildStandaloneTelaoHtml(options: {
           hdrCounter.textContent = 'Palavra no Telão · ' + (customVerse.version || 'NVI');
           ftrLeft.textContent = 'YESHUA · Bíblia Sagrada no Telão';
           ftrRight.textContent = data.mainPassage || customVerse.reference;
+          const refColor = cvLightInk ? '#ffffff' : hasCvCustomBanner ? '#1c1917' : '#0b2545';
           slideBody.innerHTML =
             '<div class="scripture-box" style="background:transparent;border:none;box-shadow:none;">' +
               formatScriptureHtml(customVerse.text, false) +
-              '<span class="scripture-ref" style="display:block;margin-top:20px;font-size:calc(clamp(18px,2.4vw,32px)*var(--fs));color:#0b2545;font-weight:800;">— ' + esc(customVerse.reference) + ' (' + esc(customVerse.version || 'NVI') + ')</span>' +
+              '<span class="scripture-ref" style="display:block;margin-top:20px;font-size:calc(clamp(18px,2.4vw,32px)*var(--fs));color:' + refColor + ';font-weight:800;">— ' + esc(customVerse.reference) + ' (' + esc(customVerse.version || 'NVI') + ')</span>' +
             '</div>';
           return;
         }
