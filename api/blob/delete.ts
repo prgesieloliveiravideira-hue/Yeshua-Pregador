@@ -2,8 +2,8 @@ import {
   DEFAULT_BLOB_WORKSPACE_UID,
   deleteUserVercelBlob,
   isVercelBlobConfigured,
-} from '../../server/blobStorage';
-import { formatReadableError } from '../../src/utils/errorFormat';
+} from '../_blobStorage.js';
+import { formatReadableError } from '../_errorFormat.js';
 import {
   applyCorsAndSecurityHeaders,
   checkOptionalAuth,
@@ -12,7 +12,7 @@ import {
   sendJson,
   type VercelLikeRequest,
   type VercelLikeResponse,
-} from '../_helpers';
+} from '../_helpers.js';
 
 export default async function handler(
   req: VercelLikeRequest,

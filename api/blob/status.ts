@@ -1,13 +1,13 @@
 import {
   isVercelBlobConfigured,
   VERCEL_BLOB_STORE_NAME,
-} from '../../server/blobStorage';
+} from '../_blobStorage.js';
 import {
   applyCorsAndSecurityHeaders,
   sendJson,
   type VercelLikeRequest,
   type VercelLikeResponse,
-} from '../_helpers';
+} from '../_helpers.js';
 
 export default async function handler(
   req: VercelLikeRequest,

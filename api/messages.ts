@@ -5,7 +5,7 @@ import {
   listMessages,
   softDeleteMessage,
   upsertMessages,
-} from '../server/messagesDb';
+} from './_messagesDb.js';
 import {
   applyCorsAndSecurityHeaders,
   checkOptionalAuth,
@@ -16,7 +16,7 @@ import {
   sendJson,
   type VercelLikeRequest,
   type VercelLikeResponse,
-} from './_helpers';
+} from './_helpers.js';
 
 export default async function handler(
   req: VercelLikeRequest,

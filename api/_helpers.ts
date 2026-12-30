@@ -3,8 +3,8 @@ import {
   getDatabaseConfigDiagnostic,
   sanitizeDatabaseErrorMessage,
   verifyOptionalAccessKey,
-} from '../server/messagesDb';
-import { formatReadableError } from '../src/utils/errorFormat';
+} from './_messagesDb.js';
+import { formatReadableError } from './_errorFormat.js';
 
 export interface VercelLikeRequest extends IncomingMessage {
   method?: string;
