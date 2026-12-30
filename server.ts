@@ -52,10 +52,12 @@ import {
 import {
   deleteBackground,
   fetchWorkspaceSnapshot,
+  getDatabaseConfigDiagnostic,
   getMessageById,
   getWorkspaceId,
   isDatabaseConfigured,
   listMessages,
+  sanitizeDatabaseErrorMessage,
   softDeleteEvent,
   softDeleteMessage,
   upsertBackgrounds,
@@ -1564,15 +1566,35 @@ DIRETRIZES DE EXCELÊNCIA:
 
   const ensureNeonConfigured = (res: express.Response): boolean => {
     if (!isDatabaseConfigured()) {
+      const diag = getDatabaseConfigDiagnostic();
+      const detail = diag.hasNonPostgresValue
+        ? 'A variável encontrada não começa com postgres:// ou postgresql://.'
+        : `Nenhuma variável encontrada neste servidor (${diag.checkedVars.join(', ')}).`;
       res.status(503).json({
         ok: false,
         code: 'DATABASE_NOT_CONFIGURED',
-        error:
-          'Banco Neon Postgres não configurado. Defina a variável DATABASE_URL nas variáveis de ambiente.',
+        checkedVars: diag.checkedVars,
+        error: `Banco Neon Postgres não configurado neste servidor. ${detail}`,
       });
       return false;
     }
     return true;
+  };
+
+  const sendNeonError = (res: express.Response, err: unknown, fallback: string) => {
+    const errObj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+    const code = errObj && errObj.code != null ? String(errObj.code) : '';
+    const message = sanitizeDatabaseErrorMessage(formatReadableError(err, fallback));
+    if (code === 'DATABASE_NOT_CONFIGURED') {
+      ensureNeonConfigured(res);
+      return;
+    }
+    return res.status(500).json({
+      ok: false,
+      ...(code ? { code } : {}),
+      status: 500,
+      error: message || fallback,
+    });
   };
 
   // Neon Postgres Messages & Sync API (mirrors Vercel Serverless Functions in /api)
@@ -1585,10 +1607,7 @@ DIRETRIZES DE EXCELÊNCIA:
       const snapshot = await fetchWorkspaceSnapshot(workspaceId);
       return res.json({ ok: true, ...snapshot });
     } catch (err) {
-      return res.status(500).json({
-        ok: false,
-        error: formatReadableError(err, 'Erro ao sincronizar dados com o Neon Postgres.'),
-      });
+      return sendNeonError(res, err, 'Erro ao sincronizar dados com o Neon Postgres.');
     }
   });
 
@@ -1644,10 +1663,7 @@ DIRETRIZES DE EXCELÊNCIA:
       results.serverTime = new Date().toISOString();
       return res.json(results);
     } catch (err) {
-      return res.status(500).json({
-        ok: false,
-        error: formatReadableError(err, 'Erro ao gravar alterações no Neon Postgres.'),
-      });
+      return sendNeonError(res, err, 'Erro ao gravar alterações no Neon Postgres.');
     }
   });
 
@@ -1670,10 +1686,7 @@ DIRETRIZES DE EXCELÊNCIA:
         serverTime: new Date().toISOString(),
       });
     } catch (err) {
-      return res.status(500).json({
-        ok: false,
-        error: formatReadableError(err, 'Erro ao carregar mensagens do Neon Postgres.'),
-      });
+      return sendNeonError(res, err, 'Erro ao carregar mensagens do Neon Postgres.');
     }
   });
 
@@ -1706,10 +1719,7 @@ DIRETRIZES DE EXCELÊNCIA:
         serverTime: new Date().toISOString(),
       });
     } catch (err) {
-      return res.status(500).json({
-        ok: false,
-        error: formatReadableError(err, 'Erro ao salvar mensagem no Neon Postgres.'),
-      });
+      return sendNeonError(res, err, 'Erro ao salvar mensagem no Neon Postgres.');
     }
   };
   app.post('/api/messages', handleUpsertMessages);

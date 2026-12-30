@@ -2,8 +2,11 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   ensureMessagesSchema,
+  getDatabaseConfigDiagnostic,
+  getDatabaseUrl,
   listMessages,
   sanitizeBackgroundRecord,
+  sanitizeDatabaseErrorMessage,
   sanitizeEventRecord,
   sanitizePreferencesRecord,
   sanitizeSermonRecord,
@@ -12,6 +15,7 @@ import {
   verifyOptionalAccessKey,
   type SqlRunner,
 } from './messagesDb';
+import { sendApiError, type VercelLikeResponse } from '../api/_helpers';
 
 function createMockSql(handler: (queryText: string, params: unknown[]) => unknown) {
   const calls: Array<{ text: string; values: unknown[] }> = [];
@@ -131,5 +135,73 @@ describe('messagesDb (Neon Postgres)', () => {
       if (prev === undefined) delete process.env.APP_ACCESS_KEY;
       else process.env.APP_ACCESS_KEY = prev;
     }
+  });
+
+  it('resolves DATABASE_URL with POSTGRES_URL and POSTGRES_PRISMA_URL fallbacks without leaking secrets', () => {
+    const keys = [
+      'DATABASE_URL',
+      'POSTGRES_URL',
+      'POSTGRES_PRISMA_URL',
+      'DATABASE_URL_UNPOOLED',
+      'POSTGRES_URL_NON_POOLING',
+      'NEON_DATABASE_URL',
+    ] as const;
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    try {
+      for (const k of keys) delete process.env[k];
+      assert.equal(getDatabaseUrl(), '');
+      assert.equal(getDatabaseConfigDiagnostic().configured, false);
+
+      process.env.POSTGRES_PRISMA_URL = 'postgresql://user:pass@host/db?sslmode=require';
+      assert.equal(getDatabaseUrl(), 'postgresql://user:pass@host/db?sslmode=require');
+      assert.equal(getDatabaseConfigDiagnostic().envSource, 'POSTGRES_PRISMA_URL');
+
+      process.env.POSTGRES_URL = 'postgres://user:pass@pooler/db?sslmode=require';
+      assert.equal(getDatabaseUrl(), 'postgres://user:pass@pooler/db?sslmode=require');
+      assert.equal(getDatabaseConfigDiagnostic().envSource, 'POSTGRES_URL');
+
+      process.env.DATABASE_URL = 'postgresql://user:pass@primary/db?sslmode=require';
+      assert.equal(getDatabaseConfigDiagnostic().envSource, 'DATABASE_URL');
+
+      const scrubbed = sanitizeDatabaseErrorMessage(
+        'Connection refused for postgresql://admin:supersecret@ep-xyz.neon.tech/neondb'
+      );
+      assert.ok(!scrubbed.includes('supersecret'));
+      assert.match(scrubbed, /\[DATABASE_URL_OCULTADA\]/);
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    }
+  });
+
+  it('does not mask real runtime DB errors containing DATABASE_URL as 503 DATABASE_NOT_CONFIGURED', () => {
+    let statusCode = 0;
+    let body: unknown = null;
+    const mockRes = {
+      status(code: number) {
+        statusCode = code;
+        return this;
+      },
+      json(payload: unknown) {
+        body = payload;
+        return this;
+      },
+      setHeader() {
+        return this;
+      },
+      end() {},
+    } as unknown as VercelLikeResponse;
+
+    const realErr = Object.assign(
+      new Error('invalid ssl param in DATABASE_URL postgres://u:secret@host/db'),
+      { code: '08006' }
+    );
+    sendApiError(mockRes, realErr, 'Fallback');
+    assert.equal(statusCode, 500);
+    assert.equal((body as { code?: string }).code, '08006');
+    assert.ok(!String((body as { error?: string }).error).includes('secret'));
+    assert.match(String((body as { error?: string }).error), /invalid ssl param/i);
   });
 });

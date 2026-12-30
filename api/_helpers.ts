@@ -1,5 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { verifyOptionalAccessKey } from '../server/messagesDb';
+import {
+  getDatabaseConfigDiagnostic,
+  sanitizeDatabaseErrorMessage,
+  verifyOptionalAccessKey,
+} from '../server/messagesDb';
 import { formatReadableError } from '../src/utils/errorFormat';
 
 export interface VercelLikeRequest extends IncomingMessage {
@@ -121,22 +125,42 @@ export async function readJsonBody(req: VercelLikeRequest): Promise<Record<strin
   return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
 }
 
+export function sendDatabaseNotConfigured(res: VercelLikeResponse): void {
+  const diag = getDatabaseConfigDiagnostic();
+  const detail = diag.hasNonPostgresValue
+    ? 'A variável de conexão encontrada não começa com postgres:// ou postgresql://.'
+    : `Nenhuma variável encontrada neste ambiente serverless (${diag.checkedVars.join(', ')}).`;
+  sendJson(res, 503, {
+    ok: false,
+    code: 'DATABASE_NOT_CONFIGURED',
+    checkedVars: diag.checkedVars,
+    error: `Banco Neon Postgres não configurado nesta função serverless da Vercel. ${detail}`,
+  });
+}
+
 export function sendApiError(res: VercelLikeResponse, err: unknown, fallbackMessage: string): void {
-  const code =
-    err && typeof err === 'object' && 'code' in err
-      ? String((err as { code?: unknown }).code || '')
-      : '';
-  const message = formatReadableError(err, fallbackMessage);
-  if (code === 'DATABASE_NOT_CONFIGURED' || /DATABASE_URL/i.test(message)) {
-    sendJson(res, 503, {
-      ok: false,
-      code: 'DATABASE_NOT_CONFIGURED',
-      error:
-        'Banco Neon Postgres não configurado. Defina a variável DATABASE_URL nas variáveis de ambiente da Vercel.',
-    });
+  const errObj = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+  const code = errObj && errObj.code != null ? String(errObj.code) : '';
+  const explicitStatus =
+    errObj && typeof errObj.status === 'number' && errObj.status >= 400 && errObj.status <= 599
+      ? errObj.status
+      : errObj && typeof errObj.statusCode === 'number' && errObj.statusCode >= 400 && errObj.statusCode <= 599
+      ? errObj.statusCode
+      : 0;
+  const message = sanitizeDatabaseErrorMessage(formatReadableError(err, fallbackMessage));
+
+  if (code === 'DATABASE_NOT_CONFIGURED') {
+    sendDatabaseNotConfigured(res);
     return;
   }
-  sendJson(res, 500, { ok: false, error: message });
+
+  const statusCode = explicitStatus || 500;
+  sendJson(res, statusCode, {
+    ok: false,
+    ...(code ? { code } : {}),
+    status: statusCode,
+    error: message || fallbackMessage,
+  });
 }
 
 export function queryParam(

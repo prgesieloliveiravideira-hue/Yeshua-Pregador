@@ -12,6 +12,7 @@ import {
   queryParam,
   readJsonBody,
   sendApiError,
+  sendDatabaseNotConfigured,
   sendJson,
   type VercelLikeRequest,
   type VercelLikeResponse,
@@ -25,12 +26,7 @@ export default async function handler(
   if (!checkOptionalAuth(req, res)) return;
 
   if (!isDatabaseConfigured()) {
-    sendJson(res, 503, {
-      ok: false,
-      code: 'DATABASE_NOT_CONFIGURED',
-      error:
-        'Banco Neon Postgres não configurado. Defina a variável DATABASE_URL nas variáveis de ambiente da Vercel.',
-    });
+    sendDatabaseNotConfigured(res);
     return;
   }
 

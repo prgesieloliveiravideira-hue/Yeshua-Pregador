@@ -8,8 +8,41 @@ import type {
   SlideTheme,
 } from '../types';
 import type { HighlightEntry } from '../components/BibleView';
-import { apiUrl } from './apiConfig';
+import { normalizeApiBaseUrl, resolveApiUrl } from './apiConfig';
 import { formatReadableError } from './errorFormat';
+
+export function resolveMessagesApiUrl(
+  path: string,
+  messagesBaseUrlOverride?: string | null
+): string {
+  // Always target same-origin /api/* (Vercel Serverless Functions where Neon DATABASE_URL lives,
+  // or local Express in dev). Never route message sync through Render's VITE_API_URL unless
+  // VITE_MESSAGES_API_URL is explicitly configured.
+  const base = normalizeApiBaseUrl(messagesBaseUrlOverride);
+  return resolveApiUrl(path, base);
+}
+
+export function messagesApiUrl(path: string): string {
+  try {
+    const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+    return resolveMessagesApiUrl(path, env?.VITE_MESSAGES_API_URL);
+  } catch {
+    return resolveMessagesApiUrl(path, '');
+  }
+}
+
+function formatApiFailure(
+  status: number,
+  rawError: unknown,
+  fallbackLabel: string,
+  code?: string
+): string {
+  const detail = formatReadableError(rawError, fallbackLabel);
+  const parts: string[] = [];
+  if (status > 0) parts.push(`HTTP ${status}`);
+  if (code && code !== 'DATABASE_NOT_CONFIGURED') parts.push(code);
+  return parts.length > 0 ? `${detail} (${parts.join(' · ')})` : detail;
+}
 
 export interface WorkspacePreferencesPayload {
   bibleVersion?: BibleVersion;
@@ -163,7 +196,7 @@ export async function fetchWorkspaceFromApi(
   fetchFn: typeof fetch = fetch
 ): Promise<WorkspaceApiResult<WorkspaceSyncSnapshot>> {
   try {
-    const res = await fetchFn(apiUrl('/api/sync'), {
+    const res = await fetchFn(messagesApiUrl('/api/sync'), {
       method: 'GET',
       cache: 'no-store',
       headers: buildApiHeaders(),
@@ -177,9 +210,11 @@ export async function fetchWorkspaceFromApi(
         ok: false,
         status: res.status,
         code: payload?.code,
-        error: formatReadableError(
+        error: formatApiFailure(
+          res.status,
           payload?.error,
-          `Falha ao buscar mensagens na nuvem (HTTP ${res.status}).`
+          'Falha ao buscar mensagens na API da Vercel.',
+          payload?.code
         ),
       };
     }
@@ -220,7 +255,7 @@ export async function saveMessagesToApi(
     return { ok: true, data: { savedCount: 0, serverTime: new Date().toISOString() } };
   }
   try {
-    const res = await fetchFn(apiUrl('/api/messages'), {
+    const res = await fetchFn(messagesApiUrl('/api/messages'), {
       method: 'POST',
       cache: 'no-store',
       headers: buildApiHeaders({ 'Content-Type': 'application/json' }),
@@ -239,9 +274,11 @@ export async function saveMessagesToApi(
         ok: false,
         status: res.status,
         code: payload?.code,
-        error: formatReadableError(
+        error: formatApiFailure(
+          res.status,
           payload?.error,
-          `Falha ao salvar mensagem na nuvem (HTTP ${res.status}).`
+          'Falha ao salvar mensagem na API da Vercel.',
+          payload?.code
         ),
       };
     }
@@ -272,7 +309,7 @@ export async function deleteMessageInApi(
     return { ok: false, status: 400, error: 'ID de mensagem inválido.' };
   }
   try {
-    const res = await fetchFn(apiUrl(`/api/messages/${encodeURIComponent(cleanId)}`), {
+    const res = await fetchFn(messagesApiUrl(`/api/messages/${encodeURIComponent(cleanId)}`), {
       method: 'DELETE',
       cache: 'no-store',
       headers: buildApiHeaders(),
@@ -290,9 +327,11 @@ export async function deleteMessageInApi(
         ok: false,
         status: res.status,
         code: payload?.code,
-        error: formatReadableError(
+        error: formatApiFailure(
+          res.status,
           payload?.error,
-          `Falha ao excluir mensagem na nuvem (HTTP ${res.status}).`
+          'Falha ao excluir mensagem na API da Vercel.',
+          payload?.code
         ),
       };
     }
@@ -327,7 +366,7 @@ export async function saveWorkspaceChangesToApi(
   fetchFn: typeof fetch = fetch
 ): Promise<WorkspaceApiResult<{ serverTime: string }>> {
   try {
-    const res = await fetchFn(apiUrl('/api/sync'), {
+    const res = await fetchFn(messagesApiUrl('/api/sync'), {
       method: 'POST',
       cache: 'no-store',
       headers: buildApiHeaders({ 'Content-Type': 'application/json' }),
@@ -345,9 +384,11 @@ export async function saveWorkspaceChangesToApi(
         ok: false,
         status: res.status,
         code: payload?.code,
-        error: formatReadableError(
+        error: formatApiFailure(
+          res.status,
           payload?.error,
-          `Falha ao sincronizar alterações na nuvem (HTTP ${res.status}).`
+          'Falha ao sincronizar alterações na API da Vercel.',
+          payload?.code
         ),
       };
     }

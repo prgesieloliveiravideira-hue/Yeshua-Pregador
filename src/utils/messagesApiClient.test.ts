@@ -6,6 +6,7 @@ import {
   fetchWorkspaceFromApi,
   mergeServerAndLocalEvents,
   mergeServerAndLocalSermons,
+  resolveMessagesApiUrl,
   saveMessagesToApi,
 } from './messagesApiClient';
 
@@ -153,4 +154,35 @@ test('saveMessagesToApi and deleteMessageInApi succeed with mocked responses', a
   assert.equal(calls[0].method, 'POST');
   assert.equal(calls[1].method, 'DELETE');
   assert.match(calls[1].url, /\/api\/messages\/m1$/);
+});
+
+test('resolveMessagesApiUrl always uses same-origin /api/* unless explicitly overridden', () => {
+  assert.equal(resolveMessagesApiUrl('/api/sync'), '/api/sync');
+  assert.equal(resolveMessagesApiUrl('/api/messages', ''), '/api/messages');
+  assert.equal(
+    resolveMessagesApiUrl('/api/sync', 'https://custom-messages.example.com/'),
+    'https://custom-messages.example.com/api/sync'
+  );
+});
+
+test('fetchWorkspaceFromApi preserves real HTTP status and error code without masking', async () => {
+  const fakeFetch: typeof fetch = async () =>
+    new Response(
+      JSON.stringify({
+        ok: false,
+        code: '28P01',
+        error: 'password authentication failed for user neondb_owner',
+      }),
+      { status: 500, headers: { 'Content-Type': 'application/json' } }
+    );
+
+  const res = await fetchWorkspaceFromApi(fakeFetch);
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.status, 500);
+    assert.equal(res.code, '28P01');
+    assert.match(res.error, /password authentication failed/i);
+    assert.match(res.error, /HTTP 500/);
+    assert.match(res.error, /28P01/);
+  }
 });

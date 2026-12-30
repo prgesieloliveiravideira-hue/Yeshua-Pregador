@@ -46,10 +46,52 @@ let cachedSql: { url: string; runner: SqlRunner } | null = null;
 let schemaInitPromise: Promise<void> | null = null;
 let schemaInitializedForUrl: string | null = null;
 
+const DATABASE_ENV_PRIORITY = [
+  'DATABASE_URL',
+  'POSTGRES_URL',
+  'POSTGRES_PRISMA_URL',
+  'DATABASE_URL_UNPOOLED',
+  'POSTGRES_URL_NON_POOLING',
+  'NEON_DATABASE_URL',
+] as const;
+
 export function getDatabaseUrl(): string {
-  return String(
-    process.env.DATABASE_URL || process.env.DATABASE_URL_UNPOOLED || ''
-  ).trim();
+  for (const key of DATABASE_ENV_PRIORITY) {
+    const val = String(process.env[key] || '').trim();
+    if (val) return val;
+  }
+  return '';
+}
+
+export function getDatabaseConfigDiagnostic(): {
+  configured: boolean;
+  envSource: string | null;
+  checkedVars: readonly string[];
+  hasNonPostgresValue: boolean;
+} {
+  let envSource: string | null = null;
+  let hasNonPostgresValue = false;
+  for (const key of DATABASE_ENV_PRIORITY) {
+    const val = String(process.env[key] || '').trim();
+    if (!val) continue;
+    if (/^postgres(ql)?:\/\//i.test(val)) {
+      envSource = key;
+      break;
+    }
+    hasNonPostgresValue = true;
+  }
+  return {
+    configured: Boolean(envSource),
+    envSource,
+    checkedVars: DATABASE_ENV_PRIORITY,
+    hasNonPostgresValue,
+  };
+}
+
+export function sanitizeDatabaseErrorMessage(rawMessage: string): string {
+  return String(rawMessage || '')
+    .replace(/postgres(ql)?:\/\/[^\s"'`]+/gi, '[DATABASE_URL_OCULTADA]')
+    .trim();
 }
 
 export function isDatabaseConfigured(): boolean {
@@ -86,8 +128,12 @@ export function verifyOptionalAccessKey(providedHeader: unknown): boolean {
 export function getNeonSql(overrideUrl?: string): SqlRunner {
   const url = String(overrideUrl || getDatabaseUrl()).trim();
   if (!/^postgres(ql)?:\/\//i.test(url)) {
+    const diag = getDatabaseConfigDiagnostic();
+    const detail = diag.hasNonPostgresValue
+      ? 'A variável encontrada não começa com postgres:// ou postgresql://.'
+      : `Nenhuma variável encontrada (${diag.checkedVars.join(', ')}).`;
     const err = new Error(
-      'Banco de dados Neon Postgres não configurado. Defina a variável DATABASE_URL na Vercel.'
+      `Banco Neon Postgres não configurado nesta função serverless. ${detail}`
     ) as Error & { code?: string };
     err.code = 'DATABASE_NOT_CONFIGURED';
     throw err;
