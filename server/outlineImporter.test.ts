@@ -16,6 +16,7 @@ import {
   structureUploadedOutlineManually,
   validatePdfBuffer,
 } from './outlineImporter';
+import { auditVerbatimCoverage } from './verbatimOutline';
 import type { SermonSlide, SermonTopic } from '../src/types';
 
 function buildZipBuffer(files: Array<{ name: string; content: Buffer }>): Buffer {
@@ -854,6 +855,111 @@ test('structureDualPdfMessageWithAI aborts stalled primary model on timeout and 
   assert.equal(result.sermon.title, 'Fé em Meio à Tempestade');
   assert.equal(result.audit.totalBibleVersesPreserved, result.audit.totalBibleVersesDetected);
   assert.ok(result.sermon.topics[0].scriptureText?.includes('pastor'));
+});
+
+test('structureUploadedOutlineManually preserves 100% verbatim text of a 30-line Word docx with zero words dropped or added', async () => {
+  const lines = [
+    'O Poder da Palavra Viva',
+    ...Array.from(
+      { length: 29 },
+      (_, idx) => `Parágrafo original número ${idx + 1}: confie sempre no Senhor e guarde sua aliança.`
+    ),
+  ];
+  const rawText = lines.join('\n');
+  const docxBuf = createMinimalDocxBuffer(rawText);
+
+  const result = await structureUploadedOutlineManually({
+    buffer: docxBuf,
+    fileName: 'palavra-viva.docx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    targetMinutes: 40,
+    bibleVersion: 'NVI',
+    fidelityMode: 'integral',
+  });
+
+  const audit = auditVerbatimCoverage(
+    rawText,
+    result.sermon.topics.map((t) => t.notes)
+  );
+  assert.equal(audit.isExact, true, `Expected 100% verbatim match, got ${JSON.stringify(audit)}`);
+  assert.equal(audit.missingWords, 0);
+  assert.equal(audit.addedWords, 0);
+});
+
+test('structureDualPdfMessageWithAI in integral mode preserves 100% verbatim Word text even if AI summarizes or invents notes', async () => {
+  const pptxBuf = createSamplePptxBuffer([
+    'Capa: Aliança Eterna',
+    '1. Chamado e Obediência',
+    '2. Promessa e Vitória',
+  ]);
+  const wordText = [
+    'Aliança Eterna com o Nosso Criador',
+    'Quando Deus chama um coração disposto, ele mesmo prepara todo o caminho conforme Salmos 23:1.',
+    'A obediência diária abre portas que nenhuma força humana consegue fechar.',
+    'Mesmo nos dias de espera silenciosa, a fidelidade divina continua agindo.',
+    'Encerramento: creia na promessa revelada em Filipenses 4:6-7 e descanse em paz.',
+  ].join('\n');
+  const docxBuf = createMinimalDocxBuffer(wordText);
+
+  const result = await structureDualPdfMessageWithAI({
+    slidesPdfBuffer: pptxBuf,
+    slidesFileName: 'alianca.pptx',
+    messagePdfBuffer: docxBuf,
+    messageFileName: 'alianca.docx',
+    targetMinutes: 30,
+    bibleVersion: 'NVI',
+    fidelityMode: 'integral',
+    apiKey: 'test-api-key',
+    runModelForTest: async () =>
+      JSON.stringify({
+        title: 'Aliança Eterna',
+        theme: 'Fidelidade de Deus',
+        mainScripture: 'Salmos 23:1',
+        topics: [
+          {
+            title: 'Capa: Aliança Eterna',
+            scripture: 'Salmos 23:1',
+            estimatedMinutes: 10,
+            notes: ['RESUMO INVENTADO PELA IA sobre aliança e caminho.'],
+            slideHeadline: 'Aliança Eterna',
+            slideKeyPoints: ['Deus prepara o caminho'],
+            slideLayout: 'hero',
+            slideTheme: 'noir',
+          },
+          {
+            title: '1. Chamado e Obediência',
+            estimatedMinutes: 10,
+            notes: ['COMENTÁRIO EXTRA DA IA sobre obediência.'],
+            slideHeadline: 'Chamado e Obediência',
+            slideKeyPoints: ['Obediência diária'],
+            slideLayout: 'points',
+            slideTheme: 'noir',
+          },
+          {
+            title: '2. Promessa e Vitória',
+            scripture: 'Filipenses 4:6-7',
+            estimatedMinutes: 10,
+            notes: ['Encerramento alterado pela IA.'],
+            slideHeadline: 'Promessa e Vitória',
+            slideKeyPoints: ['Descanse em paz'],
+            slideLayout: 'appeal',
+            slideTheme: 'gold',
+          },
+        ],
+      }),
+  });
+
+  const audit = auditVerbatimCoverage(
+    wordText,
+    result.sermon.topics.map((t) => t.notes)
+  );
+  assert.equal(audit.isExact, true, `Expected 100% verbatim match, got ${JSON.stringify(audit)}`);
+  assert.equal(audit.missingWords, 0);
+  assert.equal(audit.addedWords, 0);
+  const allNotesText = result.sermon.topics.flatMap((t) => t.notes).join('\n');
+  assert.ok(!allNotesText.includes('RESUMO INVENTADO'));
+  assert.ok(!allNotesText.includes('COMENTÁRIO EXTRA'));
+  assert.ok(!allNotesText.includes('Encerramento alterado'));
 });
 
 

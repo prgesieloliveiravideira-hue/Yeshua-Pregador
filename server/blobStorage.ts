@@ -18,7 +18,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const VERCEL_BLOB_STORE_NAME = 'yeshua-pregador-g3ps-blob';
-export const MAX_VERCEL_BLOB_UPLOAD_BYTES = 100 * 1024 * 1024;
+export const MAX_VERCEL_BLOB_UPLOAD_BYTES = 250 * 1024 * 1024;
 const DIRECT_TOKEN_TTL_MS = 15 * 60 * 1000;
 
 interface VerifiedTokenCacheEntry {

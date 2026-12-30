@@ -156,7 +156,7 @@ async function startServer() {
   const PORT = resolvePort();
   const HOST = '0.0.0.0';
 
-  const MAX_OUTLINE_BYTES = 50 * 1024 * 1024;
+  const MAX_OUTLINE_BYTES = 250 * 1024 * 1024;
   const upload = multer({
     storage: multer.memoryStorage(),
     limits: {
@@ -611,7 +611,7 @@ async function startServer() {
           return;
         }
         if (buffer.length > MAX_OUTLINE_BYTES) {
-          res.status(400).json({ ok: false, error: 'O arquivo excede o limite máximo de 50 MB.' });
+          res.status(400).json({ ok: false, error: 'O arquivo excede o limite máximo de 250 MB.' });
           resolve(null);
           return;
         }
@@ -642,7 +642,7 @@ async function startServer() {
           });
           const msg =
             uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
-              ? 'O arquivo excede o limite máximo de 50 MB.'
+              ? 'O arquivo excede o limite máximo de 250 MB.'
               : 'Falha ao ler o arquivo enviado via FormData.';
           res.status(400).json({ ok: false, error: msg });
           resolve(null);
@@ -933,7 +933,7 @@ async function startServer() {
     }
   });
 
-  const MAX_DUAL_PDF_BYTES = 100 * 1024 * 1024;
+  const MAX_DUAL_PDF_BYTES = 250 * 1024 * 1024;
   const uploadDualPdf = multer({
     storage: multer.memoryStorage(),
     limits: {
@@ -1229,7 +1229,7 @@ async function startServer() {
       ) {
         return res.status(400).json({
           ok: false,
-          error: 'Cada arquivo enviado deve ter no máximo 100 MB.',
+          error: 'Cada arquivo enviado deve ter no máximo 250 MB.',
         });
       }
 
@@ -1273,7 +1273,7 @@ async function startServer() {
       if (uploadErr) {
         const msg =
           uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
-            ? 'Um dos arquivos excede o limite máximo de 100 MB.'
+            ? 'Um dos arquivos excede o limite máximo de 250 MB.'
             : 'Falha ao ler os dois arquivos enviados.';
         return res.status(400).json({ ok: false, error: msg });
       }

@@ -22,6 +22,11 @@ import {
   stripMarkupForSlidePrompt,
 } from './slideGenerator';
 import { executeGeminiWithFallback, type GeminiAttemptConfig } from './geminiTimeout';
+import {
+  alignVerbatimParagraphsToTopics,
+  groupVerbatimLinesIntoSections,
+  splitVerbatimLines,
+} from './verbatimOutline';
 
 export type SupportedDocumentFormat = 'pdf' | 'docx' | 'doc' | 'txt';
 
@@ -665,12 +670,11 @@ export function extractPptxSlidesFromBuffer(buffer: Buffer): PptxDeckExtractionR
         }
       }
 
-      const fullTextLen = `${title} ${bodyLines.join(' ')}`.trim().length;
-      if (fullTextLen < 45 && slideImages.length < 20) {
+      if (slideImages.length < 50) {
         const imgMatch = /Target="[^"]*?(media\/[^"]+\.(?:png|jpe?g|webp))"/i.exec(relsXml);
         if (imgMatch) {
           const imgBuf = entryMap.get(`ppt/${imgMatch[1]}`);
-          if (imgBuf && imgBuf.length > 0 && imgBuf.length <= 3 * 1024 * 1024) {
+          if (imgBuf && imgBuf.length > 0 && imgBuf.length <= 25 * 1024 * 1024) {
             imagePart = {
               pageNumber: orderNum,
               mimeType: mimeForExt(imgMatch[1]),
@@ -1479,8 +1483,13 @@ export async function structureUploadedOutlineWithAI(params: {
 
   const fidelityInstruction =
     params.fidelityMode === 'integral'
-      ? 'Preservação integral: mantenha todos os pontos, subpontos, argumentos, ilustrações e notas originais do pregador sem resumir excessivamente.'
+      ? 'PRESERVAÇÃO 100% LITERAL (INEGOCIÁVEL): mantenha 100% das palavras, frases e parágrafos originais do Word/PDF dentro de "notes", na ordem exata, SEM retirar uma única palavra, SEM resumir e SEM acrescentar nenhuma palavra nova ou comentário.'
       : 'Adaptação para púlpito e telão: organize os blocos originais com clareza visual, notas diretas de oratória e manchetes curtas para projeção, sem perder nenhum argumento nem versículo.';
+
+  const notesFormattingRule =
+    params.fidelityMode === 'integral'
+      ? '3. TEXTO 100% FIEL AO ORIGINAL: Em "notes", copie LITERALMENTE cada parágrafo do arquivo anexado, sem adicionar marcações (como == ou __), sem alterar palavras, sem resumir e sem acrescentar frases.'
+      : '3. FORMATAÇÃO EDITORIAL PARA LEITURA NO PÚLPITO: Em "notes", escreva parágrafos fluidos e legíveis para o pregador no púlpito, destacando frases-chave de impacto com ==frase importante== (marcador amarelo) e conclusões práticas com __frase sublinhada__.';
 
   const systemInstruction = `Você é um mentor sênior especialista em homilética cristã, arquitetura de sermões expositivos e design de apresentações PowerPoint modernas de alta qualidade para igrejas no aplicativo YESHUA.
 Sua missão é ler o documento original anexado (Word ou PDF) e estruturá-lo com FIDELIDADE ABSOLUTA em VÁRIOS TÓPICOS INTELIGENTES prontos para o púlpito e para slides PowerPoint modernos no telão.
@@ -1490,7 +1499,7 @@ REGRAS INVIOLÁVEIS:
    - Divida a mensagem em uma sequência lógica de **4 a 7 tópicos inteligentes** (ou pelo menos 3 tópicos sempre que o texto tiver múltiplos parágrafos ou ideias): ex. Abertura/Contexto, Pontos Expositivos/Argumentos Centrais (1, 2, 3...), Aplicação Prática e Conclusão/Apelo.
    - NUNCA junte todo o esboço em apenas 1 ou 2 tópicos gigantes, mesmo se o documento Word estiver escrito em texto corrido sem subtítulos numerados. Analise as transições teológicas, marcadores [SEÇÃO]/[SUBTÍTULO] e mudanças de versículo para criar tópicos distintos, claros e bem cronometrados.
 2. FIDELIDADE AO CONTEÚDO: Não invente teologia estranha ao texto nem descarte pontos importantes do esboço enviado. Preserve título, tema, argumentos, ilustrações e apelo final do documento.
-3. FORMATAÇÃO EDITORIAL PARA LEITURA NO PÚLPITO: Em "notes", escreva parágrafos fluidos e legíveis para o pregador no púlpito, destacando frases-chave de impacto com ==frase importante== (marcador amarelo) e conclusões práticas com __frase sublinhada__.
+${notesFormattingRule}
 4. NENHUM VERSÍCULO BÍBLICO DE FORA: Todos os versículos e citações bíblicas presentes no arquivo DEVEM ser preservados. Cada tópico deve trazer sua referência bíblica principal em "scripture" (com o texto completo em "scriptureText" na versão ${params.bibleVersion}) e TODOS os versículos secundários daquele tópico em "supportingScriptures".
 5. ${fidelityInstruction}
 6. TEMPO DO CRONÔMETRO: Distribua os tempos estimados de cada tópico somando exatamente ${params.targetMinutes} minutos.
@@ -1765,6 +1774,19 @@ ${
     throw new Error('A IA não conseguiu identificar tópicos válidos no arquivo enviado.');
   }
 
+  // Deterministic 100% verbatim guarantee in integral mode:
+  // Every single line/word of the attached Word/PDF is placed in exact order
+  // with zero words removed, summarized, truncated, or added by the AI.
+  if (params.fidelityMode === 'integral' && extraction.text.trim().length > 0) {
+    const verbatimBuckets = alignVerbatimParagraphsToTopics(
+      extraction.text,
+      rawTopics.map((topic) => ({ title: topic.title, notes: topic.notes }))
+    );
+    rawTopics.forEach((topic, idx) => {
+      topic.notes = verbatimBuckets[idx] || [];
+    });
+  }
+
   const sermonTitle = parsed.title || extraction.fileName.replace(/\.[^.]+$/, '');
   const sermonTheme = parsed.theme || 'Esboço estruturado a partir de documento anexo';
 
@@ -1828,8 +1850,8 @@ export async function structureUploadedOutlineManually(params: {
     params.mimeType
   );
 
-  const sourceText = (extraction.structuredText || extraction.text || '').trim();
-  if (!sourceText) {
+  const verbatimText = (extraction.text || extraction.structuredText || '').trim();
+  if (!verbatimText) {
     throw new Error(
       'Este PDF parece ser composto apenas por imagens escaneadas. Use a opção "Criar Apresentação por IA" para leitura visual completa.'
     );
@@ -1838,75 +1860,20 @@ export async function structureUploadedOutlineManually(params: {
   const detectedRefs = extractBibleReferencesFromText(extraction.text, params.bibleVersion);
   const baseTitle = extraction.fileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
 
-  const rawLines = sourceText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-
-  // Extract document sections heuristically from structural markers ([SEÇÃO], [SUBTÍTULO]) or numbered headings
-  const isHeadingLine = (line: string): boolean => {
-    if (/^#{2,3}\s*\[(?:SEÇÃO|SUBTÍTULO)\]/i.test(line)) return true;
-    if (/^(?:\d{1,2}|[IVX]{1,4})[.)\-–]\s+[A-ZÁÀÂÃÉÈÊÍÏÓÔÕÖÚÇ]/u.test(line) && line.length <= 120) {
-      return true;
-    }
-    return false;
-  };
-
-  const cleanHeadingText = (line: string): string =>
-    line
-      .replace(/^#{2,3}\s*\[(?:SEÇÃO|SUBTÍTULO)\]\s*/i, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-  const sections: Array<{ title: string; notes: string[] }> = [];
-  let sermonTitle = baseTitle || 'Esboço Importado';
-
-  for (let i = 0; i < rawLines.length; i++) {
-    const line = rawLines[i];
-    if (i === 0 && cleanHeadingText(line).length <= 90 && !/[.!?]$/.test(cleanHeadingText(line))) {
-      const candidate = cleanHeadingText(line);
-      if (candidate.length >= 4) {
-        sermonTitle = candidate;
-        continue;
-      }
-    }
-
-    if (isHeadingLine(line)) {
-      sections.push({
-        title: cleanHeadingText(line),
-        notes: [],
-      });
-    } else {
-      if (sections.length === 0) {
-        sections.push({
-          title: 'Introdução e Contexto',
-          notes: [],
-        });
-      }
-      const cleanedLine = line.replace(/^#{2,3}\s*\[[^\]]+\]\s*/i, '').trim();
-      if (cleanedLine) {
-        sections[sections.length - 1].notes.push(cleanedLine);
-      }
-    }
-  }
-
-  const nonEmptySections = sections.filter(
-    (s) => s.title.trim().length > 0 && (s.notes.length > 0 || sections.length >= 2)
+  const { sermonTitle, sections: nonEmptySections } = groupVerbatimLinesIntoSections(
+    verbatimText,
+    baseTitle || 'Esboço Importado'
   );
+  const rawLines = splitVerbatimLines(verbatimText);
 
   const stamp = Date.now();
   const initialTopics: SermonTopic[] = (
     nonEmptySections.length > 0
       ? nonEmptySections
-      : [{ title: sermonTitle, notes: rawLines.slice(0, 20) }]
+      : [{ title: sermonTitle, notes: rawLines }]
   ).map((sec, idx, arr) => {
     const cleanTitle = sec.title || `Tópico ${idx + 1}`;
-    const secNotes =
-      sec.notes.length > 0
-        ? params.fidelityMode === 'pulpit'
-          ? sec.notes.slice(0, 6)
-          : sec.notes
-        : [cleanTitle];
+    const secNotes = sec.notes;
     const topicRefs = extractBibleReferencesFromText(
       `${cleanTitle} ${secNotes.join(' ')}`,
       params.bibleVersion
@@ -2259,7 +2226,7 @@ export function buildDualPdfCrossReferencePrompt(params: {
 
   const fidelityInstruction =
     params.fidelityMode === 'integral'
-      ? 'Preservação integral do sermão: mantenha os argumentos, ilustrações, contrastes, notas de púlpito e apelo do esboço sem cortes bruscos.'
+      ? 'PRESERVAÇÃO 100% LITERAL DO WORD/PDF: mantenha 100% das palavras, frases e parágrafos originais do esboço em "notes", SEM retirar uma única palavra, SEM resumir e SEM acrescentar nenhuma palavra nova ou comentário.'
       : 'Púlpito & Telão ao vivo: organize os parágrafos do esboço com leitura ágil para o púlpito e manchetes/bullets limpos extraídos dos slides.';
 
   const slideCountRule =
@@ -2273,6 +2240,11 @@ export function buildDualPdfCrossReferencePrompt(params: {
    - NÃO crie novos slides, NÃO divida um slide em dois, NÃO funda slides e NÃO altere a ordem de 1 até o fim.
    - NÃO invente headlines, subtítulos, eyebrows, rodapés ou novos textos visuais para o slide: copie literalmente o título/pontos já existentes no slide para referência e dedique toda a inteligência da IA a **ler os slides um a um em ordem** e distribuir o conteúdo do Word/esboço em "notes" + referências bíblicas ("scripture", "scriptureText", "supportingScriptures").\n`
     : '';
+
+  const dualNotesMarkupInstruction =
+    params.fidelityMode === 'integral'
+      ? '   - NÃO adicione marcações (como == ou __) e NÃO altere, resuma, corte ou acrescente nenhuma palavra ao texto do Arquivo 2; copie os parágrafos exatamente como estão.'
+      : '   - Use ==destaque== para enfatizar expressões-chave/marcadas do esboço e __sublinhado__ para afirmações conclusivas ou chamadas de atenção (como frases sublinhadas/em vermelho).';
 
   const systemInstruction = `Você é um mentor sênior de homilética cristã, exegese bíblica e arquitetura de apresentações para igrejas no aplicativo YESHUA.
 
@@ -2288,7 +2260,7 @@ ${slideCountRule}
 2. **ENCAIXE EXATO DO TEXTO DO WORD/ESBOÇO EM CADA SLIDE ("notes")**:
    - Em "notes" de cada tópico/slide, coloque o trecho exato do Word/PDF que explica, fundamenta ou ilustra aquele slide específico, pronto para leitura no púlpito.
    - Se o esboço tiver parágrafos introdutórios, aplicações ou conclusões entre um slide e outro, encaixe-os nos slides correspondentes para que NENHUM argumento ou história do esboço original fique de fora.
-   - Use ==destaque== para enfatizar expressões-chave/marcadas do esboço e __sublinhado__ para afirmações conclusivas ou chamadas de atenção (como frases sublinhadas/em vermelho).
+${dualNotesMarkupInstruction}
 3. **100% DOS VERSÍCULOS PRESERVADOS (RESPOSTA ENXUTA E RÁPIDA)**:
    - Todos os versículos citados nos slides (Arquivo 1) E no Word/esboço (Arquivo 2) DEVEM constar com sua referência canônica exata em "scripture" e "supportingScriptures[].reference" (ex: "João 3:16").
    - Para acelerar o processamento, deixe "scriptureText" e "supportingScriptures[].text" breves ou vazios ("") sempre que informar a referência canônica oficial — o aplicativo preenche 100% do texto bíblico na versão ${params.bibleVersion} automaticamente.
@@ -2339,6 +2311,8 @@ export async function mergeDualPdfAiPayloadToSermon(params: {
   detectedRefs: ExtractedBibleReference[];
   targetMinutes: number;
   bibleVersion: BibleVersion;
+  fidelityMode?: 'integral' | 'pulpit';
+  verbatimMessageText?: string;
   preserveOriginalDeck?: boolean;
   apiKey?: string;
 }): Promise<ImportOutlineResult> {
@@ -2432,6 +2406,19 @@ export async function mergeDualPdfAiPayloadToSermon(params: {
       completed: false,
     };
   });
+
+  // Deterministic 100% verbatim guarantee when integral Word/PDF text is supplied:
+  // Every paragraph/word of the attached Word/PDF is placed in exact order onto the
+  // best-matching slide topic, discarding any AI paraphrase, summary, or added commentary.
+  if (params.verbatimMessageText && params.verbatimMessageText.trim().length > 0) {
+    const verbatimBuckets = alignVerbatimParagraphsToTopics(
+      params.verbatimMessageText,
+      rawTopics.map((topic) => ({ title: topic.title, notes: topic.notes }))
+    );
+    rawTopics.forEach((topic, idx) => {
+      topic.notes = verbatimBuckets[idx] || [];
+    });
+  }
 
   const combinedSourceText = [params.messageExtractedText, params.slidesExtractedText]
     .filter(Boolean)
@@ -2821,10 +2808,15 @@ export async function structureDualPdfMessageWithAI(params: {
     messageFileFormat: messageExtraction.format,
     messagePageCount: messageExtraction.pageCount || params.messagePageCount || params.messagePageImages?.length,
     messageExtractedText:
-      messageExtraction.structuredText ||
-      messageExtraction.text ||
-      params.messageExtractedText ||
-      '',
+      params.fidelityMode === 'integral'
+        ? messageExtraction.text ||
+          params.messageExtractedText ||
+          messageExtraction.structuredText ||
+          ''
+        : messageExtraction.structuredText ||
+          messageExtraction.text ||
+          params.messageExtractedText ||
+          '',
     detectedRefs,
     targetMinutes: params.targetMinutes,
     bibleVersion: params.bibleVersion,
@@ -3122,9 +3114,14 @@ export async function structureDualPdfMessageWithAI(params: {
       slidesExtractedText: slidesExtraction.text || params.slidesExtractedText || '',
       messageFileName: messageExtraction.fileName,
       messageExtractedText: messageExtraction.text || params.messageExtractedText || '',
+      verbatimMessageText:
+        params.fidelityMode === 'integral'
+          ? messageExtraction.text || params.messageExtractedText || ''
+          : undefined,
       detectedRefs,
       targetMinutes: params.targetMinutes,
       bibleVersion: params.bibleVersion,
+      fidelityMode: params.fidelityMode,
       preserveOriginalDeck: params.preserveOriginalDeck,
       apiKey: params.apiKey,
     });

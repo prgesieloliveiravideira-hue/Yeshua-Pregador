@@ -59,7 +59,7 @@ interface LoadedDocumentPayload {
 }
 
 const ACCEPTED_EXTENSIONS = ['.pdf', '.docx', '.doc', '.txt', '.md'];
-const MAX_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_FILE_BYTES = 250 * 1024 * 1024;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -446,9 +446,9 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
     }
 
     if (file.size > MAX_FILE_BYTES) {
-      console.warn('[IDE APP][ImportOutlineModal] Arquivo acima de 50 MB:', file.size);
+      console.warn('[IDE APP][ImportOutlineModal] Arquivo acima de 250 MB:', file.size);
       console.groupEnd();
-      setErrorMessage('O arquivo selecionado ultrapassa o limite de 50 MB.');
+      setErrorMessage('O arquivo selecionado ultrapassa o limite de 250 MB.');
       setLoadedDocument(null);
       setPreview(null);
       setPreviewWarning(null);
@@ -1138,7 +1138,7 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
                             Arraste seu arquivo Word ou PDF aqui
                           </p>
                           <p className="text-xs text-slate-400">
-                            Suporta .docx, .doc, .pdf e .txt (até 50 MB)
+                            Suporta .docx, .doc, .pdf e .txt (até 250 MB)
                           </p>
                         </div>
                       )}
@@ -1346,7 +1346,7 @@ export const ImportOutlineModal: React.FC<ImportOutlineModalProps> = ({
                           : 'text-slate-300 hover:text-white'
                       }`}
                     >
-                      Fidelidade Integral (conteúdo completo)
+                      100% Original (sem tirar nem acrescentar)
                     </button>
                     <button
                       type="button"

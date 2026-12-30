@@ -1338,7 +1338,7 @@ export const AiPresentationWizardModal: React.FC<AiPresentationWizardModalProps>
                             : 'text-stone-600 dark:text-slate-300'
                         }`}
                       >
-                        Integral
+                        100% Original
                       </button>
                       <button
                         type="button"
