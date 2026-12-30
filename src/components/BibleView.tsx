@@ -43,6 +43,7 @@ import {
   formatFontScalePercent,
   formatVerseGroupReference,
   formatVerseGroupText,
+  stepVerseFontScale,
 } from '../utils/versePagination';
 import { useBackButtonHandler } from '../utils/backNavigationRegistry';
 import {
@@ -103,6 +104,7 @@ interface BibleViewProps {
   onRemoveCustomBibleBanner?: (bannerId: string) => void;
   projectionFontScale?: number;
   onChangeProjectionFontScale?: (scale: number) => void;
+  onStepProjectionFontScale?: (delta: number) => void;
 }
 
 export const BibleView: React.FC<BibleViewProps> = ({
@@ -125,6 +127,7 @@ export const BibleView: React.FC<BibleViewProps> = ({
   onRemoveCustomBibleBanner,
   projectionFontScale: propProjectionFontScale,
   onChangeProjectionFontScale,
+  onStepProjectionFontScale,
 }) => {
   const [selectedBook, setSelectedBook] = useState<BibleBookInfo>(BIBLE_BOOKS[44]); // Romanos
   const [selectedChapter, setSelectedChapter] = useState<number>(8);
@@ -160,6 +163,21 @@ export const BibleView: React.FC<BibleViewProps> = ({
         // Ignore storage quota failures
       }
     }
+  };
+  const handleStepProjectionFontScale = (delta: number) => {
+    if (onStepProjectionFontScale) {
+      onStepProjectionFontScale(delta);
+      return;
+    }
+    setInternalProjectionFontScale((prev) => {
+      const next = stepVerseFontScale(prev, delta);
+      try {
+        localStorage.setItem(BIBLE_PROJECTION_FONT_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage quota failures
+      }
+      return next;
+    });
   };
   const [internalBannerState, setInternalBannerState] = useState<BibleBannerState>(() => {
     try {
@@ -634,6 +652,7 @@ export const BibleView: React.FC<BibleViewProps> = ({
               <BibleProjectionSizeControl
                 fontScale={effectiveProjectionFontScale}
                 onChangeFontScale={handleChangeProjectionFontScale}
+                onStepFontScale={handleStepProjectionFontScale}
                 activeBanner={activeBibleBanner}
                 variant="full"
               />

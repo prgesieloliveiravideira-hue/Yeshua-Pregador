@@ -24,24 +24,26 @@ describe('versePagination & backgroundLibrary helpers', () => {
     assert.equal(clampVersesPerScreen(undefined), 2);
   });
 
-  it('clamps fontScale smoothly between 0.75 and 1.50 without integer rounding', () => {
+  it('clamps fontScale smoothly between 0.75 and 3.00 without integer rounding', () => {
     assert.equal(clampSlideFontScale(0.5), 0.75);
     assert.equal(clampSlideFontScale(0.85), 0.85);
     assert.equal(clampSlideFontScale(1.15), 1.15);
-    assert.equal(clampSlideFontScale(2.4), 1.5);
+    assert.equal(clampSlideFontScale(2.4), 2.4);
+    assert.equal(clampSlideFontScale(4.2), 3.0);
     assert.equal(clampSlideFontScale(NaN), 1.0);
   });
 
   it('steps Bible projection A+/A- scale cleanly and formats percent labels', () => {
     assert.equal(stepVerseFontScale(1.0, BIBLE_PROJECTION_FONT_STEP), 1.1);
-    assert.equal(stepVerseFontScale(1.1, BIBLE_PROJECTION_FONT_STEP), 1.2);
+    assert.equal(stepVerseFontScale(1.5, BIBLE_PROJECTION_FONT_STEP), 1.6);
+    assert.equal(stepVerseFontScale(2.0, BIBLE_PROJECTION_FONT_STEP), 2.1);
     assert.equal(stepVerseFontScale(1.0, -BIBLE_PROJECTION_FONT_STEP), 0.9);
     assert.equal(stepVerseFontScale(0.8, -BIBLE_PROJECTION_FONT_STEP), 0.75);
-    assert.equal(stepVerseFontScale(1.45, BIBLE_PROJECTION_FONT_STEP), 1.5);
+    assert.equal(stepVerseFontScale(2.95, BIBLE_PROJECTION_FONT_STEP), 3.0);
     assert.equal(formatFontScalePercent(1.0), '100%');
     assert.equal(formatFontScalePercent(1.2), '120%');
     assert.equal(formatFontScalePercent(0.75), '75%');
-    assert.equal(formatFontScalePercent(1.5), '150%');
+    assert.equal(formatFontScalePercent(3.0), '300%');
   });
 
   it('paginates chapter verses cleanly 1-by-1 or 2-by-2 (max 2) for Telão projection', () => {

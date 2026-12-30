@@ -24,6 +24,7 @@ import {
   formatFontScalePercent,
   formatVerseGroupReference,
   formatVerseGroupText,
+  stepVerseFontScale,
 } from '../utils/versePagination';
 import type { BibleBannerItem } from '../utils/bibleBanners';
 import { BibleProjectionSizeControl } from './BibleProjectionSizeControl';
@@ -55,6 +56,7 @@ interface BibleDrawerProps {
   initialQuickStep?: QuickBibleStep;
   projectionFontScale?: number;
   onChangeProjectionFontScale?: (scale: number) => void;
+  onStepProjectionFontScale?: (delta: number) => void;
   activeBibleBanner?: BibleBannerItem | null;
 }
 
@@ -76,6 +78,7 @@ export const BibleDrawer: React.FC<BibleDrawerProps> = ({
   initialQuickStep = 'closed',
   projectionFontScale: propProjectionFontScale,
   onChangeProjectionFontScale,
+  onStepProjectionFontScale,
   activeBibleBanner = null,
 }) => {
   const [selectedBook, setSelectedBook] = useState<string>(initialBook);
@@ -114,6 +117,21 @@ export const BibleDrawer: React.FC<BibleDrawerProps> = ({
         // Ignore storage quota failures
       }
     }
+  };
+  const handleStepProjectionFontScale = (delta: number) => {
+    if (onStepProjectionFontScale) {
+      onStepProjectionFontScale(delta);
+      return;
+    }
+    setInternalProjectionFontScale((prev) => {
+      const next = stepVerseFontScale(prev, delta);
+      try {
+        localStorage.setItem(BIBLE_PROJECTION_FONT_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage quota failures
+      }
+      return next;
+    });
   };
   const [internalPerScreen, setInternalPerScreen] = useState<VersesPerTelaoScreen>(() => {
     try {
@@ -475,6 +493,7 @@ export const BibleDrawer: React.FC<BibleDrawerProps> = ({
             <BibleProjectionSizeControl
               fontScale={effectiveProjectionFontScale}
               onChangeFontScale={handleChangeProjectionFontScale}
+              onStepFontScale={handleStepProjectionFontScale}
               activeBanner={activeBibleBanner}
               variant="compact"
               onClose={() => setIsProjectionSizeOpen(false)}

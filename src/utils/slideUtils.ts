@@ -244,7 +244,7 @@ export function resolveTopicSlide(
   const rawFontScale = embedded?.fontScale ?? topic.fontScale;
   const fontScale =
     typeof rawFontScale === 'number' && Number.isFinite(rawFontScale)
-      ? Math.round(Math.min(1.5, Math.max(0.75, rawFontScale)) * 100) / 100
+      ? Math.round(Math.min(3.0, Math.max(0.75, rawFontScale)) * 100) / 100
       : undefined;
   const backgroundPreset = preserveOriginalVisual
     ? undefined

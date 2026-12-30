@@ -66,7 +66,7 @@ export interface SermonSlide {
   visualStyle?: ResolvedSlideVisualStyle;
   backgroundPreset?: SlideBackgroundPreset;
   customBackgroundUrl?: string;
-  fontScale?: number; // 0.75 to 1.5
+  fontScale?: number; // 0.75 to 3.0
   preserveOriginalVisual?: boolean;
 }
 

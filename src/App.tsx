@@ -135,7 +135,7 @@ import {
   isCloudStorageUrl,
   uploadAudioFileWithFallback,
 } from './utils/firebaseStorageSync';
-import { clampSlideFontScale, clampVersesPerScreen } from './utils/versePagination';
+import { clampSlideFontScale, clampVersesPerScreen, stepVerseFontScale } from './utils/versePagination';
 import {
   adjustAudioVolume,
   addSermonAudioTrack,
@@ -557,12 +557,6 @@ function PreacherConsoleApp({
     setBibleBannerState((prev) => removeCustomBibleBanner(prev, bannerId));
   }, []);
 
-  useEffect(() => {
-    setCustomVerseSlide((prev) =>
-      prev ? applyBibleBannerToVerseSlide(prev, activeBibleBanner) : null
-    );
-  }, [activeBibleBanner]);
-
   const [copiedKey, setCopiedKey] = useState<'code' | 'link' | 'fixed-link' | null>(null);
   const [showAdvancedTelaoTools, setShowAdvancedTelaoTools] = useState(false);
 
@@ -604,6 +598,17 @@ function PreacherConsoleApp({
       return 1.0;
     }
   });
+
+  useEffect(() => {
+    setCustomVerseSlide((prev) =>
+      prev
+        ? {
+            ...applyBibleBannerToVerseSlide(prev, activeBibleBanner),
+            fontScale: verseFontScale,
+          }
+        : null
+    );
+  }, [activeBibleBanner, verseFontScale]);
   const [pulpitPrefs, setPulpitPrefs] = useState<PulpitPresentationPrefs>(() => {
     try {
       return loadPulpitPrefs(localStorage.getItem(PULPIT_PREFS_STORAGE_KEY));
@@ -1887,9 +1892,11 @@ function PreacherConsoleApp({
   );
 
   const handleChangeVerseFontScale = useCallback((nextScale: number) => {
-    const clamped = clampSlideFontScale(nextScale);
-    setVerseFontScale(clamped);
-    setCustomVerseSlide((prev) => (prev ? { ...prev, fontScale: clamped } : null));
+    setVerseFontScale(clampSlideFontScale(nextScale));
+  }, []);
+
+  const handleStepVerseFontScale = useCallback((delta: number) => {
+    setVerseFontScale((prev) => stepVerseFontScale(prev, delta));
   }, []);
 
   const handleProjectBibleVerse = useCallback(
@@ -2561,6 +2568,7 @@ function PreacherConsoleApp({
           presentationPrefs={pulpitPrefs}
           bibleProjectionFontScale={verseFontScale}
           onChangeBibleProjectionFontScale={handleChangeVerseFontScale}
+          onStepBibleProjectionFontScale={handleStepVerseFontScale}
           activeBibleBanner={activeBibleBanner}
           onChangePresentationPrefs={handleChangePulpitPrefs}
         />
@@ -2917,6 +2925,7 @@ function PreacherConsoleApp({
             onRemoveCustomBibleBanner={handleRemoveCustomBibleBanner}
             projectionFontScale={verseFontScale}
             onChangeProjectionFontScale={handleChangeVerseFontScale}
+            onStepProjectionFontScale={handleStepVerseFontScale}
           />
         )}
 
@@ -3350,6 +3359,7 @@ function PreacherConsoleApp({
         onChangeVersesPerScreen={setVersesPerScreen}
         projectionFontScale={verseFontScale}
         onChangeProjectionFontScale={handleChangeVerseFontScale}
+        onStepProjectionFontScale={handleStepVerseFontScale}
         activeBibleBanner={activeBibleBanner}
       />
 

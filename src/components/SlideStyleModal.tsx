@@ -387,7 +387,7 @@ export const SlideStyleModal: React.FC<SlideStyleModalProps> = ({
                 <input
                   type="range"
                   min={75}
-                  max={150}
+                  max={300}
                   step={5}
                   value={Math.round(currentFontScale * 100)}
                   onChange={(e) => handleChangeFontScale(Number(e.target.value) / 100)}
@@ -398,7 +398,7 @@ export const SlideStyleModal: React.FC<SlideStyleModalProps> = ({
                 <button
                   type="button"
                   onClick={() => handleChangeFontScale(currentFontScale + 0.05)}
-                  disabled={currentFontScale >= 1.5}
+                  disabled={currentFontScale >= 3.0}
                   className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-bold text-stone-800 dark:text-slate-100 hover:border-[#F5B700] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
                   aria-label="Aumentar texto do slide"
                 >

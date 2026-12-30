@@ -121,6 +121,7 @@ interface PulpitViewProps {
   onChangePresentationPrefs?: (next: PulpitPresentationPrefs) => void;
   bibleProjectionFontScale?: number;
   onChangeBibleProjectionFontScale?: (scale: number) => void;
+  onStepBibleProjectionFontScale?: (delta: number) => void;
   activeBibleBanner?: BibleBannerItem | null;
 }
 
@@ -212,6 +213,7 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
   onChangePresentationPrefs,
   bibleProjectionFontScale,
   onChangeBibleProjectionFontScale,
+  onStepBibleProjectionFontScale,
   activeBibleBanner = null,
 }) => {
   const [pulpitTheme, setPulpitTheme] = useState<'paper' | 'dark'>('paper');
@@ -2481,6 +2483,7 @@ export const PulpitView: React.FC<PulpitViewProps> = ({
         onChangeVersesPerScreen={handleSelectVersesPerScreen}
         projectionFontScale={bibleProjectionFontScale}
         onChangeProjectionFontScale={onChangeBibleProjectionFontScale}
+        onStepProjectionFontScale={onStepBibleProjectionFontScale}
         activeBibleBanner={activeBibleBanner}
       />
       )}

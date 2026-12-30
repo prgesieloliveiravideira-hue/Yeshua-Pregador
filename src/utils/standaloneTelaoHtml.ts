@@ -854,7 +854,7 @@ export function buildStandaloneTelaoHtml(options: {
           : (typeof embedded.fontScale === 'number'
             ? embedded.fontScale
             : (topic && typeof topic.fontScale === 'number' ? topic.fontScale : 1));
-        const fontScale = Math.min(1.5, Math.max(0.75, Number.isFinite(rawScale) ? rawScale : 1));
+        const fontScale = Math.min(3.0, Math.max(0.75, Number.isFinite(rawScale) ? rawScale : 1));
         stageView.style.setProperty('--fs', String(fontScale));
 
         const cvBgImage = (hasCustomVerse && typeof customVerse.backgroundImageUrl === 'string') ? customVerse.backgroundImageUrl.trim() : '';

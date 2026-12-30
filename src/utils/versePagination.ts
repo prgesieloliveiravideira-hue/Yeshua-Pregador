@@ -17,7 +17,7 @@ export function clampVersesPerScreen(raw: unknown): VersesPerTelaoScreen {
 }
 
 export const SLIDE_FONT_SCALE_MIN = 0.75;
-export const SLIDE_FONT_SCALE_MAX = 1.5;
+export const SLIDE_FONT_SCALE_MAX = 3.0;
 export const BIBLE_PROJECTION_FONT_STEP = 0.1;
 export const BIBLE_PROJECTION_FONT_STORAGE_KEY = 'ide_app_verse_font_scale';
 

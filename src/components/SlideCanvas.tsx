@@ -1152,7 +1152,11 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
 
           <div
             className={`relative z-10 my-auto text-center mx-auto ${
-              compact ? 'px-2 max-w-full space-y-1' : 'px-4 sm:px-12 max-w-5xl space-y-3.5'
+              compact
+                ? 'px-2 max-w-full space-y-1'
+                : verseFontScale > 1.4
+                ? 'px-4 sm:px-8 max-w-[94%] space-y-3'
+                : 'px-4 sm:px-12 max-w-5xl space-y-3.5'
             }`}
           >
             <div className={compact ? 'line-clamp-4 space-y-1' : 'space-y-3.5'}>
@@ -1161,7 +1165,13 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
                   <p
                     key={idx}
                     style={customVerseTextStyle}
-                    className={`font-serif italic ${biblePrimaryInk} font-semibold leading-relaxed`}
+                    className={`font-serif italic ${biblePrimaryInk} font-semibold ${
+                      verseFontScale >= 1.8
+                        ? 'leading-tight'
+                        : verseFontScale >= 1.4
+                        ? 'leading-snug'
+                        : 'leading-relaxed'
+                    }`}
                   >
                     {ln.num && (
                       <sup
@@ -1178,7 +1188,13 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
               ) : (
                 <p
                   style={customVerseTextStyle}
-                  className={`font-serif italic ${biblePrimaryInk} font-semibold leading-relaxed`}
+                  className={`font-serif italic ${biblePrimaryInk} font-semibold ${
+                    verseFontScale >= 1.8
+                      ? 'leading-tight'
+                      : verseFontScale >= 1.4
+                      ? 'leading-snug'
+                      : 'leading-relaxed'
+                  }`}
                 >
                   “{stripOuterQuotes(customVerseSlide.text)}”
                 </p>

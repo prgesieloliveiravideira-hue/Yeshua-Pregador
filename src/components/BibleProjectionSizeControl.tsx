@@ -14,6 +14,7 @@ import { DEFAULT_BIBLE_BACKGROUND_IMAGE } from './SlideCanvas';
 interface BibleProjectionSizeControlProps {
   fontScale: number;
   onChangeFontScale: (nextScale: number) => void;
+  onStepFontScale?: (delta: number) => void;
   activeBanner?: BibleBannerItem | null;
   variant?: 'full' | 'compact';
   onClose?: () => void;
@@ -22,11 +23,14 @@ interface BibleProjectionSizeControlProps {
 export const BibleProjectionSizeControl: React.FC<BibleProjectionSizeControlProps> = ({
   fontScale,
   onChangeFontScale,
+  onStepFontScale,
   activeBanner = null,
   variant = 'full',
   onClose,
 }) => {
   const clampedScale = clampSlideFontScale(fontScale);
+  const latestScaleRef = React.useRef(clampedScale);
+  latestScaleRef.current = clampedScale;
   const percentLabel = formatFontScalePercent(clampedScale);
   const isAtMin = clampedScale <= SLIDE_FONT_SCALE_MIN + 0.001;
   const isAtMax = clampedScale >= SLIDE_FONT_SCALE_MAX - 0.001;
@@ -36,11 +40,23 @@ export const BibleProjectionSizeControl: React.FC<BibleProjectionSizeControlProp
   const previewIsCustomDarkInk = Boolean(activeBanner && activeBanner.textMode === 'dark');
 
   const handleDecrease = () => {
-    onChangeFontScale(stepVerseFontScale(clampedScale, -BIBLE_PROJECTION_FONT_STEP));
+    if (onStepFontScale) {
+      onStepFontScale(-BIBLE_PROJECTION_FONT_STEP);
+      return;
+    }
+    const next = stepVerseFontScale(latestScaleRef.current, -BIBLE_PROJECTION_FONT_STEP);
+    latestScaleRef.current = next;
+    onChangeFontScale(next);
   };
 
   const handleIncrease = () => {
-    onChangeFontScale(stepVerseFontScale(clampedScale, BIBLE_PROJECTION_FONT_STEP));
+    if (onStepFontScale) {
+      onStepFontScale(BIBLE_PROJECTION_FONT_STEP);
+      return;
+    }
+    const next = stepVerseFontScale(latestScaleRef.current, BIBLE_PROJECTION_FONT_STEP);
+    latestScaleRef.current = next;
+    onChangeFontScale(next);
   };
 
   const handleReset = () => {
@@ -53,8 +69,10 @@ export const BibleProjectionSizeControl: React.FC<BibleProjectionSizeControlProp
 
   const previewTextFontSizePx =
     variant === 'compact'
-      ? `${Math.round(10 * clampedScale * 10) / 10}px`
-      : `${Math.round(11.5 * clampedScale * 10) / 10}px`;
+      ? `${Math.min(32, Math.round(8.5 * clampedScale * 10) / 10)}px`
+      : `${Math.min(40, Math.round(10 * clampedScale * 10) / 10)}px`;
+  const previewLeadingClass =
+    clampedScale >= 1.8 ? 'leading-tight' : clampedScale >= 1.4 ? 'leading-snug' : 'leading-snug';
 
   if (variant === 'compact') {
     return (
@@ -193,7 +211,7 @@ export const BibleProjectionSizeControl: React.FC<BibleProjectionSizeControlProp
           <div className="relative z-10 my-auto text-center px-1 space-y-1 overflow-hidden">
             <p
               style={{ fontSize: previewTextFontSizePx }}
-              className="font-serif italic font-semibold leading-snug line-clamp-3 transition-all"
+              className={`font-serif italic font-semibold ${previewLeadingClass} line-clamp-3 transition-all`}
             >
               “Porque Deus amou o mundo de tal maneira que deu o seu Filho unigênito...”
             </p>
@@ -227,7 +245,7 @@ export const BibleProjectionSizeControl: React.FC<BibleProjectionSizeControlProp
             Tamanho da Letra na Projeção
           </p>
           <p className="text-xs text-stone-600 dark:text-slate-300">
-            Ajusta o tamanho do texto bíblico exibido no Telão ao vivo (75% a 150%). Salvo automaticamente neste aparelho.
+            Clique em A+ várias vezes para aumentar a letra até o máximo no Telão (75% a 300%). Salvo automaticamente neste aparelho.
           </p>
         </div>
 
@@ -289,8 +307,8 @@ export const BibleProjectionSizeControl: React.FC<BibleProjectionSizeControlProp
           />
           <div className="flex items-center justify-between text-[10px] font-mono text-stone-500 dark:text-slate-400 tabular-nums">
             <span>75% (Menor)</span>
-            <span>100% (Padrão)</span>
-            <span>150% (Maior)</span>
+            <span>150%</span>
+            <span>300% (Máximo)</span>
           </div>
         </div>
       </div>
@@ -354,7 +372,7 @@ export const BibleProjectionSizeControl: React.FC<BibleProjectionSizeControlProp
           <div className="relative z-10 my-auto text-center px-1 space-y-1 overflow-hidden">
             <p
               style={{ fontSize: previewTextFontSizePx }}
-              className="font-serif italic font-semibold leading-snug line-clamp-3 transition-all"
+              className={`font-serif italic font-semibold ${previewLeadingClass} line-clamp-3 transition-all`}
             >
               “Porque Deus amou o mundo de tal maneira que deu o seu Filho unigênito...”
             </p>
